@@ -23711,6 +23711,110 @@ def rp_section_budget(P):
     return _rp_blocks(P, build), notes
 
 
+def rp_section_category(P):
+    """GM REPORT - which Section issued how much (Tk) under each budget Category. Any month / date range; item-wise detail on request.
+    Issued value = issued quantity x item rate (the rate saved with the issue, otherwise the item's current rate) - same as the Section Budget report."""
+    NOSEC = "(Section not given)"
+    itemwise = bool(P.get("itemwise"))
+    df = _rp_tx(P, list(ISSUE_TYPES))
+    acc = {"val": 0.0, "lines": 0, "miss": 0, "secs": {}, "cats": {}}
+    cols_it = [("SL", "i"), ("Item Code", "t"), ("Item Name", "t"), ("Size", "t"), ("UOM", "t"), ("No. of Issues", "i"), ("Issued Qty", "q"),
+               ("Avg Rate (Tk)", "r"), ("Issued Value (Tk)", "a"), ("% of Category", "p")]
+    pct = lambda a, b: (a / b * 100) if b and b > 0 else None
+    nz = lambda v: float(v) if v and v > 0 else None
+
+    def build(u):
+        d = df[df["factory_name"] == u].copy() if not df.empty else df
+        if d.empty:
+            return []
+        d["sec"] = d["section"].astype(str).str.strip().replace("", NOSEC)
+        d["cat"] = d["bcat"].astype(str)
+        d["eff"] = d["tx_rate"].where(d["tx_rate"] > 0, d["price"].where(d["price"] > 0))
+        d["val"] = (d["qty"] * d["eff"]).fillna(0.0)
+        d["pq"] = d["qty"].where(d["eff"].notna(), 0.0)
+        d["miss"] = d["eff"].isna().astype(int)
+        grand = float(d["val"].sum())
+        sec_tot = d.groupby("sec")["val"].sum().sort_values(ascending=False)
+        cat_tot = d.groupby("cat")["val"].sum().sort_values(ascending=False)
+        for k, v in sec_tot.items():
+            acc["secs"][k] = acc["secs"].get(k, 0.0) + float(v)
+        for k, v in cat_tot.items():
+            acc["cats"][k] = acc["cats"].get(k, 0.0) + float(v)
+        acc["val"] += grand
+        acc["lines"] += len(d)
+        acc["miss"] += int(d["miss"].sum())
+        secs = []
+        # 1. Section x Category matrix (the one-page view for the GM)
+        show_c = [c for c in cat_tot.index if cat_tot[c] > 0]
+        head_c, other_c = (show_c[:8], show_c[8:]) if len(show_c) > 9 else (show_c, [])
+        cols = [("SL", "i"), ("Section", "t")] + [(c, "i") for c in head_c] + ([("Other categories", "i")] if other_c else []) + [("Total (Tk)", "i"), ("% of Total", "p")]
+        rows = []
+        for n, (sname, stot) in enumerate(sec_tot.items(), 1):
+            cv = d[d["sec"] == sname].groupby("cat")["val"].sum()
+            rows.append([n, sname] + [nz(cv.get(c, 0.0)) for c in head_c] + ([nz(sum(cv.get(c, 0.0) for c in other_c))] if other_c else []) + [float(stot), pct(stot, grand)])
+        tot = [f"TOTAL - {u}", None] + [nz(cat_tot[c]) for c in head_c] + ([nz(sum(cat_tot[c] for c in other_c))] if other_c else []) + [grand, 100.0 if grand > 0 else None]
+        secs.append(_rp_sec(cols, rows, tot, heading="1. SECTION x CATEGORY - ISSUED VALUE (Tk)",
+                            sub=f"{len(sec_tot)} section(s), {len(show_c)} categor{'y' if len(show_c) == 1 else 'ies'}, total issued value {grand:,.0f} Tk",
+                            note=("Categories beyond the 8 highest-value ones are added together in 'Other categories'; see the category-wise table below." if other_c else None)))
+        # 2. category totals across all sections
+        crow = []
+        for n, (cname, cval) in enumerate(cat_tot.items(), 1):
+            g = d[d["cat"] == cname]
+            crow.append([n, cname, int(g["sec"].nunique()), len(g), float(cval), pct(cval, grand)])
+        secs.append(_rp_sec([("SL", "i"), ("Budget Category", "t"), ("Sections", "i"), ("Issue Lines", "i"), ("Issued Value (Tk)", "a"), ("% of Total", "p")], crow,
+                            [f"TOTAL - {u}", None, len(sec_tot), len(d), grand, 100.0 if grand > 0 else None], heading="2. CATEGORY-WISE TOTAL (ALL SECTIONS)"))
+        # 3. month-wise by section (only when the period covers more than one month)
+        d["mon"] = pd.Series(pd.to_datetime([parse_date(x) for x in d["date"]], errors="coerce"), index=d.index).dt.strftime("%Y-%m").fillna("")
+        months = sorted({m for m in d["mon"] if m})[-12:]
+        if len(months) >= 2:
+            mcols = [("SL", "i"), ("Section", "t")] + [(datetime.strptime(m, "%Y-%m").strftime("%b-%Y"), "i") for m in months] + [("Total (Tk)", "i")]
+            mrows = []
+            for n, (sname, stot) in enumerate(sec_tot.items(), 1):
+                mv = d[d["sec"] == sname].groupby("mon")["val"].sum()
+                mrows.append([n, sname] + [nz(mv.get(m, 0.0)) for m in months] + [float(d[(d["sec"] == sname) & (d["mon"].isin(months))]["val"].sum())])
+            mtot = d[d["mon"].isin(months)].groupby("mon")["val"].sum()
+            secs.append(_rp_sec(mcols, mrows, [f"TOTAL - {u}", None] + [nz(mtot.get(m, 0.0)) for m in months] + [float(mtot.sum())],
+                                heading="3. MONTH-WISE ISSUED VALUE BY SECTION (Tk)"))
+        # 4. one table per Section: its categories and total (+ items of every category when 'Item-wise details' is ticked)
+        for sname, stot in sec_tot.items():
+            g = d[d["sec"] == sname]
+            cg = g.groupby("cat").agg(n=("val", "size"), val=("val", "sum")).sort_values("val", ascending=False)
+            rows = [[i, c, int(r["n"]), float(r["val"]), pct(r["val"], stot)] for i, (c, r) in enumerate(cg.iterrows(), 1)]
+            miss = int(g["miss"].sum())
+            secs.append(_rp_sec([("SL", "i"), ("Category", "t"), ("Issue Lines", "i"), ("Issued Value (Tk)", "a"), ("% of Section", "p")], rows,
+                                [f"TOTAL - {sname}", None, len(g), float(stot), 100.0 if stot > 0 else None], heading=f"SECTION: {sname}",
+                                sub=(f"Total issued value {stot:,.2f} Tk - {pct(stot, grand):.1f}% of the unit total" if grand > 0 else None),
+                                note=(f"{miss} issue line(s) have no rate; their value is not included." if miss else None)))
+            if itemwise:
+                for c in cg.index:
+                    h = g[g["cat"] == c]
+                    agg = (h.groupby(["code", "item", "size", "uom"], as_index=False)
+                            .agg(n=("qty", "size"), qty=("qty", "sum"), pq=("pq", "sum"), val=("val", "sum"))
+                            .sort_values(["val", "qty"], ascending=False, kind="stable"))
+                    cv = float(agg["val"].sum())
+                    irows = [[k, r.code, r.item, r.size, r.uom, int(r.n), float(r.qty), (r.val / r.pq) if r.pq > 0 and r.val > 0 else None, float(r.val), pct(r.val, cv)]
+                             for k, r in enumerate(agg.itertuples(), 1)]
+                    nt = " ".join(t for t in (_rp_uom_note(h, "qty") if h["uom"].nunique() > 1 else None,
+                                              f"{int(h['miss'].sum())} issue line(s) have no rate; their value is not included." if h["miss"].sum() else None) if t)
+                    secs.append(_rp_sec(cols_it, irows, [f"Total - {c} ({len(agg)} item(s))", None, None, None, None, int(agg["n"].sum()), _rp_qty_tot(h, "qty"), None, cv,
+                                                         100.0 if cv > 0 else None],
+                                        heading=f"ITEMS - {sname} > {c}", sub=f"Issued value {cv:,.2f} Tk", note=nt or None))
+        return secs
+
+    blocks = _rp_blocks(P, build)
+    top = max(acc["secs"].items(), key=lambda kv: kv[1]) if acc["secs"] else ("-", 0.0)
+    topc = max(acc["cats"].items(), key=lambda kv: kv[1]) if acc["cats"] else ("-", 0.0)
+    kpis = [("💰", "Total Issued Value", f"Tk {acc['val']:,.0f}", "Qty x rate", "blue"), ("🏭", "Sections", f"{len(acc['secs']):,}", "with issues in this period", "teal"),
+            ("🗂️", "Categories", f"{len(acc['cats']):,}", "budget categories used", "slate"), ("🥇", "Top Section", str(top[0])[:22], f"Tk {top[1]:,.0f}", "amber"),
+            ("🏷️", "Top Category", str(topc[0])[:22], f"Tk {topc[1]:,.0f}", "green"), ("⚠️", "Lines without rate", f"{acc['miss']:,}", f"of {acc['lines']:,} issue lines", "red")]
+    notes = ["Issued Value = issued quantity x item rate, grouped by the Section the items were issued to and the item's Budget Category (same calculation as the Section Budget and Budget pages).",
+             "The rate saved with the issue is used; if none was saved, the item's current stock rate is used. Issue lines without any rate are counted as 'Lines without rate' and add nothing to the value.",
+             ("Item-wise details are included: under every Section, each Category lists the items issued (highest value first)." if itemwise
+              else "Section / Category summary only. Tick 'Item-wise details' in the filters to also print the items issued under every Category."),
+             "Select a single Section or Budget Category in the filters, or choose the Month / From-To date, to print the report for that selection only."]
+    return blocks, notes, kpis
+
+
 def rp_dept_requisition(P):
     sel = ("id, factory_name, req_no, department, req_date, item_name, req_qty, audit_approved_qty AS aud_qty, actual_received_qty AS rec_qty, "
            "po_date, received_date, COALESCE(prod_id,'') AS prod_id, COALESCE(size,'') AS size, COALESCE(uom,'') AS uom, "
@@ -24326,6 +24430,8 @@ RP_REGISTRY = [
          status=["All", "Pending (balance > 0)", "Fully Received", "Audit not approved"]),
     dict(key="secbudget", label="Section Budget Report", type="Section Budget Report", dates=True, flt=("section", "status", "itemwise"), orient="P", fn=rp_section_budget,
          status=["All", "OVER LIMIT", "WARNING", "SAFE", "NO LIMIT SET"]),
+    dict(key="seccat", label="Section & Category-wise Issue Value Report (GM)", title="SECTION & CATEGORY-WISE ISSUE VALUE REPORT",
+         type="Management Report - Issued Value (Tk)", dates=True, flt=("section", "bcat", "itemwise"), orient="L", fn=rp_section_category),
     dict(key="repairret", label="Repair & Returns Report (Management)", title="REPAIR & RETURNS REPORT - GATE PASS, REPAIR, WARRANTY & RETURN",
          type="Repair & Returns Management Report", dates=True, flt=("item", "status"), orient="L", fn=rp_repair_returns, status=RP_REPAIR_STATUS),
     dict(key="subcon", label="Sub-Contract Chemical Report (Gate Pass, Bill & Payment)", title="SUB-CONTRACT CHEMICAL REPORT - GATE PASS, BILL & PAYMENT",
