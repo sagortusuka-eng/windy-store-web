@@ -35808,6 +35808,8 @@ _CRM_CSS = """<style>
 .crm-bar{position:relative;height:10px;border-radius:999px;background:#E2E8F0;overflow:visible;margin:10px 0 4px}
 .crm-bar i{display:block;height:100%;border-radius:999px;background:var(--c)}.crm-bar u{position:absolute;top:-4px;bottom:-4px;width:3px;background:#0B2447;border-radius:2px}
 .crm-card .f{font-size:11.5px;color:#64748B}
+.crm-tpa{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:8px 0 2px}.crm-tpa>div{background:#F1F5F9;border-radius:10px;padding:6px 10px;font-size:11px;color:#475569;text-transform:uppercase;letter-spacing:.5px;font-weight:700}
+.crm-tpa b{display:block;font-size:22px;line-height:1.15;color:#0B2447;letter-spacing:0;text-transform:none}
 .crm-al{display:flex;gap:10px;align-items:flex-start;border-radius:12px;padding:9px 13px;margin:0 0 7px;font-size:13px;border:1px solid}
 .crm-al.r{background:#FEF2F2;border-color:#FCA5A5;color:#7F1D1D}.crm-al.a{background:#FFFBEB;border-color:#FCD34D;color:#78350F}.crm-al.b{background:#EFF6FF;border-color:#93C5FD;color:#1E3A8A}
 .crm-al.g{background:#F0FDF4;border-color:#86EFAC;color:#14532D}
@@ -36351,9 +36353,14 @@ def _crm_section_cards(df, tot):
         pw = min((a / b * 100) if b > 0 else 0, 130) / 1.3
         tm = min((t_ / b * 100) if b > 0 else 0, 130) / 1.3
         ach = (sav / (b * pace - t_ * pace) * 100) if (b * pace - t_ * pace) > 0 else None
+        tp_ = ((1 - t_ / b) * 100) if b > 0 else None                 # Target reduction %  (what management approved)
+        ap_ = ((1 - a / (b * pace)) * 100) if b * pace > 0 else None  # Achieved reduction %  (minus = issued MORE than the baseline)
+        ac_ = "#64748B" if ap_ is None else ("#16A34A" if (tp_ is not None and ap_ >= tp_ - 1e-9) else ("#D97706" if ap_ >= 0 else "#DC2626"))
         cards.append(f"<div class='crm-card' style='--c:{col}'><div class='h'><span class='n'>{html_lib.escape(str(s_))}</span>"
                      f"<span class='pl {'late' if col == '#DC2626' else ('part' if col == '#D97706' else ('paid' if col == '#16A34A' else 'unp'))}'>"
                      f"{'Over baseline' if col == '#DC2626' else ('Above pace' if col == '#D97706' else ('On track' if col == '#16A34A' else 'No baseline'))}</span></div>"
+                     f"<div class='crm-tpa'><div>Target %<b>{('%.1f%%' % tp_) if tp_ is not None else '-'}</b></div>"
+                     f"<div style='--ac:{ac_}'>Achievement %<b style='color:{ac_}'>{('%+.1f%%' % ap_) if ap_ is not None else '-'}</b></div></div>"
                      f"<div class='g'><div>Baseline<b>{_bdt(b)}</b></div><div>Target<b>{_bdt(t_)}</b></div><div>Actual (so far)<b>{_bdt(a)}</b></div>"
                      f"<div>Savings<b style='color:{'#16A34A' if sav >= 0 else '#DC2626'}'>{'+' if sav > 0 else ''}{_bdt(sav)}</b></div></div>"
                      f"<div class='crm-bar'><i style='width:{pw:.1f}%'></i><u style='left:{tm:.1f}%' title='Target'></u></div>"
@@ -36703,6 +36710,7 @@ def _crm_tab_targets(f, mk, closed):
         crm_save_targets(f, mk, {r["Section"]: r["Reduction %"] for r in ed.to_dict("records")}, [])
         st.session_state["crm_tgen"] = gen + 1
         done("✅ Section target approve hoyeche.")
+    _crm_target_qty_editor(f, mk, df, tg, can, gen)
     st.markdown("**Item-wise alada target (ঐচ্ছিক)**")
     base = df[(df["has_base"]) & df["base_qty"].notna()] if not df.empty else df
     if can and not base.empty:
@@ -36723,6 +36731,101 @@ def _crm_tab_targets(f, mk, closed):
         st.markdown(_scx_table([("Section", "s", "t"), ("Item", "i", "t"), ("Reduction %", "p", "m"), ("Reduction Qty", "q", "n"), ("Approved by", "b", "t"), ("On", "a", "t")],
                                [{"s": r.section_name, "i": nm.get(int(r.item_sl), f"#{int(r.item_sl)}"), "p": _crm_f(r.target_pct), "q": _crm_f(r.target_qty), "b": r.approved_by, "a": r.approved_at} for r in it.itertuples()]),
                     unsafe_allow_html=True)
+
+
+def _crm_tq_calc(b, mode, v):
+    """(target_qty, reduction_qty, reduction_pct) from what the manager typed. Baseline b = last month's issue."""
+    if v < 0:
+        raise ValueError("Minus Qty hobe na")
+    if mode == "Target Qty":
+        if v > b + 1e-9:
+            raise ValueError(f"Target Qty ({_inrq(v)}) baseline ({_inrq(b)}) er cheye beshi hote pare na")
+        red = b - v
+    elif mode == "Reduction Qty":
+        if v > b + 1e-9:
+            raise ValueError(f"Reduction Qty ({_inrq(v)}) baseline ({_inrq(b)}) er cheye beshi hote pare na")
+        red = v
+    else:
+        if v > 100 + 1e-9:
+            raise ValueError("Reduction % 100 er beshi hote pare na")
+        red = b * v / 100.0
+    return b - red, red, red / b * 100.0
+
+
+def _crm_target_qty_editor(f, mk, df, tg, can, gen):
+    """Item-wise target by QUANTITY: the manager sees last month's issue (baseline Qty) and types the Target Qty (or the Reduction Qty / %).
+    The other two numbers are worked out automatically. Saved through the same crm_save_targets() as every other target."""
+    st.markdown(_scx_band("🎯", "Item-wise Target Qty", "Baseline Qty (gotto mash-er issue) dekhe Target Qty boshan - Reduction Qty ar % automatic hishab hobe"), unsafe_allow_html=True)
+    base = df[(df["has_base"]) & df["base_qty"].notna() & (df["base_qty"] > 0)] if not df.empty else df
+    if base.empty:
+        st.caption("Baseline Qty nei - age 'Initial manual baseline' set korun.")
+        return
+    secs = sorted(set(base["section"]))
+    c = st.columns([1.6, 2.8])
+    sec = c[0].selectbox("Section", secs, key="crm_tq_sec")
+    mode = c[1].radio("Ki boshaben?", ["Target Qty", "Reduction Qty", "Reduction %"], horizontal=True, key="crm_tq_mode")
+    st.caption({"Target Qty": "Target Qty = ei mash-e maximum koto issue hobe. Example: Baseline 5 Pcs, Target Qty 4 → Reduction 1 Pcs (20%).",
+                "Reduction Qty": "Reduction Qty = Baseline theke koto kombe. Example: Baseline 5 Pcs, Reduction 1 → Target Qty 4 Pcs (20%).",
+                "Reduction %": "Reduction % = Baseline theke koto % kombe. Example: Baseline 5 Pcs, 20% → Target Qty 4 Pcs."}[mode])
+    g = base[base["section"] == sec].sort_values("item")
+    ov = {}
+    if not tg.empty:
+        for r in tg.itertuples():
+            sl_ = int(_crm_f(r.item_sl) or 0)
+            if sl_ > 0 and _crm_norm(r.section_name) == _crm_norm(sec):
+                ov[sl_] = (_crm_f(r.target_pct), _crm_f(r.target_qty))
+
+    def init_val(sl, b):
+        o = ov.get(int(sl))
+        if not o:
+            return None
+        p, q_ = o
+        red = q_ if (q_ and q_ > 0) else (b * p / 100.0 if p is not None else None)
+        if red is None:
+            return None
+        return round({"Target Qty": b - red, "Reduction Qty": red, "Reduction %": red / b * 100.0}[mode], 4)
+
+    sls, names, uoms, bqs = g["sl"].tolist(), g["item"].tolist(), g["uom"].tolist(), [float(x) for x in g["base_qty"]]
+    ini = [init_val(sl, b) for sl, b in zip(sls, bqs)]
+    col = {"Target Qty": "Target Qty (set)", "Reduction Qty": "Reduction Qty (set)", "Reduction %": "Reduction % (set)"}[mode]
+    tbl = pd.DataFrame({"Item": names, "UOM": uoms, "Baseline Qty (last month)": bqs, col: ini,
+                        "Current Target Qty": [None if x != x else x for x in pd.to_numeric(g["tgt_cons"], errors="coerce")],
+                        "Current Reduction %": [None if x != x else x for x in pd.to_numeric(g["tgt_pct"], errors="coerce")]})
+    ed = st.data_editor(tbl, hide_index=True, use_container_width=True, key=f"crm_tq_ed_{gen}_{sec}_{mode}",
+                        disabled=[x for x in tbl.columns if x != col] if can else list(tbl.columns),
+                        column_config={col: st.column_config.NumberColumn(min_value=0.0, format="%g", help="Khali rakhle / mute dile item-er alada target soriye Section default lagbe"),
+                                       "Baseline Qty (last month)": st.column_config.NumberColumn(format="%g"),
+                                       "Current Target Qty": st.column_config.NumberColumn(format="%g"),
+                                       "Current Reduction %": st.column_config.NumberColumn(format="%.1f")})
+    if not can:
+        return
+    errs, chg, prev = [], [], []
+    for sl, nm, uom, b, v0, v1 in zip(sls, names, uoms, bqs, ini, ed[col].tolist()):
+        n0, n1 = (v0 is None or v0 != v0), (v1 is None or v1 != v1)
+        if n0 and n1:
+            continue
+        if (not n0) and (not n1) and abs(float(v0) - float(v1)) < 1e-6:
+            continue
+        if n1:
+            chg.append((sec, int(sl), None, None))
+            prev.append({"i": nm, "u": uom, "b": b, "t": None, "r": None, "p": "Section default"})
+            continue
+        try:
+            tq, rq, rp = _crm_tq_calc(b, mode, float(v1))
+        except ValueError as e_:
+            errs.append(f"{nm}: {e_}")
+            continue
+        chg.append((sec, int(sl), float(v1) if mode == "Reduction %" else (0.0 if rq < 1e-9 else None), None if (mode == "Reduction %" or rq < 1e-9) else round(rq, 6)))
+        prev.append({"i": nm, "u": uom, "b": b, "t": tq, "r": rq, "p": f"{rp:.1f}%"})
+    for m_ in errs[:6]:
+        st.warning(m_)
+    if prev:
+        st.markdown("**Save-er age dekhe nin**")
+        st.markdown(_scx_table([("Item", "i", "t"), ("UOM", "u", "t"), ("Baseline Qty", "b", "n"), ("Reduction Qty", "r", "n"), ("Reduction %", "p", "raw"), ("Target Qty", "t", "n")], prev), unsafe_allow_html=True)
+    if st.button(f"💾 {len(chg)} item-er target approve korun", key=f"crm_tqbtn_{gen}", type="primary", disabled=(not chg or bool(errs)), use_container_width=True) and guard():
+        crm_save_targets(f, mk, {}, chg)
+        st.session_state["crm_tgen"] = gen + 1
+        done(f"✅ {len(chg)}-ti item-er target save hoyeche.")
 
 
 def _crm_tab_base(units, mk):
@@ -36856,6 +36959,257 @@ def _crm_tab_history(units, mk):
         st.markdown(_scx_table(_CRM_ITEM_COLS, _crm_item_rows(df)), unsafe_allow_html=True)
 
 
+# ---- Department Head report (additive): last month issue -> reduction target -> actual received -> achievement %, Qty and Taka side by side
+CRM_DSTAT_CLS = {"Target Met": "paid", "On Track": "paid", "Target Missed": "part", "Behind Target": "part", "Above Pace": "part", "Over Baseline": "late", "Target Not Set": "unp", "New Item": "unp",
+                 "Baseline Review": "pend", "No Baseline": "unp"}
+CRM_DSTAT_ORDER = {"Over Baseline": 0, "Above Pace": 1, "Target Missed": 2, "Behind Target": 3, "Baseline Review": 4, "New Item": 5, "Target Not Set": 6, "On Track": 7, "Target Met": 8, "No Baseline": 9}
+CRM_DSTAT_COL = {"Over Baseline": "#DC2626", "Above Pace": "#D97706", "Target Missed": "#D97706", "Behind Target": "#D97706", "Target Met": "#16A34A", "On Track": "#16A34A"}
+CRM_DSTAT_WATCH = ["Over Baseline", "Above Pace", "Target Missed", "Behind Target"]
+_CRM_DEPT_CSS = """<style>
+.crm-hero{display:flex;align-items:center;gap:16px;padding:18px 22px;border-radius:18px;margin:2px 0 14px;color:#fff;
+ background:radial-gradient(700px 180px at 100% 0%,rgba(245,158,11,.30),rgba(245,158,11,0) 60%),linear-gradient(120deg,#07142F,#13367F);box-shadow:0 8px 24px rgba(10,31,77,.28)}
+.crm-hero .ic{width:54px;height:54px;border-radius:16px;display:flex;align-items:center;justify-content:center;font-size:26px;background:rgba(255,255,255,.12);box-shadow:inset 0 0 0 1.5px #C9A24B}
+.crm-hero .t{font-size:22px;font-weight:800;line-height:1.2}.crm-hero .s{font-size:12.5px;opacity:.8;margin-top:3px}
+.crm-hero .bd{margin-left:auto;text-align:right}.crm-hero .bd b{display:block;font-size:28px;line-height:1.05}.crm-hero .bd span{font-size:10.5px;opacity:.75;letter-spacing:.6px;text-transform:uppercase}
+.crm-pbar{min-width:90px}.crm-pbar .crm-bar{margin:6px 0 2px}
+</style>"""
+
+
+def _crm_dstat(r, pace):
+    """one plain status for the department report: the item's actual received qty against ITS target qty"""
+    eps = 1e-9
+    p = 1.0 if r.closed else pace
+    if not r.has_base:
+        return "New Item"
+    if r.base_status == "Needs Review" or r.base_qty != r.base_qty:
+        return "Baseline Review"
+    if r.tgt_red != r.tgt_red:
+        return "Target Not Set"
+    if r.act_qty > r.base_qty + eps:
+        return "Over Baseline"
+    if p >= 1:
+        return "Target Missed" if r.act_qty > r.tgt_cons + eps else "Target Met"
+    if r.act_qty > r.base_qty * p + eps:
+        return "Above Pace"
+    return "Behind Target" if r.act_qty > r.tgt_cons * p + eps else "On Track"
+
+
+def _crm_dept_prep(df, mk):
+    """adds the department-report columns to the standard frame (read-only maths, nothing is saved)"""
+    d = df.copy()
+    pace = _crm_pace(mk)
+    pp = [1.0 if c else pace for c in d["closed"].astype(bool)]
+    bq = pd.to_numeric(d["base_qty"], errors="coerce")
+    d["act_qty"] = pd.to_numeric(d["act_qty"], errors="coerce").fillna(0.0)
+    d["act_val"] = pd.to_numeric(d["act_val"], errors="coerce").fillna(0.0)
+    d["tq"] = pd.to_numeric(d["tgt_cons"], errors="coerce").fillna(bq)        # no target set -> measured against the baseline
+    d["balq"] = d["tq"] - d["act_qty"]
+    d["ach_red"] = [((1 - a / (b * p_)) * 100) if (b == b and b > 0) else None for a, b, p_ in zip(d["act_qty"], bq, pp)]
+    d["vbal"] = pd.to_numeric(d["tgt_value"], errors="coerce") - d["act_val"]
+    d["dstat"] = [_crm_dstat(r, pace) for r in d.itertuples()]
+    multi = d["f"].nunique() > 1
+    d["item_l"] = [f"{i} ({f_})" if multi else i for i, f_ in zip(d["item"], d["f"])]
+    return d
+
+
+def _crm_dept_tot(g, mk):
+    pace = 1.0 if (not g.empty and g["closed"].astype(bool).all()) else _crm_pace(mk)
+    lf = g[(g["has_base"]) & g["base_value"].notna()]
+    base = float(lf["base_value"].sum())
+    tgt = float(lf["tgt_value"].fillna(lf["base_value"]).sum())
+    act = float(lf["act_val"].sum())
+    s_ = g["dstat"]
+    return dict(pace=pace, base=base, tgt=tgt, act=act, bal=tgt - act, tp=((1 - tgt / base) * 100) if base > 0 else None,
+                ap=((1 - act / (base * pace)) * 100) if base > 0 else None, n=len(g), n_tgt=int(pd.to_numeric(lf["tgt_red"], errors="coerce").notna().sum()),
+                n_met=int(s_.isin(["Target Met", "On Track"]).sum()), n_over=int((s_ == "Over Baseline").sum()), n_miss=int(s_.isin(["Target Missed", "Above Pace", "Behind Target"]).sum()),
+                new_act=float(g.loc[~g["has_base"], "act_val"].sum()))
+
+
+def _crm_dept_state(t):
+    if t["base"] <= 0:
+        return "No Baseline"
+    if t["n_tgt"] == 0:
+        return "Target Not Set"
+    if t["act"] > t["base"] + 1e-9:
+        return "Over Baseline"
+    if t["pace"] >= 1:
+        return "Target Missed" if t["act"] > t["tgt"] + 1e-9 else "Target Met"
+    if t["act"] > t["base"] * t["pace"] + 1e-9:
+        return "Above Pace"
+    return "Behind Target" if t["act"] > t["tgt"] * t["pace"] + 1e-9 else "On Track"
+
+
+def _crm_dept_attn(g, limit=6):
+    """[(level, plain text)] - the items the department head must look at (received more than the target)"""
+    d = g[g["dstat"].isin(CRM_DSTAT_WATCH)]
+    if d.empty:
+        return []
+    d = d.assign(_x=d["act_val"] - pd.to_numeric(d["tgt_value"], errors="coerce").fillna(0)).sort_values("_x", ascending=False).head(limit)
+    out = []
+    for r in d.itertuples():
+        over = r.act_qty - r.tq
+        txt = f"{r.item_l}: target {_inrq(r.tq)} {r.uom}, received {_inrq(r.act_qty)} {r.uom}"
+        if over > 1e-9:
+            txt += f" - {_inrq(over)} {r.uom} above target" + (f" (excess Tk {_inr(r.act_val - r.tgt_value, 0)})" if r.tgt_value == r.tgt_value else "")
+        else:
+            txt += " - running faster than the target pace for this point of the month"
+        out.append(("r" if r.dstat == "Over Baseline" else "a", txt))
+    return out
+
+
+def _crm_qsig(v):
+    if v is None or v != v:
+        return "-"
+    c = "#16A34A" if v > 1e-9 else ("#DC2626" if v < -1e-9 else "#475569")
+    return f"<b style='color:{c}'>{'+' if v > 1e-9 else ''}{_inrq(v) or '0'}</b>"
+
+
+def _crm_spct(v, tgt):
+    """achieved reduction % (minus = received MORE than last month) coloured against the target %"""
+    if v is None or v != v:
+        return "-"
+    if tgt is not None and tgt == tgt:
+        c = "#16A34A" if v >= tgt - 1e-9 else ("#D97706" if v >= 0 else "#DC2626")
+    else:
+        c = "#16A34A" if v >= 0 else "#DC2626"
+    return f"<b style='color:{c}'>{v:+.1f}%</b>"
+
+
+_CRM_DEPT_COLS = [("SL", "x", "sl"), ("Item", "i", "t"), ("UOM", "u", "t"), ("Last Month Qty (Baseline)", "bq", "n"), ("Reduction Target Qty", "rq", "n"), ("Target Qty", "tq", "n"),
+                  ("Actual Received Qty", "aq", "n"), ("Balance Qty", "bl", "raw"), ("Target %", "tp", "raw"), ("Achieved %", "ap", "raw"), ("Progress", "pb", "raw"),
+                  ("Target Value (Tk)", "tv", "m"), ("Actual Value (Tk)", "av", "m"), ("Value Balance (Tk)", "vb", "raw"), ("Status", "st", "raw")]
+
+
+def _crm_dept_item_rows(d, limit=300):
+    d = d.assign(_o=d["dstat"].map(CRM_DSTAT_ORDER)).sort_values(["_o", "vbal"], ascending=[True, True]).head(limit)
+    rows = []
+    for r in d.itertuples():
+        hb = bool(r.has_base) and r.base_qty == r.base_qty and r.base_qty > 0
+        tgt = r.tgt_pct if r.tgt_pct == r.tgt_pct else None
+        pb = ""
+        if hb:
+            col = CRM_DSTAT_COL.get(r.dstat, "#64748B")
+            pw = min(r.act_qty / r.base_qty * 100, 130) / 1.3
+            tm = min(r.tq / r.base_qty * 100, 130) / 1.3
+            pb = f"<div class='crm-pbar'><div class='crm-bar' style='--c:{col}'><i style='width:{pw:.1f}%'></i><u style='left:{tm:.1f}%' title='Target'></u></div></div>"
+        rows.append({"i": r.item_l, "u": r.uom, "bq": r.base_qty, "rq": (r.tgt_red if r.tgt_red == r.tgt_red else None), "tq": (r.tq if hb else None), "aq": r.act_qty,
+                     "bl": _crm_qsig(r.balq if hb else None), "tp": (f"{tgt:.1f}%" if tgt is not None else "-"), "ap": _crm_spct(r.ach_red, tgt), "pb": pb,
+                     "tv": (r.tgt_value if hb else None), "av": r.act_val, "vb": _crm_sav(r.vbal if hb else None),
+                     "st": f"<span class='pl {CRM_DSTAT_CLS[r.dstat]}'>{html_lib.escape(r.dstat)}</span>"})
+    return rows
+
+
+def _crm_dept_view(g, mk, sname):
+    t = _crm_dept_tot(g, mk)
+    stt = _crm_dept_state(t)
+    d1, d2 = _crm_bounds(mk)
+    basis = "Full month" if t["pace"] >= 1 else f"Month-to-date ({t['pace'] * 100:.0f}% of the month passed)"
+    ap_txt = f"{t['ap']:+.1f}%" if t["ap"] is not None else "-"
+    st.markdown(f"<div class='crm-hero'><div class='ic'>🏅</div><div><div class='t'>{html_lib.escape(str(sname))}</div>"
+                f"<div class='s'>Cost Reduction Scorecard · {html_lib.escape(_crm_label(mk))} · {html_lib.escape(basis)}</div></div>"
+                f"<div class='bd'><b>{ap_txt}</b><span>Achieved reduction · target {('%.1f%%' % t['tp']) if t['tp'] is not None else '-'}</span></div></div>", unsafe_allow_html=True)
+    good = t["bal"] >= 0
+    cards = [("🏁", "Baseline Value", _bdt(t["base"]), "last month issue", "#E2E8F0", "#0B2447"),
+             ("🎯", "Target Value", _bdt(t["tgt"]), f"target reduction {t['tp']:.1f}%" if t["tp"] is not None else "-", "#DBEAFE", "#1D4ED8"),
+             ("🧾", "Actual Received Value", _bdt(t["act"]), (f"+ new items {_bdt(t['new_act'])}" if t["new_act"] > 0 else "items with baseline"), "#FEF3C7", "#92400E"),
+             ("💰", "Value Balance", ("+" if t["bal"] > 0 else "") + _bdt(t["bal"]), "within target" if good else "over target", "#DCFCE7" if good else "#FEE2E2", "#15803D" if good else "#DC2626"),
+             ("🏆", "Achieved Reduction", ap_txt, f"target {t['tp']:.1f}%" if t["tp"] is not None else "no target", "#EDE9FE", "#6D28D9"),
+             ("✅", "Items on Target", f"{t['n_met']} / {t['n_tgt']}", f"{t['n_over']} over baseline · {t['n_miss']} behind / missed", "#E0F2FE", "#0B2447")]
+    st.markdown("<div class='scx-kpis'>" + "".join(f"<div class='scx-k' style='--bg:{bg};--vc:{vc}'><div class='ic'>{i}</div><div><div class='l'>{l}</div><div class='v'>{v}</div><div class='d'>{s}</div></div></div>"
+                                                    for i, l, v, s, bg, vc in cards) + "</div>", unsafe_allow_html=True)
+    if stt in ("No Baseline", "Target Not Set"):
+        st.markdown("<div class='crm-al b'><span>🔵</span><div><b>Ei department-er jonno ekhono reduction target set kora hoyni</b> - 'Baseline & Targets → Reduction targets' theke Target Qty boshan.</div></div>", unsafe_allow_html=True)
+    else:
+        cls = {"Target Met": "g", "On Track": "g", "Target Missed": "a", "Behind Target": "a", "Above Pace": "a", "Over Baseline": "r"}[stt]
+        msg = (f"Target reduction <b>{t['tp']:.1f}%</b> · achieved <b>{ap_txt}</b>. Allowed value {_bdt(t['tgt'])}, received {_bdt(t['act'])} - "
+               + (f"<b>{_bdt(t['bal'])} still within target.</b>" if good else f"<b>{_bdt(-t['bal'])} over target.</b>"))
+        st.markdown(f"<div class='crm-al {cls}'><span>{'🟢' if cls == 'g' else ('🟠' if cls == 'a' else '🔴')}</span><div><b>{html_lib.escape(stt)}</b> - {msg}</div></div>", unsafe_allow_html=True)
+    at = _crm_dept_attn(g)
+    if at:
+        st.markdown(_scx_band("🚨", "Items needing attention", "Target-er cheye beshi received"), unsafe_allow_html=True)
+        st.markdown("".join(f"<div class='crm-al {c}'><span>{'🔴' if c == 'r' else '🟠'}</span><div>{html_lib.escape(x)}</div></div>" for c, x in at), unsafe_allow_html=True)
+    st.markdown(_scx_band("📋", "Item-wise Target vs Actual", "Bar = actual vs last month · dark mark = target Qty"), unsafe_allow_html=True)
+    st.markdown(_scx_table(_CRM_DEPT_COLS, _crm_dept_item_rows(g)), unsafe_allow_html=True)
+    if len(g) > 300:
+        st.caption(f"Prothom 300-ti dekhano holo (mot {len(g):,}) - shob pete niche Print / PDF / Excel report nin.")
+    if t["pace"] < 1:
+        st.caption("Mash ekhono cholche: Achieved % ar Status baseline-er 'ekhon porjonto' ongsho (month-to-date) dhore hishab hoyeche.")
+
+
+def _crm_dept_board(d, mk):
+    rows = []
+    for (f_, s_), g in d.groupby(["f", "section"], sort=True):
+        t = _crm_dept_tot(g, mk)
+        rows.append((t, f"{s_} ({f_})" if d["f"].nunique() > 1 else s_, _crm_dept_state(t)))
+    rows.sort(key=lambda x: (x[0]["bal"] if x[0]["base"] > 0 else 1e18))
+    st.markdown(_scx_band("🏆", "All Departments - ranking", "Je department target-er cheye beshi nichche segulo age"), unsafe_allow_html=True)
+    st.markdown(_scx_table([("Department", "s", "t"), ("Items", "n", "n"), ("Baseline (Tk)", "b", "m"), ("Target (Tk)", "t", "m"), ("Actual Received (Tk)", "a", "m"), ("Value Balance (Tk)", "v", "raw"),
+                            ("Target %", "tp", "raw"), ("Achieved %", "ap", "raw"), ("Items on target", "o", "t"), ("Status", "st", "raw")],
+                           [{"s": nm, "n": t["n"], "b": t["base"], "t": t["tgt"], "a": t["act"], "v": _crm_sav(t["bal"] if t["base"] > 0 else None),
+                             "tp": (f"{t['tp']:.1f}%" if t["tp"] is not None else "-"), "ap": _crm_spct(t["ap"], t["tp"]), "o": f"{t['n_met']} / {t['n_tgt']}",
+                             "st": f"<span class='pl {CRM_DSTAT_CLS[s]}'>{html_lib.escape(s)}</span>"} for t, nm, s in rows]), unsafe_allow_html=True)
+    st.caption("Ekta department-er scorecard dekhte upore Department select korun.")
+
+
+def _crm_dept_doc(d, mk, units, ssel, status):
+    t0 = _crm_dept_tot(d, mk)
+    basis = "Full month" if t0["pace"] >= 1 else f"Month-to-date ({t0['pace'] * 100:.0f}% of the month passed)"
+    try:
+        ap = qdf("SELECT approved_by, approved_at FROM crm_targets WHERE factory_name = ANY(%s) AND month=%s ORDER BY id DESC LIMIT 1", (list(units), mk))
+        appr = f"{ap['approved_by'].iloc[0]} · {ap['approved_at'].iloc[0]}" if not ap.empty else "-"
+    except Exception:
+        appr = "-"
+    item_cols = [("SL", "i"), ("Item", "t"), ("UOM", "t"), ("Last Month Qty (Baseline)", "q"), ("Reduction Target Qty", "q"), ("Target Qty", "q"), ("Actual Received Qty", "q"), ("Balance Qty", "q"),
+                 ("Target %", "p"), ("Achieved %", "p"), ("Target Value (Tk)", "a"), ("Actual Value (Tk)", "a"), ("Value Balance (Tk)", "a"), ("Status", "t")]
+    blocks = []
+    for (f_, s_), g in d.groupby(["f", "section"], sort=True):
+        t = _crm_dept_tot(g, mk)
+        summ = _rp_sec([("Baseline Value (Tk)", "a"), ("Target Value (Tk)", "a"), ("Actual Received Value (Tk)", "a"), ("Value Balance (Tk)", "a"), ("Target Reduction %", "p"),
+                        ("Achieved Reduction %", "p"), ("Items on Target", "t"), ("Department Status", "t")],
+                       [[t["base"], t["tgt"], t["act"], t["bal"], t["tp"], t["ap"], f"{t['n_met']} of {t['n_tgt']}", _crm_dept_state(t)]],
+                       heading="1. DEPARTMENT SUMMARY", sub=f"{_crm_label(mk)} - {basis}")
+        gi = g.assign(_o=g["dstat"].map(CRM_DSTAT_ORDER)).sort_values(["_o", "vbal"], ascending=[True, True])
+        rows = [[n, r.item_l, r.uom, r.base_qty, (r.tgt_red if r.tgt_red == r.tgt_red else None), r.tq, r.act_qty, r.balq, (r.tgt_pct if r.tgt_pct == r.tgt_pct else None), r.ach_red,
+                 r.tgt_value, r.act_val, r.vbal, r.dstat] for n, r in enumerate(gi.itertuples(), 1)]
+        items = _rp_sec(item_cols, rows, ["TOTAL (items with baseline)", None, None, None, None, None, None, None, t["tp"], t["ap"], t["tgt"], t["act"], t["bal"], None],
+                        heading="2. ITEM-WISE TARGET vs ACTUAL RECEIVED", sub="Last month issue → reduction target → what the department actually received",
+                        note=(f"Items received without a baseline ({_bdt(t['new_act'])}) are listed but kept out of the totals." if t["new_act"] > 0 else None))
+        at = _crm_dept_attn(g, 10)
+        attn = _rp_sec([("SL", "i"), ("Message to Department Head", "t")], [[n, x] for n, (c, x) in enumerate(at, 1)], heading="3. ITEMS NEEDING ATTENTION", empty="All items are within target.")
+        blocks.append({"unit": f"{f_}  ·  Department: {s_}", "sections": [summ, items, attn]})
+    doc = _rp_doc("COST REDUCTION - DEPARTMENT HEAD REPORT", "Department Head Report", units, _crm_label(mk),
+                  [("Department", ssel), ("Basis", basis), ("Report Status", status), ("Targets approved by", appr)], "L", blocks,
+                  ["Last Month Qty (Baseline) = what the department received from the store in the previous month. Reduction Target Qty = the reduction approved by store management. Target Qty = Baseline - Reduction = the most the department should receive this month.",
+                   "Achieved % = how much less than last month the department actually received (a minus figure means it received MORE than last month). Compare it with Target %. For a running month it is measured against the baseline share up to today.",
+                   "Balance Qty = Target Qty - Actual Received Qty (minus = received more than target). Value Balance = Target Value - Actual Value (minus = excess cost). Items with no target are measured against their baseline.",
+                   "Actual Received = Store Issue entries for the department. Items issued with no baseline are listed but kept out of the totals."])
+    doc["kpis"] = [("🏁", "Baseline Value", f"Tk {t0['base']:,.0f}", "Last month issue", "slate"), ("🎯", "Target Value", f"Tk {t0['tgt']:,.0f}", (f"Target reduction {t0['tp']:.1f}%" if t0["tp"] is not None else "No target"), "blue"),
+                   ("🧾", "Actual Received Value", f"Tk {t0['act']:,.0f}", basis, "amber"), ("💰", "Value Balance", f"Tk {t0['bal']:,.0f}", "Target - Actual", "green" if t0["bal"] >= 0 else "red"),
+                   ("🏆", "Achieved Reduction", (f"{t0['ap']:+.1f}%" if t0["ap"] is not None else "-"), (f"Target {t0['tp']:.1f}%" if t0["tp"] is not None else "No target"), "teal")]
+    return doc
+
+
+def _crm_tab_dept(units, mk):
+    st.markdown(_CRM_DEPT_CSS, unsafe_allow_html=True)
+    st.markdown(_scx_band("🏅", f"Department Head Report - {_crm_label(mk)}", "Last month issue → Reduction target → Actual received → Achievement % (Qty ar Taka dutoi)"), unsafe_allow_html=True)
+    df = _crm_frame(units, mk)
+    if df.empty:
+        st.markdown("<div class='scx-empty'><div class='e'>🏅</div><b>Ei mashe baseline ba issue nei</b><span>Age 'Baseline & Targets' theke baseline ar target set korun.</span></div>", unsafe_allow_html=True)
+        return
+    d = _crm_dept_prep(df, mk)
+    ALL = "All Departments"
+    secs = sorted(set(d["section"]))
+    c = st.columns([2, 3])
+    ssel = c[0].selectbox("🏭 Department / Section", [ALL] + secs, key="crm_dept_sel")
+    dd = d if ssel == ALL else d[d["section"] == ssel]
+    if ssel == ALL:
+        _crm_dept_board(d, mk)
+    else:
+        _crm_dept_view(dd, mk, ssel)
+    if st.toggle("🖨 Premium Department Head report (A4 / PDF / Excel)", key="crm_dept_print"):
+        _rp_show(_crm_dept_doc(dd, mk, units, ssel, _crm_report_status(units, mk)))
+
+
 def tab_crm():
     st.markdown(_SCX_CSS + _CRM_CSS, unsafe_allow_html=True)
     try:
@@ -36876,7 +37230,7 @@ def tab_crm():
         if not _crm_single():
             c[1].markdown("<div style='height:30px'></div>", unsafe_allow_html=True)
             c[1].caption("Shob unit mile dekhano hocche. Baseline / target / month closing-er jonno ekta Unit select korun.")
-        sec = lazy_tab_select(["📊 Monitor", "🧾 Baseline & Targets", "🔒 Month Closing", "📚 History & Trend"], "lz_crm")
+        sec = lazy_tab_select(["📊 Monitor", "🧾 Baseline & Targets", "🔒 Month Closing", "📚 History & Trend", "🏅 Department Report"], "lz_crm")
         try:
             if sec == 0:
                 _crm_dashboard(units, mk)
@@ -36884,8 +37238,10 @@ def tab_crm():
                 _crm_tab_base(units, mk)
             elif sec == 2:
                 _crm_tab_close(units, mk)
-            else:
+            elif sec == 3:
                 _crm_tab_history(units, mk)
+            else:
+                _crm_tab_dept(units, mk)
         except Exception as e:
             st.error(f"Page load kora jayni: {e}")
 
