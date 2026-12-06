@@ -31597,6 +31597,9 @@ if ACL_SETTINGS_ROUTE not in TAB_NAMES:  # Settings: registered right after Asse
 NAV_SUBCON = "🧪 Sub-Contract Chemicals"
 if NAV_SUBCON not in TAB_NAMES:          # after Settings -> existing RENDERERS indexes are unchanged; it is dispatched by name below
     TAB_NAMES.append(NAV_SUBCON)         # must be registered BEFORE the guard below, else a click on it is reset to Dashboard
+NAV_CRM = "📉 Cost Reduction Monitor"
+if NAV_CRM not in TAB_NAMES:             # same rule: registered before the guard, dispatched by name below
+    TAB_NAMES.append(NAV_CRM)
 if st.session_state.get(NAV_KEY) not in TAB_NAMES:
     st.session_state[NAV_KEY] = TAB_NAMES[0]  # Dashboard is the first page for new sessions.
 
@@ -35782,6 +35785,1111 @@ def tab_subcon():
             st.error(f"Page load kora jayni: {e}")
 
 
+# ============================================================
+#  COST REDUCTION MONITOR  (new page - additive: new crm_* tables only; existing issue / stock / budget data is only READ)
+#  Baseline (last month's issue per Section + Item) -> Reduction target -> Daily actual issue -> Month closing -> next month's baseline.
+#  Dec-2026 = initial manual baseline;  Jan-2027 onward = the closed month's actual issue becomes the baseline automatically.
+#  Items are linked by the item's own ID (inventory sl_no), so renaming an item never breaks the history.
+# ============================================================
+NAV_CRM = "📉 Cost Reduction Monitor"
+CRM_SCHEMA_V = 1
+CRM_SRC_INIT, CRM_SRC_AUTO, CRM_SRC_NEW = "Initial Manual Baseline", "Automatically Transferred Baseline", "Approved New Item Baseline"
+CRM_STATE = {"new": ("New Item – Baseline Not Available", "unp"), "review": ("Baseline needs review", "pend"), "none": ("No issue", "unp"),
+             "over": ("Over baseline", "late"), "pace": ("Above pace", "part"), "met": ("Target met", "paid"), "ontrack": ("Target on track", "paid"), "below": ("Below baseline", "rate")}
+_CRM_CSS = """<style>
+.pl.late{background:#FEE2E2;color:#991B1B}
+.crm-chips{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin:0 0 12px}
+.crm-chip{background:linear-gradient(135deg,#0B2447,#173A73);color:#fff;border-radius:14px;padding:10px 14px;box-shadow:0 6px 16px rgba(11,36,71,.22)}
+.crm-chip .l{font-size:10.5px;letter-spacing:.8px;text-transform:uppercase;opacity:.75;font-weight:700}.crm-chip .v{font-size:14.5px;font-weight:800;margin-top:2px;line-height:1.25}
+.crm-sec{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:12px;margin:4px 0 14px}
+.crm-card{background:#fff;border:1px solid #E2E8F0;border-radius:16px;padding:14px 16px;box-shadow:0 2px 12px rgba(11,36,71,.07);border-top:5px solid var(--c)}
+.crm-card .h{display:flex;justify-content:space-between;align-items:center;gap:8px}.crm-card .n{font-size:15px;font-weight:800;color:#0B2447}
+.crm-card .g{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px;margin:8px 0;font-size:12px;color:#475569}.crm-card .g b{display:block;font-size:14px;color:#0F172A}
+.crm-bar{position:relative;height:10px;border-radius:999px;background:#E2E8F0;overflow:visible;margin:10px 0 4px}
+.crm-bar i{display:block;height:100%;border-radius:999px;background:var(--c)}.crm-bar u{position:absolute;top:-4px;bottom:-4px;width:3px;background:#0B2447;border-radius:2px}
+.crm-card .f{font-size:11.5px;color:#64748B}
+.crm-al{display:flex;gap:10px;align-items:flex-start;border-radius:12px;padding:9px 13px;margin:0 0 7px;font-size:13px;border:1px solid}
+.crm-al.r{background:#FEF2F2;border-color:#FCA5A5;color:#7F1D1D}.crm-al.a{background:#FFFBEB;border-color:#FCD34D;color:#78350F}.crm-al.b{background:#EFF6FF;border-color:#93C5FD;color:#1E3A8A}
+.crm-al.g{background:#F0FDF4;border-color:#86EFAC;color:#14532D}
+@media (max-width:1000px){.crm-chips{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>"""
+
+
+def ensure_crm_tables():
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""CREATE TABLE IF NOT EXISTS crm_baseline (
+                id SERIAL PRIMARY KEY, factory_name TEXT NOT NULL, month TEXT NOT NULL, section_id INTEGER, section_name TEXT NOT NULL,
+                item_sl INTEGER NOT NULL, item_name TEXT, category TEXT, uom TEXT, base_qty REAL, base_rate REAL, base_value REAL,
+                source TEXT NOT NULL, status TEXT DEFAULT 'Approved', note TEXT DEFAULT '', created_by TEXT, created_at TEXT, locked BOOLEAN DEFAULT FALSE)""")
+            cur.execute("CREATE INDEX IF NOT EXISTS ix_crm_base ON crm_baseline (factory_name, month)")
+            cur.execute("""CREATE TABLE IF NOT EXISTS crm_targets (
+                id SERIAL PRIMARY KEY, factory_name TEXT NOT NULL, month TEXT NOT NULL, section_name TEXT NOT NULL, item_sl INTEGER DEFAULT 0,
+                target_pct REAL, target_qty REAL, note TEXT DEFAULT '', approved_by TEXT, approved_at TEXT)""")
+            cur.execute("CREATE INDEX IF NOT EXISTS ix_crm_tgt ON crm_targets (factory_name, month)")
+            cur.execute("""CREATE TABLE IF NOT EXISTS crm_months (
+                factory_name TEXT NOT NULL, month TEXT NOT NULL, status TEXT DEFAULT 'Open', closed_by TEXT, closed_at TEXT, summary TEXT DEFAULT '',
+                PRIMARY KEY (factory_name, month))""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS crm_snapshot (
+                id SERIAL PRIMARY KEY, factory_name TEXT NOT NULL, month TEXT NOT NULL, section_id INTEGER, section_name TEXT, item_sl INTEGER,
+                item_name TEXT, category TEXT, uom TEXT, base_qty REAL, base_value REAL, base_source TEXT, base_status TEXT, tgt_pct REAL, tgt_red_qty REAL,
+                act_qty REAL, act_value REAL, issues INTEGER, miss INTEGER)""")
+            cur.execute("CREATE INDEX IF NOT EXISTS ix_crm_snap ON crm_snapshot (factory_name, month)")
+            cur.execute("""CREATE TABLE IF NOT EXISTS crm_snapshot_arch (
+                id SERIAL PRIMARY KEY, factory_name TEXT, month TEXT, section_name TEXT, item_sl INTEGER, item_name TEXT, category TEXT, uom TEXT,
+                base_qty REAL, base_value REAL, base_source TEXT, tgt_pct REAL, tgt_red_qty REAL, act_qty REAL, act_value REAL,
+                archived_by TEXT, archived_at TEXT, reason TEXT)""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS crm_log (
+                id SERIAL PRIMARY KEY, factory_name TEXT, month TEXT, action TEXT, reason TEXT DEFAULT '', done_by TEXT, done_at TEXT)""")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _crm_ensure():
+    run_once_per_process(f"crm_tables_v{CRM_SCHEMA_V}", ensure_crm_tables)
+
+
+def _crm_can():
+    """baseline / target / closing: Store Manager or Executive (never the view-only roles)"""
+    return (bool(st.session_state.get("user")) and st.session_state.get("role") in ("Store Manager", "Executive")
+            and acl_level(NAV_CRM) == "edit")
+
+
+def _crm_need_mgr():
+    if not _crm_can():
+        raise ValueError("Ei kaj shudhu Store Manager / Executive korte parben.")
+
+
+def _crm_now():
+    return local_now().strftime("%d-%b-%Y %I:%M %p")
+
+
+def _crm_norm(s):
+    return " ".join(str(s or "").split()).lower()
+
+
+def _crm_f(x):
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return None if v != v else v
+
+
+def _crm_bounds(mk):
+    y, m = int(mk[:4]), int(mk[5:7])
+    return date(y, m, 1), date(y, m, calendar.monthrange(y, m)[1])
+
+
+def _crm_shift(mk, n):
+    y, m = int(mk[:4]), int(mk[5:7])
+    t = y * 12 + (m - 1) + n
+    return f"{t // 12:04d}-{t % 12 + 1:02d}"
+
+
+def _crm_label(mk):
+    return datetime.strptime(mk, "%Y-%m").strftime("%B %Y")
+
+
+def _crm_pace(mk):
+    """share of the month that has passed (1.0 for a finished month)"""
+    d1, d2 = _crm_bounds(mk)
+    today = local_now().date()
+    if today > d2:
+        return 1.0
+    if today < d1:
+        return 0.0
+    return max(min((today - d1).days + 1, d2.day) / d2.day, 1.0 / d2.day)
+
+
+def _crm_units():
+    return [FAC] if (FAC and "CONSOLIDATED" not in FAC) else list(FACTORIES)
+
+
+def _crm_single():
+    return bool(FAC) and "CONSOLIDATED" not in FAC
+
+
+def _crm_status_of(f, mk):
+    r = qdf("SELECT status FROM crm_months WHERE factory_name=%s AND month=%s", (f, mk))
+    return str(r["status"].iloc[0]) if not r.empty else "Open"
+
+
+def _crm_sections(units):
+    """[(factory, section_id, name)] from the Requisition-Issue section list"""
+    try:
+        d = qdf_c("SELECT factory_name, id, section_name FROM ri_sections WHERE factory_name = ANY(%s) ORDER BY section_name", (list(units),))
+    except Exception:
+        return []
+    return [(r["factory_name"], int(r["id"]), r["section_name"]) for _, r in d.iterrows()] if not d.empty else []
+
+
+def _crm_actual_live(units, mk):
+    """actual issue per Section + Item for the month (quantity x the rate saved with the issue, else the item's current rate)"""
+    d1, d2 = _crm_bounds(mk)
+    sql, p = period_sql("t.date", d1, d2)
+    rate = "COALESCE(NULLIF(t.unit_price_at_tx,0), NULLIF(i.unit_price,0))"
+    return qdf_c(f"""SELECT t.factory_name, COALESCE(NULLIF(TRIM(t.section),''),'(Section not given)') AS section, t.sl_no AS item_sl,
+                            MAX(COALESCE(NULLIF(i.item_name,''), t.item_name, '')) AS item, MAX(COALESCE(NULLIF(TRIM(i.category),''),'(No budget category)')) AS cat,
+                            MAX(COALESCE(NULLIF(i.unit_name,''),'Pcs')) AS uom, SUM(COALESCE(t.qty,0)) AS qty,
+                            SUM(COALESCE(t.qty,0) * COALESCE({rate}, 0)) AS val, COUNT(*) AS n,
+                            SUM(CASE WHEN {rate} IS NULL THEN 1 ELSE 0 END) AS miss
+                     FROM transactions t LEFT JOIN inventory i ON i.sl_no=t.sl_no AND i.factory_name=t.factory_name
+                     WHERE t.factory_name = ANY(%s) AND t.trans_type = ANY(%s){sql}
+                     GROUP BY t.factory_name, 2, t.sl_no""", tuple([list(units), list(ISSUE_TYPES)] + p))
+
+
+_CRM_COLS = ["f", "section", "section_id", "sl", "item", "cat", "uom", "base_qty", "base_rate", "base_value", "base_source", "base_status", "has_base",
+             "tgt_pct", "tgt_red", "act_qty", "act_val", "issues", "miss", "closed"]
+
+
+def _crm_frame_unit(f, mk):
+    """one standard table for a unit and month: closed month -> the saved snapshot (never recomputed); open month -> live"""
+    closed = _crm_status_of(f, mk) == "Closed"
+    rows = []
+    if closed:
+        sn = qdf("SELECT * FROM crm_snapshot WHERE factory_name=%s AND month=%s", (f, mk))
+        for r in sn.itertuples():
+            bq, bv = _crm_f(r.base_qty), _crm_f(r.base_value)
+            rows.append(dict(f=f, section=r.section_name, section_id=r.section_id, sl=int(r.item_sl), item=r.item_name or "", cat=r.category or "", uom=r.uom or "",
+                             base_qty=bq, base_rate=(bv / bq if bq and bv is not None else None), base_value=bv, base_source=r.base_source or "", base_status=r.base_status or "",
+                             has_base=bool(r.base_source), tgt_pct=_crm_f(r.tgt_pct), tgt_red=_crm_f(r.tgt_red_qty), act_qty=float(r.act_qty or 0), act_val=float(r.act_value or 0),
+                             issues=int(r.issues or 0), miss=int(r.miss or 0), closed=True))
+        return pd.DataFrame(rows, columns=_CRM_COLS)
+    b = qdf("SELECT * FROM crm_baseline WHERE factory_name=%s AND month=%s", (f, mk))
+    a = _crm_actual_live([f], mk)
+    t = qdf("SELECT * FROM crm_targets WHERE factory_name=%s AND month=%s", (f, mk))
+    inv = qdf_c("SELECT sl_no, item_name, COALESCE(NULLIF(TRIM(category),''),'(No budget category)') AS cat, COALESCE(NULLIF(unit_name,''),'Pcs') AS uom FROM inventory WHERE factory_name=%s", (f,))
+    cur = {int(r.sl_no): (r.item_name, r.cat, r.uom) for r in inv.itertuples()} if not inv.empty else {}
+    key = lambda sec, sl: (_crm_norm(sec), int(sl))
+    data = {}
+    for r in b.itertuples():
+        nm, cat, uom = cur.get(int(r.item_sl), (r.item_name, r.category, r.uom))
+        bq, bv = _crm_f(r.base_qty), _crm_f(r.base_value)
+        data[key(r.section_name, r.item_sl)] = dict(f=f, section=r.section_name, section_id=r.section_id, sl=int(r.item_sl), item=nm or "", cat=cat or "", uom=uom or "",
+                                                    base_qty=bq, base_rate=_crm_f(r.base_rate), base_value=bv, base_source=r.source, base_status=r.status or "Approved", has_base=True,
+                                                    act_qty=0.0, act_val=0.0, issues=0, miss=0, closed=False)
+    secid = {_crm_norm(n): i for ff, i, n in _crm_sections([f])}
+    for r in a.itertuples():
+        k = key(r.section, r.item_sl)
+        if k not in data:
+            data[k] = dict(f=f, section=r.section, section_id=secid.get(_crm_norm(r.section)), sl=int(r.item_sl), item=r.item or "", cat=r.cat, uom=r.uom, base_qty=None, base_rate=None,
+                           base_value=None, base_source="", base_status="", has_base=False, act_qty=0.0, act_val=0.0, issues=0, miss=0, closed=False)
+        x = data[k]
+        x.update(act_qty=float(r.qty or 0), act_val=float(r.val or 0), issues=int(r.n or 0), miss=int(r.miss or 0))
+        if r.item:
+            x["item"], x["cat"], x["uom"] = r.item, r.cat, r.uom
+    tmap = {(_crm_norm(r.section_name), int(r.item_sl or 0)): (_crm_f(r.target_pct), _crm_f(r.target_qty)) for r in t.itertuples()}
+    for k, x in data.items():
+        o, dflt = tmap.get((k[0], x["sl"])), tmap.get((k[0], 0))
+        bq, pct, red = x["base_qty"], None, None
+        if bq and bq > 0:
+            if o and o[1] and o[1] > 0:
+                red, pct = o[1], o[1] / bq * 100
+            elif o and o[0] is not None:
+                pct, red = o[0], bq * o[0] / 100
+            elif dflt and dflt[0] is not None:
+                pct, red = dflt[0], bq * dflt[0] / 100
+        x["tgt_pct"], x["tgt_red"] = pct, red
+    return pd.DataFrame(list(data.values()), columns=_CRM_COLS)
+
+
+def _crm_frame(units, mk):
+    parts = [x for x in (_crm_frame_unit(f, mk) for f in units) if not x.empty]
+    df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=_CRM_COLS)
+    return _crm_derive(df, mk)
+
+
+def _crm_derive(df, mk):
+    """target, savings, achievement and a status for every row"""
+    if df.empty:
+        for c in ("tgt_cons", "tgt_value", "tgt_saving", "act_saving", "ach", "state", "var_qty"):
+            df[c] = pd.Series(dtype="object")
+        return df
+    df = df.copy()
+    for c in ("base_qty", "base_rate", "base_value", "tgt_pct", "tgt_red"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    pace = _crm_pace(mk)
+    closed = df["closed"].astype(bool)
+    pace_r = pd.Series([1.0 if c else pace for c in closed], index=df.index)
+    df["tgt_cons"] = df["base_qty"] - df["tgt_red"]
+    df["tgt_value"] = df["base_value"] * (1 - df["tgt_pct"].fillna(0) / 100)
+    df["tgt_saving"] = df["base_value"] - df["tgt_value"]
+    df["act_saving"] = df["base_value"] - df["act_val"]
+    df["var_qty"] = df["base_qty"] - df["act_qty"]
+    df["ach"] = [(s / t * 100) if (t and t > 0 and s == s) else None for s, t in zip(df["act_saving"], df["tgt_saving"])]
+    st_ = []
+    for r, p in zip(df.itertuples(), pace_r):
+        eps = 1e-9
+        if not r.has_base:
+            st_.append("new")
+        elif r.base_status == "Needs Review" or r.base_qty != r.base_qty:
+            st_.append("review")
+        elif r.act_qty <= eps:
+            st_.append("none")
+        elif r.act_qty > r.base_qty + eps:
+            st_.append("over")
+        elif r.act_qty > r.base_qty * p + eps:
+            st_.append("pace")
+        elif r.tgt_cons == r.tgt_cons and r.act_qty <= r.tgt_cons * p + eps:
+            st_.append("met" if p >= 1 else "ontrack")
+        else:
+            st_.append("below")
+    df["state"] = st_
+    return df
+
+
+def _crm_totals(df, mk):
+    """like-for-like totals (items that have an approved baseline) + pace for the running month"""
+    pace = 1.0 if (not df.empty and df["closed"].astype(bool).all()) else _crm_pace(mk)
+    lf = df[(df["has_base"]) & df["base_value"].notna()] if not df.empty else df
+    base = float(lf["base_value"].sum()) if not lf.empty else 0.0
+    tgt = float((lf["tgt_value"].fillna(lf["base_value"])).sum()) if not lf.empty else 0.0
+    act = float(lf["act_val"].sum()) if not lf.empty else 0.0
+    base_td, tgt_td = base * pace, tgt * pace
+    sav_td, tsav_td = base_td - act, base_td - tgt_td
+    return dict(pace=pace, base=base, base_td=base_td, tgt=tgt, tgt_td=tgt_td, act=act, sav_td=sav_td, tsav_td=tsav_td, ach=(sav_td / tsav_td * 100) if tsav_td > 0 else None,
+                all_act=float(df["act_val"].sum()) if not df.empty else 0.0, new_act=float(df.loc[~df["has_base"], "act_val"].sum()) if not df.empty else 0.0,
+                n_red=int(df["state"].isin(["met", "ontrack", "below"]).sum()) if not df.empty else 0, n_over=int(df["state"].isin(["over", "pace"]).sum()) if not df.empty else 0,
+                n_new=int((df["state"] == "new").sum()) if not df.empty else 0, n_rev=int((df["state"] == "review").sum()) if not df.empty else 0,
+                miss=int(df["miss"].sum()) if not df.empty else 0, issues=int(df["issues"].sum()) if not df.empty else 0)
+
+
+def _crm_report_status(units, mk):
+    sts = [_crm_status_of(f, mk) for f in units]
+    if sts and all(s == "Closed" for s in sts):
+        return "Closed"
+    d1, d2 = _crm_bounds(mk)
+    n = sum(int(x) for x in qdf_c("SELECT COUNT(*) AS n FROM transactions t WHERE t.factory_name = ANY(%s) AND t.trans_type = ANY(%s)" + period_sql("t.date", d1, d2)[0],
+                                  tuple([list(units), list(ISSUE_TYPES)] + period_sql("t.date", d1, d2)[1]))["n"])
+    if n == 0:
+        return "Open"
+    return "Ready for Closing" if local_now().date() > d2 else "In Progress"
+
+
+def _crm_months(units):
+    ms = {local_now().strftime("%Y-%m")}
+    for q_ in ("SELECT DISTINCT month AS m FROM crm_baseline WHERE factory_name = ANY(%s)", "SELECT DISTINCT month AS m FROM crm_months WHERE factory_name = ANY(%s)"):
+        d = qdf(q_, (list(units),))
+        ms |= set(d["m"].astype(str)) if not d.empty else set()
+    return sorted(ms, reverse=True)
+
+
+def _crm_pill(state):
+    lab, cls = CRM_STATE[state]
+    return f"<span class='pl {cls}'>{html_lib.escape(lab)}</span>"
+
+
+def _crm_bulk(table, cols, rows):
+    """one INSERT per 150 rows instead of one per row (remote database)"""
+    for i in range(0, len(rows), 150):
+        ch = rows[i:i + 150]
+        run(f"INSERT INTO {table} ({', '.join(cols)}) VALUES " + ", ".join("(" + ",".join(["%s"] * len(cols)) + ")" for _ in ch), tuple(v for r in ch for v in r))
+
+
+@tx
+def crm_save_baseline(fac, mk, lines, source):
+    """lines = [{section, sl, qty, rate, value, note}] - the initial manual baseline, or a baseline approved for a new / reviewed item.
+    value = qty x rate when both are given. A closed month (or a locked row) can never be changed here."""
+    _crm_need_mgr()
+    user = st.session_state.get("user", "")
+    if _crm_status_of(fac, mk) == "Closed":
+        raise ValueError(f"{_crm_label(mk)} bondho (Closed) - baseline bodlano jabe na. Prothome Month Closing tab theke Reopen korun.")
+    secid = {_crm_norm(n): i for ff, i, n in _crm_sections([fac])}
+    inv = {int(r.sl_no): r for r in qdf("SELECT sl_no, item_name, COALESCE(NULLIF(TRIM(category),''),'(No budget category)') AS cat, COALESCE(NULLIF(unit_name,''),'Pcs') AS uom FROM inventory WHERE factory_name=%s", (fac,)).itertuples()}
+    n = 0
+    for ln in lines:
+        sl, sec = int(ln["sl"]), (ln["section"] or "").strip()
+        if not sec or sl not in inv:
+            raise ValueError("Section ba item paoa jayni.")
+        q_, r_, v_ = _crm_f(ln.get("qty")), _crm_f(ln.get("rate")), _crm_f(ln.get("value"))
+        if q_ is not None and r_ is not None:
+            v_ = q_ * r_
+        if v_ is None and q_ is None:
+            raise ValueError(f"{inv[sl].item_name}: Qty / Rate / Value kichu dewa hoyni.")
+        if r_ is None and q_ and v_ is not None:
+            r_ = v_ / q_
+        ex = run("SELECT id, locked, status FROM crm_baseline WHERE factory_name=%s AND month=%s AND LOWER(TRIM(section_name))=LOWER(%s) AND item_sl=%s", (fac, mk, sec, sl))
+        if ex and ex[0][1] and ex[0][2] != "Needs Review":
+            raise ValueError(f"{inv[sl].item_name} ({sec}): baseline lock kora - bodlano jabe na.")
+        if ex:
+            run("""UPDATE crm_baseline SET base_qty=%s, base_rate=%s, base_value=%s, status='Approved', source=%s, note=%s, created_by=%s, created_at=%s WHERE id=%s""",
+                (q_, r_, v_, source, ln.get("note") or "", user, _crm_now(), int(ex[0][0])))
+        else:
+            run("""INSERT INTO crm_baseline (factory_name, month, section_id, section_name, item_sl, item_name, category, uom, base_qty, base_rate, base_value,
+                   source, status, note, created_by, created_at, locked) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'Approved',%s,%s,%s,FALSE)""",
+                (fac, mk, secid.get(_crm_norm(sec)), sec, sl, inv[sl].item_name, inv[sl].cat, inv[sl].uom, q_, r_, v_, source, ln.get("note") or "", user, _crm_now()))
+        n += 1
+    run("INSERT INTO crm_log (factory_name, month, action, reason, done_by, done_at) VALUES (%s,%s,%s,%s,%s,%s)", (fac, mk, "BASELINE", f"{n} line(s) - {source}", user, _crm_now()))
+    audit("CRM_BASELINE", f"{fac} {mk}: {n} baseline line(s) saved ({source})")
+    return n
+
+
+@tx
+def crm_delete_baseline(fac, mk, ids):
+    _crm_need_mgr()
+    if _crm_status_of(fac, mk) == "Closed":
+        raise ValueError("Month bondho - baseline delete kora jabe na.")
+    k = run("SELECT COUNT(*) FROM crm_baseline WHERE id = ANY(%s) AND factory_name=%s AND month=%s AND COALESCE(locked,FALSE)=FALSE", ([int(i) for i in ids], fac, mk))
+    run("DELETE FROM crm_baseline WHERE id = ANY(%s) AND factory_name=%s AND month=%s AND COALESCE(locked,FALSE)=FALSE", ([int(i) for i in ids], fac, mk))
+    audit("CRM_BASELINE_DEL", f"{fac} {mk}: {int(k[0][0])} baseline line(s) deleted")
+    return int(k[0][0])
+
+
+@tx
+def crm_save_targets(fac, mk, section_pct, item_rows):
+    """section_pct = {section: pct or None}  (section default);  item_rows = [(section, sl, pct, qty)]  (item override: reduction % or reduction qty)"""
+    _crm_need_mgr()
+    user = st.session_state.get("user", "")
+    if _crm_status_of(fac, mk) == "Closed":
+        raise ValueError("Month bondho - target bodlano jabe na.")
+
+    def put(sec, sl, pct, qty):
+        ex = run("SELECT id FROM crm_targets WHERE factory_name=%s AND month=%s AND LOWER(TRIM(section_name))=LOWER(%s) AND item_sl=%s", (fac, mk, sec, sl))
+        if pct is None and qty is None:
+            if ex:
+                run("DELETE FROM crm_targets WHERE id=%s", (int(ex[0][0]),))
+            return 0
+        if ex:
+            run("UPDATE crm_targets SET target_pct=%s, target_qty=%s, approved_by=%s, approved_at=%s WHERE id=%s", (pct, qty, user, _crm_now(), int(ex[0][0])))
+        else:
+            run("INSERT INTO crm_targets (factory_name, month, section_name, item_sl, target_pct, target_qty, approved_by, approved_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                (fac, mk, sec, sl, pct, qty, user, _crm_now()))
+        return 1
+    n = sum(put(s_, 0, _crm_f(p), None) for s_, p in section_pct.items()) + sum(put(s_, int(sl), _crm_f(p), _crm_f(q_)) for s_, sl, p, q_ in item_rows)
+    run("INSERT INTO crm_log (factory_name, month, action, reason, done_by, done_at) VALUES (%s,%s,%s,%s,%s,%s)", (fac, mk, "TARGET", f"{n} target(s) approved", user, _crm_now()))
+    audit("CRM_TARGET", f"{fac} {mk}: {n} reduction target(s) approved")
+    return max(n, 1)
+
+
+@tx
+def crm_close_month(fac, mk):
+    """Freeze the month: save the final numbers, lock the baseline, and turn the actual issue into NEXT month's baseline."""
+    _crm_need_mgr()
+    user = st.session_state.get("user", "")
+    if _crm_status_of(fac, mk) == "Closed":
+        raise ValueError(f"{_crm_label(mk)} age-i bondho kora ache.")
+    df = _crm_derive(_crm_frame_unit(fac, mk), mk)
+    if df.empty:
+        raise ValueError("Ei mashe kono baseline / issue nei - bondho korar kichu nei.")
+    nxt = _crm_shift(mk, 1)
+    if _crm_status_of(fac, nxt) == "Closed":
+        raise ValueError(f"{_crm_label(nxt)} age-i bondho - age oita Reopen korun.")
+    run("DELETE FROM crm_snapshot WHERE factory_name=%s AND month=%s", (fac, mk))
+    cols = ["factory_name", "month", "section_id", "section_name", "item_sl", "item_name", "category", "uom", "base_qty", "base_value", "base_source", "base_status",
+            "tgt_pct", "tgt_red_qty", "act_qty", "act_value", "issues", "miss"]
+    nn = lambda v: None if (v is None or v != v) else float(v)
+    _crm_bulk("crm_snapshot", cols, [(fac, mk, (int(r.section_id) if r.section_id == r.section_id and r.section_id is not None else None), r.section, int(r.sl), r.item, r.cat, r.uom,
+                                      nn(r.base_qty), nn(r.base_value), (r.base_source if r.has_base else ""), r.base_status, nn(r.tgt_pct), nn(r.tgt_red), float(r.act_qty), float(r.act_val),
+                                      int(r.issues), int(r.miss)) for r in df.itertuples()])
+    # next month's baseline = this month's actual (items that had issues); items with a baseline but NO issue come as 'Needs Review' - never silently zero
+    run("DELETE FROM crm_baseline WHERE factory_name=%s AND month=%s AND source=%s", (fac, nxt, CRM_SRC_AUTO))
+    have = {(_crm_norm(r[0]), int(r[1])) for r in run("SELECT section_name, item_sl FROM crm_baseline WHERE factory_name=%s AND month=%s", (fac, nxt))}
+    brow, review = [], 0
+    for r in df.itertuples():
+        if (_crm_norm(r.section), int(r.sl)) in have:
+            continue
+        if r.act_qty > 1e-9:
+            brow.append((fac, nxt, (int(r.section_id) if r.section_id == r.section_id and r.section_id is not None else None), r.section, int(r.sl), r.item, r.cat, r.uom,
+                         float(r.act_qty), (r.act_val / r.act_qty if r.act_val else None), float(r.act_val), CRM_SRC_AUTO, "Approved", f"From {mk} actual issue", user, _crm_now(), True))
+        elif r.has_base:
+            review += 1
+            brow.append((fac, nxt, (int(r.section_id) if r.section_id == r.section_id and r.section_id is not None else None), r.section, int(r.sl), r.item, r.cat, r.uom,
+                         None, None, None, CRM_SRC_AUTO, "Needs Review", f"No issue in {mk} - baseline needs review", user, _crm_now(), True))
+    _crm_bulk("crm_baseline", ["factory_name", "month", "section_id", "section_name", "item_sl", "item_name", "category", "uom", "base_qty", "base_rate", "base_value",
+                               "source", "status", "note", "created_by", "created_at", "locked"], brow)
+    run("UPDATE crm_baseline SET locked=TRUE WHERE factory_name=%s AND month=%s", (fac, mk))
+    tot = _crm_totals(df, mk)
+    summ = f"issue value {tot['all_act']:,.2f}; baseline {tot['base']:,.2f}; saving {tot['sav_td']:,.2f}; {len(brow) - review} baseline(s) transferred, {review} need review"
+    run("""INSERT INTO crm_months (factory_name, month, status, closed_by, closed_at, summary) VALUES (%s,%s,'Closed',%s,%s,%s)
+           ON CONFLICT (factory_name, month) DO UPDATE SET status='Closed', closed_by=EXCLUDED.closed_by, closed_at=EXCLUDED.closed_at, summary=EXCLUDED.summary""",
+        (fac, mk, user, _crm_now(), summ))
+    run("INSERT INTO crm_months (factory_name, month, status) VALUES (%s,%s,'Open') ON CONFLICT (factory_name, month) DO NOTHING", (fac, nxt))
+    run("INSERT INTO crm_log (factory_name, month, action, reason, done_by, done_at) VALUES (%s,%s,%s,%s,%s,%s)", (fac, mk, "CLOSE", summ, user, _crm_now()))
+    audit("CRM_CLOSE", f"{fac}: {mk} closed - {summ}")
+    return {"items": len(df), "next": nxt, "transferred": len(brow) - review, "review": review, "value": tot["all_act"]}
+
+
+@tx
+def crm_reopen_month(fac, mk, reason):
+    """Controlled correction: the saved numbers are archived (not lost), the month opens again, the auto-made next baseline is removed and is rebuilt when the month is closed again."""
+    _crm_need_mgr()
+    user = st.session_state.get("user", "")
+    if not (reason or "").strip():
+        raise ValueError("Reopen korar karon likhun.")
+    if _crm_status_of(fac, mk) != "Closed":
+        raise ValueError("Ei month bondho nei.")
+    nxt = _crm_shift(mk, 1)
+    if _crm_status_of(fac, nxt) == "Closed":
+        raise ValueError(f"{_crm_label(nxt)} bondho - age oita Reopen korun.")
+    run("""INSERT INTO crm_snapshot_arch (factory_name, month, section_name, item_sl, item_name, category, uom, base_qty, base_value, base_source, tgt_pct, tgt_red_qty, act_qty,
+           act_value, archived_by, archived_at, reason)
+           SELECT factory_name, month, section_name, item_sl, item_name, category, uom, base_qty, base_value, base_source, tgt_pct, tgt_red_qty, act_qty, act_value, %s, %s, %s
+           FROM crm_snapshot WHERE factory_name=%s AND month=%s""", (user, _crm_now(), reason.strip(), fac, mk))
+    run("DELETE FROM crm_snapshot WHERE factory_name=%s AND month=%s", (fac, mk))
+    run("DELETE FROM crm_baseline WHERE factory_name=%s AND month=%s AND source=%s", (fac, nxt, CRM_SRC_AUTO))
+    run("UPDATE crm_baseline SET locked=FALSE WHERE factory_name=%s AND month=%s AND source<>%s", (fac, mk, CRM_SRC_AUTO))
+    run("UPDATE crm_months SET status='Open', summary=%s WHERE factory_name=%s AND month=%s", (f"Reopened by {user}: {reason.strip()}", fac, mk))
+    run("INSERT INTO crm_log (factory_name, month, action, reason, done_by, done_at) VALUES (%s,%s,%s,%s,%s,%s)", (fac, mk, "REOPEN", reason.strip(), user, _crm_now()))
+    audit("CRM_REOPEN", f"{fac}: {mk} reopened - {reason.strip()}")
+    return True
+
+
+def _crm_pct(v, good_high=True):
+    if v is None or v != v:
+        return "-"
+    c = "#16A34A" if (v >= 100 if good_high else v <= 100) else ("#D97706" if v >= 50 else "#DC2626")
+    return f"<b style='color:{c}'>{v:,.0f}%</b>"
+
+
+def _crm_money(v):
+    return "-" if v is None or v != v else _inr(v, 0)
+
+
+def _crm_sav(v):
+    if v is None or v != v:
+        return "-"
+    return f"<b style='color:{'#16A34A' if v >= 0 else '#DC2626'}'>{'+' if v > 0 else ''}{_inr(v, 0)}</b>"
+
+
+def _crm_daily(units, mk):
+    d1, d2 = _crm_bounds(mk)
+    sql, p = period_sql("t.date", d1, d2)
+    rate = "COALESCE(NULLIF(t.unit_price_at_tx,0), NULLIF(i.unit_price,0))"
+    return qdf_c(f"""SELECT {_sql_date('t.date')} AS d, COALESCE(NULLIF(TRIM(t.section),''),'(Section not given)') AS section,
+                            COALESCE(NULLIF(TRIM(i.category),''),'(No budget category)') AS cat, SUM(COALESCE(t.qty,0) * COALESCE({rate}, 0)) AS val, COUNT(*) AS n
+                     FROM transactions t LEFT JOIN inventory i ON i.sl_no=t.sl_no AND i.factory_name=t.factory_name
+                     WHERE t.factory_name = ANY(%s) AND t.trans_type = ANY(%s){sql} GROUP BY 1, 2, 3""", tuple([list(units), list(ISSUE_TYPES)] + p))
+
+
+def _crm_history_df(units):
+    """one line per closed month (from the saved snapshot) - like-for-like baseline / target / actual"""
+    d = qdf("""SELECT month,
+                      SUM(CASE WHEN COALESCE(base_source,'')<>'' AND base_value IS NOT NULL THEN base_value END) AS base,
+                      SUM(CASE WHEN COALESCE(base_source,'')<>'' AND base_value IS NOT NULL THEN base_value * (1 - COALESCE(tgt_pct,0)/100.0) END) AS tgt,
+                      SUM(CASE WHEN COALESCE(base_source,'')<>'' AND base_value IS NOT NULL THEN act_value END) AS act,
+                      SUM(act_value) AS act_all, COUNT(*) AS items
+               FROM crm_snapshot WHERE factory_name = ANY(%s) GROUP BY month ORDER BY month""", (list(units),))
+    if d.empty:
+        return d
+    for c in ("base", "tgt", "act", "act_all"):
+        d[c] = pd.to_numeric(d[c], errors="coerce").fillna(0.0)
+    return d
+
+
+def _crm_trend_table(units, live_mk=None, live_tot=None):
+    h = _crm_history_df(units)
+    rows = [dict(month=r.month, base=r.base, tgt=r.tgt, act=r.act, items=int(r.items), live=False, saving=r.base - r.act, tsaving=r.base - r.tgt, proj=r.act) for r in h.itertuples()] if not h.empty else []
+    if live_mk and live_tot and live_mk not in {r["month"] for r in rows} and (live_tot["base"] > 0 or live_tot["act"] > 0):
+        pc = live_tot["pace"]          # a running month is compared like-for-like: savings against the baseline TO DATE, actual projected to month end
+        rows.append(dict(month=live_mk, base=live_tot["base"], tgt=live_tot["tgt"], act=live_tot["act"], items=0, live=True, saving=live_tot["sav_td"],
+                         tsaving=live_tot["tsav_td"], proj=(live_tot["act"] / pc) if pc >= 0.2 else None))
+    t = pd.DataFrame(rows).sort_values("month").reset_index(drop=True) if rows else pd.DataFrame(columns=["month", "base", "tgt", "act", "items", "live", "saving", "tsaving", "proj"])
+    if not t.empty:
+        t["ach"] = [(s_ / ts * 100) if ts > 0 else None for s_, ts in zip(t["saving"], t["tsaving"])]
+        t["mom"] = [None if i == 0 or p is None or p != p else ((p / t["proj"].iloc[i - 1] - 1) * 100 if t["proj"].iloc[i - 1] else None) for i, p in enumerate(t["proj"])]
+    return t
+
+
+def _crm_alerts(units, mk, df, tot, daily):
+    out = []
+    A = lambda cls, txt: out.append(f"<div class='crm-al {cls}'><span>{'🔴' if cls == 'r' else ('🟠' if cls == 'a' else ('🔵' if cls == 'b' else '🟢'))}</span><div>{txt}</div></div>")
+    over = df[df["state"] == "over"].sort_values("act_val", ascending=False)
+    if len(over):
+        A("r", f"<b>{len(over)} item already above its whole-month baseline:</b> " + ", ".join(html_lib.escape(str(x)) for x in over["item"].head(4)) + (" …" if len(over) > 4 else ""))
+    pace = df[df["state"] == "pace"]
+    if len(pace):
+        A("a", f"<b>{len(pace)} item running above the baseline pace</b> for this point of the month.")
+    lf = df[(df["has_base"]) & df["base_value"].notna()]
+    if not lf.empty and tot["pace"] > 0:
+        g = lf.groupby("section").agg(b=("base_value", "sum"), a=("act_val", "sum"))
+        for sname, r in g.iterrows():
+            if r["b"] > 0 and r["a"] > r["b"]:
+                A("r", f"<b>Section {html_lib.escape(str(sname))}</b> has crossed its full-month baseline: issued {_bdt(r['a'])} vs baseline {_bdt(r['b'])}.")
+            elif r["b"] > 0 and r["a"] > r["b"] * tot["pace"] * 1.05 and tot["pace"] < 1:
+                A("a", f"<b>Section {html_lib.escape(str(sname))}</b> is {((r['a'] / (r['b'] * tot['pace'])) - 1) * 100:,.0f}% above the baseline pace ({_bdt(r['a'])} issued so far).")
+    if tot["n_new"]:
+        A("b", f"<b>{tot['n_new']} item issued with no baseline</b> (New Item – Baseline Not Available). Approve a baseline in <i>Baseline & Targets → New item / review</i>.")
+    if tot["n_rev"]:
+        A("a", f"<b>{tot['n_rev']} item had no issue last month</b> - its baseline is waiting for review (not treated as zero).")
+    if tot["miss"]:
+        A("a", f"<b>{tot['miss']} issue line(s) have no rate</b> - their value is not counted in the issued value.")
+    try:
+        d1, d2 = _crm_bounds(mk)
+        sql, p = period_sql("t.date", d1, d2)
+        up = int(qdf_c("SELECT COUNT(*) AS n FROM transactions t WHERE t.factory_name = ANY(%s) AND t.trans_type = ANY(%s) AND COALESCE(t.verification_status,'') ILIKE '%%pending%%'" + sql,
+                       tuple([list(units), list(ISSUE_TYPES)] + p))["n"].iloc[0])
+        if up:
+            A("a", f"<b>{up} issue entr{'y' if up == 1 else 'ies'} not yet physically verified</b> in this month.")
+    except Exception:
+        pass
+    if not daily.empty and mk == local_now().strftime("%Y-%m"):
+        last = max(daily["d"])
+        gap = (local_now().date() - last).days
+        if gap >= 3:
+            A("a", f"<b>No issue entry for {gap} days</b> (last entry {last:%d-%b-%Y}) - check that daily issues are being entered.")
+    if not out:
+        A("g", "<b>All clear</b> - no warnings for the selected month.")
+    return out
+
+
+def _crm_section_cards(df, tot):
+    lf = df[(df["has_base"]) & df["base_value"].notna()]
+    secs = sorted(set(df["section"]))
+    cards = []
+    for s_ in secs:
+        g, gl = df[df["section"] == s_], lf[lf["section"] == s_]
+        b, t_, a = float(gl["base_value"].sum()), float(gl["tgt_value"].fillna(gl["base_value"]).sum()), float(gl["act_val"].sum())
+        newa = float(g.loc[~g["has_base"], "act_val"].sum())
+        pace = tot["pace"]
+        sav = b * pace - a
+        over = int(g["state"].isin(["over"]).sum())
+        col = "#DC2626" if (b > 0 and a > b) else ("#D97706" if (b > 0 and a > b * pace) else ("#16A34A" if b > 0 else "#64748B"))
+        pw = min((a / b * 100) if b > 0 else 0, 130) / 1.3
+        tm = min((t_ / b * 100) if b > 0 else 0, 130) / 1.3
+        ach = (sav / (b * pace - t_ * pace) * 100) if (b * pace - t_ * pace) > 0 else None
+        cards.append(f"<div class='crm-card' style='--c:{col}'><div class='h'><span class='n'>{html_lib.escape(str(s_))}</span>"
+                     f"<span class='pl {'late' if col == '#DC2626' else ('part' if col == '#D97706' else ('paid' if col == '#16A34A' else 'unp'))}'>"
+                     f"{'Over baseline' if col == '#DC2626' else ('Above pace' if col == '#D97706' else ('On track' if col == '#16A34A' else 'No baseline'))}</span></div>"
+                     f"<div class='g'><div>Baseline<b>{_bdt(b)}</b></div><div>Target<b>{_bdt(t_)}</b></div><div>Actual (so far)<b>{_bdt(a)}</b></div>"
+                     f"<div>Savings<b style='color:{'#16A34A' if sav >= 0 else '#DC2626'}'>{'+' if sav > 0 else ''}{_bdt(sav)}</b></div></div>"
+                     f"<div class='crm-bar'><i style='width:{pw:.1f}%'></i><u style='left:{tm:.1f}%' title='Target'></u></div>"
+                     f"<div class='f'>Achievement {('%.0f%%' % ach) if ach is not None else '-'} · {len(g)} items"
+                     + (f" · {over} over baseline" if over else "") + (f" · new-item issue {_bdt(newa)}" if newa > 0 else "") + "</div></div>")
+    return "<div class='crm-sec'>" + "".join(cards) + "</div>"
+
+
+def _crm_item_rows(df, limit=300):
+    order = {"over": 0, "pace": 1, "new": 2, "review": 3, "below": 4, "ontrack": 5, "met": 6, "none": 7}
+    d = df.assign(_o=df["state"].map(order)).sort_values(["_o", "act_val"], ascending=[True, False]).head(limit)
+    rows = []
+    for r in d.itertuples():
+        rows.append({"s": r.section, "c": r.cat, "i": r.item, "u": r.uom, "bq": r.base_qty, "bv": _crm_money(r.base_value), "tq": r.tgt_cons, "aq": r.act_qty, "av": _crm_money(r.act_val),
+                     "vq": r.var_qty, "sv": _crm_sav(r.act_saving if r.has_base else None), "ac": _crm_pct(r.ach), "st": _crm_pill(r.state)})
+    return rows
+
+
+_CRM_ITEM_COLS = [("SL", "s", "sl"), ("Section", "s", "t"), ("Item Category", "c", "t"), ("Item", "i", "t"), ("UOM", "u", "t"), ("Baseline Qty", "bq", "n"), ("Baseline Value", "bv", "raw"),
+                  ("Target Qty", "tq", "n"), ("Actual Qty", "aq", "n"), ("Actual Value", "av", "raw"), ("Qty Saved", "vq", "n"), ("Savings (Tk)", "sv", "raw"),
+                  ("Achievement", "ac", "raw"), ("Status", "st", "raw")]
+
+
+def _crm_charts(fdf, mk, units, tot, daily_f):
+    try:
+        import altair as alt
+    except Exception:
+        return
+    c1, c2 = st.columns(2)
+    lf = fdf[(fdf["has_base"]) & fdf["base_value"].notna()]
+    with c1.container(border=True):
+        st.markdown(_scx_band("📊", "Monthly Consumption Comparison", "Baseline vs Target vs Actual - Section-wise (Tk)"), unsafe_allow_html=True)
+        if lf.empty:
+            st.caption("Baseline nei.")
+        else:
+            g = lf.groupby("section").agg(Baseline=("base_value", "sum"), Target=("tgt_value", lambda s: s.fillna(0).sum()), Actual=("act_val", "sum")).reset_index()
+            g["Target"] = [t if t > 0 else b for t, b in zip(g["Target"], g["Baseline"])]
+            lg = g.melt("section", var_name="Type", value_name="Taka")
+            ch = alt.Chart(lg).mark_bar(cornerRadiusTopLeft=5, cornerRadiusTopRight=5).encode(
+                x=alt.X("section:N", title=None, sort=None), xOffset="Type:N", y=alt.Y("Taka:Q", title="Tk"),
+                color=alt.Color("Type:N", scale=alt.Scale(domain=["Baseline", "Target", "Actual"], range=["#94A3B8", "#1D4ED8", "#16A34A"]), legend=alt.Legend(orient="top", title=None)),
+                tooltip=["section", "Type", alt.Tooltip("Taka:Q", format=",.0f")]).properties(height=270)
+            st.altair_chart(ch, use_container_width=True)
+    with c2.container(border=True):
+        st.markdown(_scx_band("📈", "Daily Issue Monitoring", "Cumulative issue vs baseline / target pace"), unsafe_allow_html=True)
+        d1, d2 = _crm_bounds(mk)
+        if daily_f.empty:
+            st.caption("Ei mashe ekhono issue nei.")
+        else:
+            days = pd.date_range(d1, d2)
+            dd = daily_f.groupby("d")["val"].sum()
+            dd.index = pd.to_datetime(dd.index)
+            dv = dd.reindex(days, fill_value=0.0)
+            today = pd.Timestamp(local_now().date())
+            n = len(days)
+            tl = pd.DataFrame({"Day": days, "Daily": dv.values, "Actual (cumulative)": dv.cumsum().values,
+                               "Baseline pace": [tot["base"] * (i + 1) / n for i in range(n)], "Target pace": [tot["tgt"] * (i + 1) / n for i in range(n)]})
+            tl.loc[tl["Day"] > today, "Actual (cumulative)"] = None
+            lg = tl.melt("Day", value_vars=["Actual (cumulative)", "Baseline pace", "Target pace"], var_name="Line", value_name="Taka")
+            lines = alt.Chart(lg.dropna()).mark_line(strokeWidth=3).encode(
+                x=alt.X("Day:T", title=None), y=alt.Y("Taka:Q", title="Cumulative Tk"),
+                color=alt.Color("Line:N", scale=alt.Scale(domain=["Actual (cumulative)", "Baseline pace", "Target pace"], range=["#16A34A", "#94A3B8", "#1D4ED8"]), legend=alt.Legend(orient="top", title=None)),
+                strokeDash=alt.condition(alt.datum.Line == "Actual (cumulative)", alt.value([1, 0]), alt.value([5, 4])),
+                tooltip=["Day:T", "Line", alt.Tooltip("Taka:Q", format=",.0f")])
+            bars = alt.Chart(tl[tl["Daily"] > 0]).mark_bar(color="#BFDBFE", size=7).encode(x="Day:T", y=alt.Y("Daily:Q", title=None), tooltip=["Day:T", alt.Tooltip("Daily:Q", format=",.0f", title="Issued that day")])
+            st.altair_chart((bars + lines).resolve_scale(y="independent").properties(height=270), use_container_width=True)
+
+
+def _crm_dashboard(units, mk):
+    df = _crm_frame(units, mk)
+    daily = _crm_daily(units, mk)
+    secs = ["All Sections"] + sorted(set(df["section"])) if not df.empty else ["All Sections"]
+    cats = ["All Categories"] + sorted(set(df["cat"])) if not df.empty else ["All Categories"]
+    f = st.columns([1.6, 1.8, 1.2])
+    ssel = f[0].selectbox("🏭 Section", secs, key="crm_sec")
+    csel = f[1].selectbox("🗂 Item Category", cats, key="crm_cat")
+    f[2].markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+    f[2].button("↺ Reset", key="crm_reset", on_click=lambda: [st.session_state.pop(k, None) for k in ("crm_sec", "crm_cat")], use_container_width=True)
+    fdf = df
+    if not df.empty:
+        if ssel != "All Sections":
+            fdf = fdf[fdf["section"] == ssel]
+        if csel != "All Categories":
+            fdf = fdf[fdf["cat"] == csel]
+    daily_f = daily
+    if not daily.empty:
+        if ssel != "All Sections":
+            daily_f = daily_f[daily_f["section"] == ssel]
+        if csel != "All Categories":
+            daily_f = daily_f[daily_f["cat"] == csel]
+    tot = _crm_totals(fdf, mk)
+    src = sorted({x for x in fdf["base_source"] if x}) if not fdf.empty else []
+    status = _crm_report_status(units, mk)
+    sc = {"Open": "#94A3B8", "In Progress": "#60A5FA", "Ready for Closing": "#FBBF24", "Closed": "#4ADE80"}[status]
+    chips = [("Report Month", _crm_label(mk)), ("Section", ssel if ssel != "All Sections" else f"All Sections ({fdf['section'].nunique() if not fdf.empty else 0})"),
+             ("Item Category", csel if csel != "All Categories" else "All Categories"), ("Baseline Source", " + ".join(src) if src else "No baseline yet"),
+             ("Report Status", f"<span style='color:{sc}'>● {status}</span>")]
+    st.markdown("<div class='crm-chips'>" + "".join(f"<div class='crm-chip'><div class='l'>{l}</div><div class='v'>{v if l == 'Report Status' else html_lib.escape(str(v))}</div></div>" for l, v in chips) + "</div>", unsafe_allow_html=True)
+    if df.empty:
+        st.markdown("<div class='scx-empty'><div class='e'>📉</div><b>Ei mashe baseline ba issue nei</b><span>Prothom mash hole 'Baseline & Targets → Initial manual baseline' theke "
+                    f"{_crm_label(_crm_shift(mk, -1))}-er baseline likhun. Tarpor Store Issue entry holei ekhane shob dekha jabe.</span></div>", unsafe_allow_html=True)
+        return
+    part = f"<div class='d'>to date {_bdt(tot['base_td'])}</div>" if tot["pace"] < 1 else ""
+    cards = [("🏁", "Baseline Value", _bdt(tot["base"]), f"to date {_bdt(tot['base_td'])}" if tot["pace"] < 1 else "full month", "#E2E8F0", "#0B2447"),
+             ("🎯", "Reduction Target", _bdt(tot["tgt"]), f"target saving {_bdt(tot['base'] - tot['tgt'])}", "#DBEAFE", "#1D4ED8"),
+             ("🧾", "Actual Issue (so far)", _bdt(tot["act"]), (f"+ new items {_bdt(tot['new_act'])}" if tot["new_act"] > 0 else "items with baseline"), "#FEF3C7", "#92400E"),
+             ("💰", "Savings", ("+" if tot["sav_td"] > 0 else "") + _bdt(tot["sav_td"]), "vs baseline" + (" to date" if tot["pace"] < 1 else ""), "#DCFCE7" if tot["sav_td"] >= 0 else "#FEE2E2",
+              "#15803D" if tot["sav_td"] >= 0 else "#DC2626"),
+             ("🏆", "Achievement", (f"{tot['ach']:,.0f}%" if tot["ach"] is not None else "-"), "of target saving", "#EDE9FE", "#6D28D9"),
+             ("📦", "Items", f"{tot['n_red']} ↓ / {tot['n_over']} ↑", f"{tot['n_new']} new · {tot['n_rev']} to review", "#E0F2FE", "#0B2447")]
+    st.markdown("<div class='scx-kpis'>" + "".join(f"<div class='scx-k' style='--bg:{bg};--vc:{vc}'><div class='ic'>{i}</div><div><div class='l'>{l}</div><div class='v'>{v}</div><div class='d'>{s}</div></div></div>"
+                                                   for i, l, v, s, bg, vc in cards) + "</div>", unsafe_allow_html=True)
+    st.markdown(_scx_band("🚨", "Warnings & Alerts"), unsafe_allow_html=True)
+    st.markdown("".join(_crm_alerts(units, mk, fdf, tot, daily_f)), unsafe_allow_html=True)
+    st.markdown(_scx_band("🏭", "Section-wise Dashboard", "Bar = actual vs baseline · dark mark = target"), unsafe_allow_html=True)
+    st.markdown(_crm_section_cards(fdf, tot), unsafe_allow_html=True)
+    try:
+        _crm_charts(fdf, mk, units, tot, daily_f)
+    except Exception as e:
+        st.caption(f"Chart load hoyni: {e}")
+    lf = fdf[(fdf["has_base"]) & fdf["base_value"].notna()]
+    st.markdown(_scx_band("🗂", "Item Category-wise Summary"), unsafe_allow_html=True)
+    if lf.empty:
+        st.caption("Baseline nei.")
+    else:
+        g = lf.groupby("cat").agg(n=("sl", "count"), b=("base_value", "sum"), t=("tgt_value", lambda s: s.fillna(0).sum()), a=("act_val", "sum")).reset_index()
+        g["t"] = [t if t > 0 else b for t, b in zip(g["t"], g["b"])]
+        g["sv"] = g["b"] * tot["pace"] - g["a"]
+        g["ac"] = [(s / ((b - t) * tot["pace"]) * 100) if (b - t) > 0 else None for s, b, t in zip(g["sv"], g["b"], g["t"])]
+        rows = [{"c": r.cat, "n": r.n, "b": _crm_money(r.b), "t": _crm_money(r.t), "a": _crm_money(r.a), "s": _crm_sav(r.sv), "p": _crm_pct(r.ac)} for r in g.sort_values("b", ascending=False).itertuples()]
+        st.markdown(_scx_table([("Item Category", "c", "t"), ("Items", "n", "n"), ("Baseline (Tk)", "b", "raw"), ("Target (Tk)", "t", "raw"), ("Actual (Tk)", "a", "raw"),
+                                ("Savings (Tk)", "s", "raw"), ("Achievement", "p", "raw")], rows), unsafe_allow_html=True)
+    st.markdown(_scx_band("📋", "Item-wise Consumption", "Attention needed first"), unsafe_allow_html=True)
+    st.markdown(_scx_table(_CRM_ITEM_COLS, _crm_item_rows(fdf)), unsafe_allow_html=True)
+    if len(fdf) > 300:
+        st.caption(f"Prothom 300-ti dekhano holo (mot {len(fdf):,}) - Section / Category filter diye choto korun ba Print / Excel-e shob pabe.")
+    if st.toggle("🖨 Print-ready report (A4 / PDF / Excel)", key="crm_print"):
+        _rp_show(_crm_doc(fdf, tot, mk, units, ssel, csel, status))
+
+
+def _crm_doc(fdf, tot, mk, units, ssel, csel, status):
+    lf = fdf[(fdf["has_base"]) & fdf["base_value"].notna()]
+    secs = []
+    g = lf.groupby("section").agg(n=("sl", "count"), b=("base_value", "sum"), t=("tgt_value", lambda s: s.fillna(0).sum()), a=("act_val", "sum"), o=("state", lambda s: int((s == "over").sum()))).reset_index()
+    g["t"] = [t if t > 0 else b for t, b in zip(g["t"], g["b"])]
+    rows = []
+    for n, r in enumerate(g.sort_values("b", ascending=False).itertuples(), 1):
+        sv = r.b * tot["pace"] - r.a
+        rows.append([n, r.section, int(r.n), float(r.b), float(r.t), float(r.a), float(sv), ((sv / ((r.b - r.t) * tot["pace"]) * 100) if (r.b - r.t) > 0 else None), int(r.o)])
+    secs.append(_rp_sec([("SL", "i"), ("Section", "t"), ("Items", "i"), ("Baseline (Tk)", "a"), ("Target (Tk)", "a"), ("Actual (Tk)", "a"), ("Savings (Tk)", "a"), ("Achievement %", "p"), ("Items over baseline", "i")],
+                        rows, ["TOTAL", None, int(g["n"].sum()), float(g["b"].sum()), float(g["t"].sum()), float(g["a"].sum()), tot["sav_td"], tot["ach"], int(g["o"].sum())],
+                        heading="1. SECTION-WISE COST REDUCTION", sub=f"{_crm_label(mk)} - baseline {tot['base']:,.0f} Tk, actual so far {tot['act']:,.0f} Tk"))
+    gc = lf.groupby("cat").agg(n=("sl", "count"), b=("base_value", "sum"), t=("tgt_value", lambda s: s.fillna(0).sum()), a=("act_val", "sum")).reset_index()
+    gc["t"] = [t if t > 0 else b for t, b in zip(gc["t"], gc["b"])]
+    rows = [[n, r.cat, int(r.n), float(r.b), float(r.t), float(r.a), float(r.b * tot["pace"] - r.a)] for n, r in enumerate(gc.sort_values("b", ascending=False).itertuples(), 1)]
+    secs.append(_rp_sec([("SL", "i"), ("Item Category", "t"), ("Items", "i"), ("Baseline (Tk)", "a"), ("Target (Tk)", "a"), ("Actual (Tk)", "a"), ("Savings (Tk)", "a")], rows,
+                        ["TOTAL", None, int(gc["n"].sum()), float(gc["b"].sum()), float(gc["t"].sum()), float(gc["a"].sum()), tot["sav_td"]], heading="2. ITEM CATEGORY-WISE SUMMARY"))
+    lab = {k: v[0] for k, v in CRM_STATE.items()}
+    d = fdf.assign(_o=fdf["state"].map({"over": 0, "pace": 1, "new": 2, "review": 3, "below": 4, "ontrack": 5, "met": 6, "none": 7})).sort_values(["section", "_o", "act_val"], ascending=[True, True, False])
+    rows = [[n, r.section, r.cat, r.item, r.uom, r.base_qty, r.base_value, r.tgt_cons, r.act_qty, r.act_val, r.var_qty if r.has_base else None, r.act_saving if r.has_base else None,
+             r.ach, lab[r.state]] for n, r in enumerate(d.itertuples(), 1)]
+    secs.append(_rp_sec([("SL", "i"), ("Section", "t"), ("Item Category", "t"), ("Item", "t"), ("UOM", "t"), ("Baseline Qty", "q"), ("Baseline (Tk)", "a"), ("Target Qty", "q"), ("Actual Qty", "q"),
+                         ("Actual (Tk)", "a"), ("Qty Saved", "q"), ("Savings (Tk)", "a"), ("Achieve %", "p"), ("Status", "t")], rows,
+                        ["TOTAL", None, None, None, None, None, float(d["base_value"].sum()), None, None, float(d["act_val"].sum()), None, tot["sav_td"], tot["ach"], None], heading="3. ITEM-WISE DETAIL"))
+    blocks = [{"unit": ", ".join(units) if len(units) < 3 else "All units", "sections": secs}]
+    doc = _rp_doc("COST REDUCTION MONITORING REPORT", "Cost Reduction Monitoring Report", units, _crm_label(mk),
+                  [("Section", ssel), ("Item Category", csel), ("Report Status", status)], "L", blocks,
+                  ["Baseline = the previous month's finalized actual issue (first month: manual baseline). Target = the approved reduction for the month. Actual = Store Issue entries.",
+                   "Savings = baseline - actual (to date for a running month, using the share of the month that has passed). Achievement = savings / target saving.",
+                   "Items issued with no baseline are shown as 'New Item – Baseline Not Available' and are kept out of the savings figure."])
+    doc["kpis"] = [("🏁", "Baseline", f"Tk {tot['base']:,.0f}", "Full month", "slate"), ("🎯", "Target", f"Tk {tot['tgt']:,.0f}", "Reduction target", "blue"),
+                   ("🧾", "Actual", f"Tk {tot['act']:,.0f}", "Items with baseline", "amber"), ("💰", "Savings", f"Tk {tot['sav_td']:,.0f}", "vs baseline", "green" if tot["sav_td"] >= 0 else "red"),
+                   ("🏆", "Achievement", (f"{tot['ach']:,.0f}%" if tot["ach"] is not None else "-"), "Of target saving", "teal"), ("🆕", "New items", f"{tot['n_new']:,}", "No baseline", "red")]
+    return doc
+
+
+def _crm_base_table(df, show_ids=False):
+    rows = [{"s": r.section_name, "sid": r.section_id if r.section_id == r.section_id else "", "i": r.item_name, "id": r.item_sl, "c": r.category, "u": r.uom, "q": r.base_qty,
+             "r": r.base_rate, "v": r.base_value, "src": r.source, "st": r.status, "l": "🔒" if r.locked else "", "by": r.created_by} for r in df.itertuples()]
+    cols = [("SL", "s", "sl"), ("Section", "s", "t"), ("Sec ID", "sid", "t"), ("Item Category", "c", "t"), ("Item", "i", "t"), ("Item ID", "id", "t"), ("UOM", "u", "t"), ("Baseline Qty", "q", "n"),
+            ("Rate (Tk)", "r", "m"), ("Baseline Value (Tk)", "v", "m"), ("Source", "src", "t"), ("Status", "st", "t"), ("Lock", "l", "t"), ("Entered by", "by", "t")]
+    return _scx_table(cols, rows, {"s": f"TOTAL ({len(rows)})", "v": float(pd.to_numeric(df["base_value"], errors="coerce").sum())} if rows else None)
+
+
+def _crm_inventory(f):
+    return qdf_c("SELECT sl_no, COALESCE(prod_id,'') AS prod_id, item_name, COALESCE(size,'') AS size, COALESCE(unit_price,0) AS price, COALESCE(NULLIF(TRIM(category),''),'(No budget category)') AS cat "
+                 "FROM inventory WHERE factory_name=%s ORDER BY item_name", (f,))
+
+
+def _crm_tab_initial(f, mk, closed):
+    existing = qdf("SELECT * FROM crm_baseline WHERE factory_name=%s AND month=%s ORDER BY section_name, item_name", (f, mk))
+    prev = _crm_label(_crm_shift(mk, -1))
+    st.markdown(_scx_band("🧾", f"Initial Manual Baseline - {prev} (for the {_crm_label(mk)} report)",
+                          "Prothom mash-er jonno ekbar-i. Poroborti mash theke eta automatic hoy - abar likhte hobe na."), unsafe_allow_html=True)
+    auto = int((existing["source"] == CRM_SRC_AUTO).sum()) if not existing.empty else 0
+    if auto:
+        st.success(f"✅ {_crm_label(mk)}-er baseline age-i automatic transfer hoyeche ({auto} line) - manual baseline lagbe na.")
+    if not existing.empty:
+        st.markdown(_crm_base_table(existing), unsafe_allow_html=True)
+    if not _crm_can():
+        st.info("Baseline likhte shudhu Store Manager / Executive parben.")
+        return
+    if closed:
+        st.warning(f"{_crm_label(mk)} bondho - baseline lock. Bodlate hole Month Closing tab theke Reopen korun.")
+        return
+    gen = st.session_state.get("crm_gen", 0)
+    key = f"crm_lines_{gen}"
+    lines = st.session_state.setdefault(key, [])
+    secs = [n for ff, i, n in _crm_sections([f])]
+    inv = _crm_inventory(f)
+    if inv.empty:
+        st.warning("Inventory-te kono item nei.")
+        return
+    with st.container(border=True):
+        st.markdown(_scx_band("➕", "Baseline line add korun"), unsafe_allow_html=True)
+        c = st.columns([1.5, 2.6, 1, 1, 1])
+        sec = c[0].selectbox("Section", secs + ["✏ Onno Section (likhun)"], key=f"crm_s_{gen}") if secs else "✏ Onno Section (likhun)"
+        if sec.startswith("✏"):
+            sec = c[0].text_input("Section-er nam", key=f"crm_st_{gen}").strip()
+        labels = {f"{r.item_name} [{r.size or '-'}] · {r.prod_id or 'no code'}": r for r in inv.itertuples()}
+        pick = _scx_search_select("Item (nam / code likhe khujun)", list(labels), f"crm_i_{gen}")
+        r0 = labels[pick] if pick else None
+        qty = c[2].number_input("Qty", min_value=0.0, step=1.0, format="%g", key=f"crm_q_{gen}")
+        rate = c[3].number_input("Unit price", min_value=0.0, value=float(r0.price) if r0 is not None else 0.0, format="%.2f", key=f"crm_r_{gen}_{pick}")
+        c[4].metric("Value (Tk)", _inr(qty * rate, 0))
+        if st.button("➕ Line", key=f"crm_add_{gen}", type="primary", disabled=(r0 is None or not sec or qty <= 0)):
+            lines.append({"section": sec, "sl": int(r0.sl_no), "name": r0.item_name, "cat": r0.cat, "qty": float(qty), "rate": float(rate)})
+            st.rerun()
+        with st.expander("📋 Onek gulo ekshathe paste korun (Excel theke)"):
+            st.caption("Prottek line-e:  Section, Item code ba nam, Qty, Unit price   (tab ba comma diye alada)")
+            bulk = st.text_area("Paste", height=110, key=f"crm_bulk_{gen}", label_visibility="collapsed")
+            if st.button("Paste kora line gulo jug korun", key=f"crm_bulkadd_{gen}", disabled=not bulk.strip()):
+                byc = {str(r.prod_id).strip().lower(): r for r in inv.itertuples() if str(r.prod_id).strip()}
+                byn = {}
+                for r in inv.itertuples():
+                    byn.setdefault(str(r.item_name).strip().lower(), []).append(r)
+                add, bad = 0, []
+                for ln in bulk.replace("\t", ",").splitlines():
+                    p = [x.strip() for x in ln.split(",")]
+                    if len(p) < 3 or not p[0]:
+                        if ln.strip():
+                            bad.append(ln.strip()[:40])
+                        continue
+                    key_ = p[1].lower()
+                    r0_ = byc.get(key_) or (byn[key_][0] if len(byn.get(key_, [])) == 1 else None)
+                    q_ = _crm_f(p[2].replace(",", ""))
+                    pr = _crm_f(p[3]) if len(p) > 3 else (float(r0_.price) if r0_ is not None else None)
+                    if r0_ is None or q_ is None or pr is None:
+                        bad.append(ln.strip()[:40] + (" (item paoa jayni ba ek-er beshi)" if r0_ is None else ""))
+                        continue
+                    lines.append({"section": p[0], "sl": int(r0_.sl_no), "name": r0_.item_name, "cat": r0_.cat, "qty": q_, "rate": pr})
+                    add += 1
+                if bad:
+                    st.warning("Ei line gulo jug hoyni: " + "; ".join(bad[:8]))
+                if add:
+                    st.rerun()
+    if not lines:
+        return
+    with st.container(border=True):
+        st.markdown(_scx_band("✅", "Review & Save", f"{len(lines)} line"), unsafe_allow_html=True)
+        tbl = pd.DataFrame({"Remove": False, "Section": [x["section"] for x in lines], "Item Category": [x["cat"] for x in lines], "Item": [x["name"] for x in lines],
+                            "Qty": [x["qty"] for x in lines], "Unit price": [x["rate"] for x in lines]})
+        ed = st.data_editor(tbl, hide_index=True, use_container_width=True, key=f"crm_ed_{gen}_{len(lines)}", disabled=["Section", "Item Category", "Item"],
+                            column_config={"Qty": st.column_config.NumberColumn(min_value=0.0, format="%g"), "Unit price": st.column_config.NumberColumn(min_value=0.0, format="%.2f")})
+        final = []
+        for ln, r_ in zip(lines, ed.to_dict("records")):
+            ln["qty"], ln["rate"] = float(r_["Qty"] or 0), float(r_["Unit price"] or 0)
+            if not r_["Remove"]:
+                final.append(dict(ln))
+        st.caption(f"{len(final)} line · total baseline value Tk {_inr(sum(x['qty'] * x['rate'] for x in final), 0)} (Qty × Unit price)")
+        if len(final) < len(lines) and st.button("🗑 Remove kora line gulo soraon", key=f"crm_rm_{gen}"):
+            keep = {(x["section"], x["sl"]) for x in final}
+            st.session_state[key] = [x for x in lines if (x["section"], x["sl"]) in keep]
+            st.rerun()
+        if st.button(f"💾 Initial baseline save korun ({len(final)} line)", key=f"crm_save_{gen}", type="primary", disabled=not final, use_container_width=True) and guard():
+            n = crm_save_baseline(f, mk, final, CRM_SRC_INIT)
+            if n:
+                st.session_state["crm_gen"] = gen + 1
+                st.session_state.pop(key, None)
+                done(f"✅ {n} line baseline save hoyeche ({_crm_label(mk)}).")
+    if not existing.empty:
+        with st.expander("🗑 Vul baseline line delete (locked nay emon)"):
+            by = {int(r.id): r for r in existing.itertuples() if not r.locked}
+            if by:
+                sel = st.multiselect("Line", list(by), format_func=lambda i: f"{by[i].section_name} · {by[i].item_name} · {_inrq(by[i].base_qty)}", key="crm_delsel")
+                if sel and st.checkbox("Ami nishchit - delete", key="crm_delok") and st.button("🗑 Delete", key="crm_delbtn") and guard():
+                    done(f"{crm_delete_baseline(f, mk, sel)} line deleted.")
+            else:
+                st.caption("Delete-joggo line nei.")
+
+
+def _crm_tab_review(f, mk, closed):
+    df = _crm_frame([f], mk)
+    st.markdown(_scx_band("🆕", "New items & baselines that need review", "Authorized user eikhane baseline thik kore approve kore"), unsafe_allow_html=True)
+    new, rev = (df[df["state"] == "new"], df[df["state"] == "review"]) if not df.empty else (df, df)
+    if new.empty and rev.empty:
+        st.success("🎉 Review-er moto kono item nei.")
+        return
+    can = _crm_can() and not closed
+    gen = st.session_state.get("crm_rgen", 0)
+    if not new.empty:
+        st.markdown(f"**New Item – Baseline Not Available ({len(new)})** — ei mashe issue hoyeche kintu baseline nei. Baseline set korle ekhon theke tulona hobe.")
+        tbl = pd.DataFrame({"Approve": False, "Section": new["section"].values, "Item": new["item"].values, "Actual Qty": new["act_qty"].values,
+                            "Baseline Qty": new["act_qty"].values, "Unit price": [(v / q) if q else 0.0 for v, q in zip(new["act_val"], new["act_qty"])], "ID": new["sl"].values})
+        ed = st.data_editor(tbl, hide_index=True, use_container_width=True, key=f"crm_new_{gen}", disabled=["Section", "Item", "Actual Qty", "ID"] if can else list(tbl.columns),
+                            column_config={"Baseline Qty": st.column_config.NumberColumn(min_value=0.0, format="%g"), "Unit price": st.column_config.NumberColumn(min_value=0.0, format="%.2f"),
+                                           "Actual Qty": st.column_config.NumberColumn(format="%g")})
+        pick = ed[ed["Approve"].astype(bool)]
+        if can and st.button(f"✅ {len(pick)} item-er baseline approve korun", key=f"crm_newbtn_{gen}", type="primary", disabled=pick.empty) and guard():
+            n = crm_save_baseline(f, mk, [{"section": r["Section"], "sl": int(r["ID"]), "qty": float(r["Baseline Qty"]), "rate": float(r["Unit price"])} for r in pick.to_dict("records")], CRM_SRC_NEW)
+            st.session_state["crm_rgen"] = gen + 1
+            done(f"✅ {n}-ti new item-er baseline approve hoyeche.")
+    if not rev.empty:
+        st.markdown(f"**Baseline needs review ({len(rev)})** — gotto mash-e issue hoy ni, tai baseline automatic zero dhora hoy ni. Poriman likhun ba 'Zero' tick din.")
+        tbl = pd.DataFrame({"Approve": False, "Zero": False, "Section": rev["section"].values, "Item": rev["item"].values, "Baseline Qty": 0.0, "Unit price": rev["base_rate"].fillna(0.0).values, "ID": rev["sl"].values})
+        ed = st.data_editor(tbl, hide_index=True, use_container_width=True, key=f"crm_rev_{gen}", disabled=["Section", "Item", "ID"] if can else list(tbl.columns),
+                            column_config={"Baseline Qty": st.column_config.NumberColumn(min_value=0.0, format="%g"), "Unit price": st.column_config.NumberColumn(min_value=0.0, format="%.2f")})
+        pick = ed[ed["Approve"].astype(bool)]
+        bad = pick[(~pick["Zero"].astype(bool)) & (pick["Baseline Qty"].astype(float) <= 0)]
+        if len(bad):
+            st.warning("Qty 0 hole 'Zero' tick din (jate bujha jay ata review kore deya hoyeche).")
+        if can and st.button(f"✅ {len(pick)} line approve korun", key=f"crm_revbtn_{gen}", type="primary", disabled=(pick.empty or len(bad) > 0)) and guard():
+            n = crm_save_baseline(f, mk, [{"section": r["Section"], "sl": int(r["ID"]), "qty": (0.0 if r["Zero"] else float(r["Baseline Qty"])), "rate": float(r["Unit price"]),
+                                           "value": 0.0 if r["Zero"] else None} for r in pick.to_dict("records")], CRM_SRC_AUTO)
+            st.session_state["crm_rgen"] = gen + 1
+            done(f"✅ {n} line review hoye approve hoyeche.")
+
+
+def _crm_tab_targets(f, mk, closed):
+    df = _crm_frame([f], mk)
+    st.markdown(_scx_band("🎯", f"Reduction Target - {_crm_label(mk)}", "Prottek mashe notun kore approve korte hoy - ager mash-er target automatic dhora hoy na"), unsafe_allow_html=True)
+    can = _crm_can() and not closed
+    if closed:
+        st.warning("Month bondho - target lock.")
+    sections = sorted({x for x in (df["section"].tolist() if not df.empty else [])} | {n for ff, i, n in _crm_sections([f])})
+    if not sections:
+        st.info("Age baseline / section thakte hobe.")
+        return
+    tg = qdf("SELECT * FROM crm_targets WHERE factory_name=%s AND month=%s", (f, mk))
+    dflt = {_crm_norm(r.section_name): _crm_f(r.target_pct) for r in tg.itertuples() if int(r.item_sl or 0) == 0} if not tg.empty else {}
+    gen = st.session_state.get("crm_tgen", 0)
+    st.markdown("**Section default (reduction %)** — oi Section-er shob item-e lagbe (item alada set na korle)")
+    tbl = pd.DataFrame({"Section": sections, "Reduction %": [dflt.get(_crm_norm(s_)) for s_ in sections]})
+    ed = st.data_editor(tbl, hide_index=True, use_container_width=True, key=f"crm_tg_{gen}", disabled=["Section"] if can else list(tbl.columns),
+                        column_config={"Reduction %": st.column_config.NumberColumn(min_value=0.0, max_value=100.0, format="%.1f", help="Gotto mash-er cheye koto % kom chai (khali = target nei)")})
+    if can and st.button("💾 Section target approve korun", key=f"crm_tgbtn_{gen}", type="primary") and guard():
+        crm_save_targets(f, mk, {r["Section"]: r["Reduction %"] for r in ed.to_dict("records")}, [])
+        st.session_state["crm_tgen"] = gen + 1
+        done("✅ Section target approve hoyeche.")
+    st.markdown("**Item-wise alada target (ঐচ্ছিক)**")
+    base = df[(df["has_base"]) & df["base_qty"].notna()] if not df.empty else df
+    if can and not base.empty:
+        lab = {f"{r.section} · {r.item} · baseline {_inrq(r.base_qty)} {r.uom}": r for r in base.itertuples()}
+        pick = _scx_search_select("Item", list(lab), f"crm_ti_{gen}")
+        c = st.columns([1, 1, 1])
+        mode = c[0].radio("Target dhoron", ["Reduction %", "Reduction Qty"], horizontal=True, key=f"crm_tm_{gen}")
+        val = c[1].number_input("Poriman", min_value=0.0, format="%g", key=f"crm_tv_{gen}")
+        c[2].markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+        if c[2].button("Set item target", key=f"crm_tib_{gen}", disabled=not pick, use_container_width=True) and guard():
+            r0 = lab[pick]
+            crm_save_targets(f, mk, {}, [(r0.section, int(r0.sl), (val if mode == "Reduction %" else None), (val if mode == "Reduction Qty" else None))] if val > 0 else [(r0.section, int(r0.sl), None, None)])
+            st.session_state["crm_tgen"] = gen + 1
+            done("✅ Item target save hoyeche." if val > 0 else "Item target soriye deya hoyeche.")
+    it = tg[tg["item_sl"].fillna(0).astype(int) > 0] if not tg.empty else tg
+    if not it.empty and not df.empty:
+        nm = {int(r.sl): r.item for r in df.itertuples()}
+        st.markdown(_scx_table([("Section", "s", "t"), ("Item", "i", "t"), ("Reduction %", "p", "m"), ("Reduction Qty", "q", "n"), ("Approved by", "b", "t"), ("On", "a", "t")],
+                               [{"s": r.section_name, "i": nm.get(int(r.item_sl), f"#{int(r.item_sl)}"), "p": _crm_f(r.target_pct), "q": _crm_f(r.target_qty), "b": r.approved_by, "a": r.approved_at} for r in it.itertuples()]),
+                    unsafe_allow_html=True)
+
+
+def _crm_tab_base(units, mk):
+    sub = lazy_tab_select(["🧾 Initial manual baseline", "🆕 New item / review", "🎯 Reduction targets", "📜 Baseline history"], "lz_crm_b")
+    if sub == 3:
+        d = qdf("SELECT * FROM crm_baseline WHERE factory_name = ANY(%s) AND month=%s ORDER BY factory_name, section_name, item_name", (list(units), mk))
+        st.markdown(_scx_band("📜", f"Baseline history - {_crm_label(mk)}", "Kon baseline kothay theke eshechhe, ke likhechhe, lock achhe kina"), unsafe_allow_html=True)
+        st.markdown(_crm_base_table(d) if not d.empty else "<div class='scx-empty'><b>Ei mashe baseline nei</b></div>", unsafe_allow_html=True)
+        lg = qdf("SELECT done_at, done_by, month, action, reason FROM crm_log WHERE factory_name = ANY(%s) ORDER BY id DESC LIMIT 60", (list(units),))
+        if not lg.empty:
+            with st.expander("🕘 Baseline / Target / Closing log (audit trail)"):
+                st.markdown(_scx_table([("When", "a", "t"), ("By", "b", "t"), ("Month", "m", "t"), ("Action", "x", "t"), ("Details", "r", "t")],
+                                       [{"a": r.done_at, "b": r.done_by, "m": r.month, "x": r.action, "r": r.reason} for r in lg.itertuples()]), unsafe_allow_html=True)
+        return
+    if not _crm_single():
+        st.info("Baseline / target likhte upore ekta Unit select korun (CONSOLIDATED-e hoy na).")
+        return
+    f = units[0]
+    closed = _crm_status_of(f, mk) == "Closed"
+    (_crm_tab_initial, _crm_tab_review, _crm_tab_targets)[sub](f, mk, closed)
+
+
+def _crm_tab_close(units, mk):
+    st.markdown(_scx_band("🔒", f"Month Closing - {_crm_label(mk)}", "Confirm korar age shob dekhe nin. Close korle baseline lock hoy ar poroborti mash-er baseline automatic toiri hoy."), unsafe_allow_html=True)
+    if not _crm_single():
+        st.info("Month bondho korte upore ekta Unit select korun.")
+        return
+    f = units[0]
+    stt = _crm_status_of(f, mk)
+    nxt = _crm_shift(mk, 1)
+    if stt == "Closed":
+        r = qdf("SELECT closed_by, closed_at, summary FROM crm_months WHERE factory_name=%s AND month=%s", (f, mk)).iloc[0]
+        st.success(f"🔒 {_crm_label(mk)} bondho (Closed) - {r['closed_by']} · {r['closed_at']}")
+        st.caption(str(r["summary"]))
+        st.info(f"{_crm_label(nxt)}-er baseline automatic toiri hoyeche. Report Status = Closed, ei mash-er number ar kokhono bodlabe na.")
+        if _crm_can():
+            with st.expander("♻ Reopen (controlled correction - audit trail shoho)"):
+                st.warning("Reopen korle saved number archive hoy, ei mash abar khola hoy, ar auto-toiri poroborti baseline muche jay (abar close korle notun kore toiri hobe).")
+                rs = st.text_input("Reopen korar karon (dorkari)", key="crm_reopen_reason")
+                if st.checkbox("Ami bujhechi", key="crm_reopen_ok") and st.button("♻ Reopen month", key="crm_reopen_btn", disabled=not rs.strip()) and guard():
+                    crm_reopen_month(f, mk, rs.strip())
+                    done(f"♻ {_crm_label(mk)} abar khola hoyeche.")
+        return
+    df = _crm_frame([f], mk)
+    if df.empty:
+        st.info("Ei mashe kono baseline ba issue nei.")
+        return
+    tot = _crm_totals(df, mk)
+    d1, d2 = _crm_bounds(mk)
+    k = st.columns(5)
+    k[0].metric("Total Issue Qty", _inrq(df["act_qty"].sum()), "mixed units (Kg, Pcs ...)" if df["uom"].nunique() > 1 else str(df["uom"].iloc[0]), delta_color="off")
+    k[1].metric("Total Issue Value", _bdt(tot["all_act"]))
+    k[2].metric("Total Items", f"{len(df):,}", f"{int((df['act_qty'] > 0).sum())} with issue", delta_color="off")
+    k[3].metric("Issue lines", f"{tot['issues']:,}")
+    k[4].metric("Savings vs baseline", _bdt(tot["sav_td"]))
+    g = df.groupby("section").agg(items=("sl", "count"), qty_lines=("issues", "sum"), act=("act_val", "sum"), base=("base_value", "sum")).reset_index().sort_values("act", ascending=False)
+    st.markdown("**Section-wise consumption**")
+    st.markdown(_scx_table([("Section", "s", "t"), ("Items", "i", "n"), ("Issue lines", "n", "n"), ("Baseline (Tk)", "b", "m"), ("Actual Issue (Tk)", "a", "m")],
+                           [{"s": r.section, "i": r.items, "n": r.qty_lines, "b": r.base, "a": r.act} for r in g.itertuples()], {"s": "TOTAL", "a": float(g["act"].sum()), "b": float(g["base"].sum())}), unsafe_allow_html=True)
+    sql, p = period_sql("t.date", d1, d2)
+    unv = int(qdf_c("SELECT COUNT(*) AS n FROM transactions t WHERE t.factory_name=%s AND t.trans_type = ANY(%s) AND COALESCE(t.verification_status,'') ILIKE '%%pending%%'" + sql,
+                    tuple([f, list(ISSUE_TYPES)] + p))["n"].iloc[0])
+    nosec = int(qdf_c("SELECT COUNT(*) AS n FROM transactions t WHERE t.factory_name=%s AND t.trans_type = ANY(%s) AND COALESCE(TRIM(t.section),'')=''" + sql, tuple([f, list(ISSUE_TYPES)] + p))["n"].iloc[0])
+    days = qdf_c(f"SELECT DISTINCT {_sql_date('t.date')} AS d FROM transactions t WHERE t.factory_name=%s AND t.trans_type = ANY(%s)" + sql, tuple([f, list(ISSUE_TYPES)] + p))
+    have = set(days["d"]) if not days.empty else set()
+    last = min(d2, local_now().date())
+    nodays = [d1 + timedelta(days=i) for i in range((last - d1).days + 1) if (d1 + timedelta(days=i)) not in have and (d1 + timedelta(days=i)).weekday() != 4]
+    st.markdown("**Closing-er age check (unconfirmed / missing)**")
+    chk = [("Rate chara issue line", tot["miss"], "value-te jog hoy ni"), ("Physical verify hoy ni emon issue", unv, "pending verification"), ("Section deya hoy ni emon issue", nosec, "'(Section not given)' e ache"),
+           ("Baseline chara new item", tot["n_new"], "baseline approve kore nin"), ("Baseline review baki", tot["n_rev"], "gotto mash-e issue hoy ni"), ("Issue entry hoy ni emon din (Friday bad)", len(nodays), ", ".join(f"{x:%d-%b}" for x in nodays[:8]))]
+    st.markdown(_scx_table([("Check", "c", "t"), ("Count", "n", "n"), ("Note", "t", "t")], [{"c": a, "n": b, "t": c if b else "OK ✅"} for a, b, c in chk]), unsafe_allow_html=True)
+    if not _crm_can():
+        st.info("Month bondho korte shudhu Store Manager / Executive parben.")
+        return
+    early = local_now().date() <= d2
+    if early:
+        st.warning(f"Mash ekhono sesh hoy ni ({d2:%d-%b-%Y}). Ekhon bondho korle baki dinger issue ei mash-e dhora hobe na.")
+    ok1 = st.checkbox("Ami uporer summary ar check dekhechi, ei mash-er final number confirm korchi", key="crm_close_ok1")
+    ok2 = st.checkbox("Mash sesh hoyni - tobuo ekhon bondho korbo", key="crm_close_ok2") if early else True
+    if st.button("🔒 Close Month & Generate Next Month Baseline", key="crm_close_btn", type="primary", use_container_width=True, disabled=not (ok1 and ok2)) and guard():
+        r = crm_close_month(f, mk)
+        if r:
+            done(f"🔒 {_crm_label(mk)} bondho. {_crm_label(r['next'])}-er baseline toiri: {r['transferred']} item transfer, {r['review']} item review-er jonno.")
+
+
+def _crm_tab_history(units, mk):
+    lt = _crm_totals(_crm_frame(units, mk), mk) if mk == local_now().strftime("%Y-%m") or _crm_report_status(units, mk) != "Closed" else None
+    t = _crm_trend_table(units, mk if lt else None, lt)
+    st.markdown(_scx_band("📚", "Monthly History & Comparison", "Shob mash-er report permanent save thake"), unsafe_allow_html=True)
+    if t.empty:
+        st.markdown("<div class='scx-empty'><div class='e'>📚</div><b>Ekhono kono mash bondho hoy ni</b><span>Month Closing korar por ekhane history ashbe.</span></div>", unsafe_allow_html=True)
+        return
+    rows = [{"m": _crm_label(r.month) + (" (running)" if r.live else ""), "b": r.base, "t": r.tgt, "a": r.act, "s": _crm_sav(r.saving), "p": _crm_pct(r.ach),
+             "c": ("-" if (r.mom is None or r.mom != r.mom) else (f"<b style='color:{'#16A34A' if r.mom <= 0 else '#DC2626'}'>{'▼ improving' if r.mom <= 0 else '▲ increasing'} {abs(r.mom):.1f}%</b>"
+                                                                  + (" (projected)" if r.live else "")))} for r in t.itertuples()]
+    st.markdown(_scx_table([("Month", "m", "t"), ("Baseline (Tk)", "b", "m"), ("Approved Target (Tk)", "t", "m"), ("Actual Issue (Tk)", "a", "m"), ("Actual Savings", "s", "raw"),
+                            ("Achievement %", "p", "raw"), ("vs previous month", "c", "raw")], rows), unsafe_allow_html=True)
+    try:
+        import altair as alt
+        lg = t.assign(Month=[_crm_label(m)[:3] + " " + m[:4] for m in t["month"]]).melt("Month", value_vars=["base", "tgt", "act"], var_name="Type", value_name="Taka")
+        lg["Type"] = lg["Type"].map({"base": "Baseline", "tgt": "Target", "act": "Actual"})
+        ch = alt.Chart(lg).mark_bar(cornerRadiusTopLeft=5, cornerRadiusTopRight=5).encode(
+            x=alt.X("Month:N", sort=None, title=None), xOffset="Type:N", y=alt.Y("Taka:Q", title="Tk"),
+            color=alt.Color("Type:N", scale=alt.Scale(domain=["Baseline", "Target", "Actual"], range=["#94A3B8", "#1D4ED8", "#16A34A"]), legend=alt.Legend(orient="top", title=None)),
+            tooltip=["Month", "Type", alt.Tooltip("Taka:Q", format=",.0f")]).properties(height=280)
+        st.altair_chart(ch, use_container_width=True)
+    except Exception:
+        pass
+    st.markdown(_scx_band("🔎", "Mash bachun - section-wise performance"), unsafe_allow_html=True)
+    ms = [m for m in t["month"]][::-1]
+    pick = st.selectbox("Month", ms, format_func=_crm_label, key="crm_hist_month")
+    df = _crm_frame(units, pick)
+    if df.empty:
+        st.info("Ei mash-er data nei.")
+        return
+    tot = _crm_totals(df, pick)
+    k = st.columns(5)
+    k[0].metric("Baseline", _bdt(tot["base"]))
+    k[1].metric("Approved Target", _bdt(tot["tgt"]))
+    k[2].metric("Actual Issue", _bdt(tot["act"]))
+    k[3].metric("Actual Savings", _bdt(tot["sav_td"]))
+    k[4].metric("Achievement", f"{tot['ach']:,.0f}%" if tot["ach"] is not None else "-")
+    lf = df[(df["has_base"]) & df["base_value"].notna()]
+    g = lf.groupby("section").agg(b=("base_value", "sum"), t=("tgt_value", lambda s: s.fillna(0).sum()), a=("act_val", "sum")).reset_index()
+    g["t"] = [x if x > 0 else b for x, b in zip(g["t"], g["b"])]
+    g["s"] = g["b"] * tot["pace"] - g["a"]
+    g["p"] = [(s / ((b - x) * tot["pace"]) * 100) if (b - x) > 0 else None for s, b, x in zip(g["s"], g["b"], g["t"])]
+    st.markdown(_scx_table([("Section", "s", "t"), ("Baseline (Tk)", "b", "m"), ("Target (Tk)", "t", "m"), ("Actual (Tk)", "a", "m"), ("Savings", "v", "raw"), ("Achievement", "p", "raw")],
+                           [{"s": r.section, "b": r.b, "t": r.t, "a": r.a, "v": _crm_sav(r.s), "p": _crm_pct(r.p)} for r in g.sort_values("b", ascending=False).itertuples()]), unsafe_allow_html=True)
+    with st.expander("📋 Item-wise detail"):
+        st.markdown(_scx_table(_CRM_ITEM_COLS, _crm_item_rows(df)), unsafe_allow_html=True)
+
+
+def tab_crm():
+    st.markdown(_SCX_CSS + _CRM_CSS, unsafe_allow_html=True)
+    try:
+        _crm_ensure()
+    except Exception as e:
+        st.error(f"Cost Reduction table setup failed: {e}")
+        return
+    units = _crm_units()
+    with st.container(key="scxp_root"):
+        st.markdown("<div class='scxh'><div class='ic'>📉</div><div><div class='t'>Cost Reduction Monitoring Report</div>"
+                    "<div class='s'>Baseline (gotto mash) → Reduction Target → Daily Actual Issue → Month Closing → Poroborti mash-er baseline automatic</div></div></div>", unsafe_allow_html=True)
+        months = _crm_months(units)
+        cur = local_now().strftime("%Y-%m")
+        if st.session_state.get("crm_month") not in months:
+            st.session_state.pop("crm_month", None)
+        c = st.columns([1.5, 3])
+        mk = c[0].selectbox("📅 Report Month", months, index=months.index(cur) if cur in months else 0, format_func=_crm_label, key="crm_month")
+        if not _crm_single():
+            c[1].markdown("<div style='height:30px'></div>", unsafe_allow_html=True)
+            c[1].caption("Shob unit mile dekhano hocche. Baseline / target / month closing-er jonno ekta Unit select korun.")
+        sec = lazy_tab_select(["📊 Monitor", "🧾 Baseline & Targets", "🔒 Month Closing", "📚 History & Trend"], "lz_crm")
+        try:
+            if sec == 0:
+                _crm_dashboard(units, mk)
+            elif sec == 1:
+                _crm_tab_base(units, mk)
+            elif sec == 2:
+                _crm_tab_close(units, mk)
+            else:
+                _crm_tab_history(units, mk)
+        except Exception as e:
+            st.error(f"Page load kora jayni: {e}")
+
+
 # ---- Sidebar navigation: expandable grouped links (active group shows its pages). UI only: every choice writes the same NAV_KEY route
 #      value the old buttons wrote, so all route strings, shortcuts (e.g. ERP Audit card) and RENDERERS are unchanged.
 NAV_GROUPS = [
@@ -35829,6 +36937,7 @@ NAV_GROUPS = [
         ("Management Pack (PDF)", NAV_MGMT_PACK),
         ("Consumption Trend", NAV_TREND),
         ("Sub-Contract Chemicals", NAV_SUBCON),
+        ("Cost Reduction Monitor", NAV_CRM),
     ]),
 ]
 NAV_GROUPS.append(("Settings", [("Settings & Access Control", NAV_SETTINGS)]))      # shown to the Store Manager only (see acl_level)
@@ -36041,6 +37150,8 @@ else:
         st.markdown(_ST_CSS + '<div class="st-vo">👁 এই page আপনার জন্য <b>শুধু দেখার (View only)</b> — কোনো তথ্য যোগ / বদল করা যাবে না।</div>', unsafe_allow_html=True)
     if active_tab == NAV_SUBCON:
         tab_subcon()
+    elif active_tab == NAV_CRM:
+        tab_crm()
     else:
         RENDERERS[TAB_NAMES.index(active_tab)]()
 render_session_cookie_js()
