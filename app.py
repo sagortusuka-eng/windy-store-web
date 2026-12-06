@@ -36586,11 +36586,18 @@ def _crm_tab_initial(f, mk, closed):
         qty = c[2].number_input("Qty", min_value=0.0, step=1.0, format="%g", key=f"crm_q_{gen}")
         rate = c[3].number_input("Unit price", min_value=0.0, value=float(r0.price) if r0 is not None else 0.0, format="%.2f", key=f"crm_r_{gen}_{pick}")
         c[4].metric("Value (Tk)", _inr(qty * rate, 0))
-        if st.button("➕ Line", key=f"crm_add_{gen}", type="primary", disabled=(r0 is None or not sec or qty <= 0)):
-            lines.append({"section": sec, "sl": int(r0.sl_no), "name": r0.item_name, "cat": r0.cat, "qty": float(qty), "rate": float(rate)})
+        tc = st.columns([1.5, 1, 1, 2.6])
+        tgt_in = tc[0].number_input("Target Qty (ei mash-e koto issue hobe)", min_value=0.0, step=1.0, format="%g", key=f"crm_btq_{gen}", help="Optional - 0 rakhle ekhon target set hobe na. Baseline Qty theke kom hote hobe.")
+        tg_ok = 0 < tgt_in <= qty + 1e-9
+        tc[1].metric("Reduction Qty", _inrq(qty - tgt_in) if tg_ok else "-")
+        tc[2].metric("Reduction %", f"{(qty - tgt_in) / qty * 100:.1f}%" if (tg_ok and qty > 0) else "-")
+        if tgt_in > qty:
+            tc[3].warning("Target Qty baseline Qty-r cheye beshi hote pare na.")
+        if st.button("➕ Line", key=f"crm_add_{gen}", type="primary", disabled=(r0 is None or not sec or qty <= 0 or tgt_in > qty)):
+            lines.append({"section": sec, "sl": int(r0.sl_no), "name": r0.item_name, "cat": r0.cat, "qty": float(qty), "rate": float(rate), "tgt": (float(tgt_in) if tgt_in > 0 else None)})
             st.rerun()
         with st.expander("📋 Onek gulo ekshathe paste korun (Excel theke)"):
-            st.caption("Prottek line-e:  Section, Item code ba nam, Qty, Unit price   (tab ba comma diye alada)")
+            st.caption("Prottek line-e:  Section, Item code ba nam, Qty, Unit price, Target Qty (optional)   (tab ba comma diye alada)")
             bulk = st.text_area("Paste", height=110, key=f"crm_bulk_{gen}", label_visibility="collapsed")
             if st.button("Paste kora line gulo jug korun", key=f"crm_bulkadd_{gen}", disabled=not bulk.strip()):
                 byc = {str(r.prod_id).strip().lower(): r for r in inv.itertuples() if str(r.prod_id).strip()}
@@ -36611,7 +36618,11 @@ def _crm_tab_initial(f, mk, closed):
                     if r0_ is None or q_ is None or pr is None:
                         bad.append(ln.strip()[:40] + (" (item paoa jayni ba ek-er beshi)" if r0_ is None else ""))
                         continue
-                    lines.append({"section": p[0], "sl": int(r0_.sl_no), "name": r0_.item_name, "cat": r0_.cat, "qty": q_, "rate": pr})
+                    tq_ = _crm_f(p[4]) if len(p) > 4 else None
+                    if tq_ is not None and (tq_ <= 0 or tq_ > q_ + 1e-9):
+                        bad.append(ln.strip()[:40] + " (Target Qty baseline-er cheye beshi / 0)")
+                        continue
+                    lines.append({"section": p[0], "sl": int(r0_.sl_no), "name": r0_.item_name, "cat": r0_.cat, "qty": q_, "rate": pr, "tgt": tq_})
                     add += 1
                 if bad:
                     st.warning("Ei line gulo jug hoyni: " + "; ".join(bad[:8]))
@@ -36622,22 +36633,31 @@ def _crm_tab_initial(f, mk, closed):
     with st.container(border=True):
         st.markdown(_scx_band("✅", "Review & Save", f"{len(lines)} line"), unsafe_allow_html=True)
         tbl = pd.DataFrame({"Remove": False, "Section": [x["section"] for x in lines], "Item Category": [x["cat"] for x in lines], "Item": [x["name"] for x in lines],
-                            "Qty": [x["qty"] for x in lines], "Unit price": [x["rate"] for x in lines]})
+                            "Qty": [x["qty"] for x in lines], "Target Qty": [x.get("tgt") for x in lines], "Unit price": [x["rate"] for x in lines]})
         ed = st.data_editor(tbl, hide_index=True, use_container_width=True, key=f"crm_ed_{gen}_{len(lines)}", disabled=["Section", "Item Category", "Item"],
-                            column_config={"Qty": st.column_config.NumberColumn(min_value=0.0, format="%g"), "Unit price": st.column_config.NumberColumn(min_value=0.0, format="%.2f")})
+                            column_config={"Qty": st.column_config.NumberColumn(min_value=0.0, format="%g"), "Target Qty": st.column_config.NumberColumn(min_value=0.0, format="%g", help="Optional - khali ba 0 = target nei"),
+                                       "Unit price": st.column_config.NumberColumn(min_value=0.0, format="%.2f")})
         final = []
         for ln, r_ in zip(lines, ed.to_dict("records")):
             ln["qty"], ln["rate"] = float(r_["Qty"] or 0), float(r_["Unit price"] or 0)
+            tv_ = r_.get("Target Qty")
+            ln["tgt"] = float(tv_) if (tv_ is not None and tv_ == tv_ and float(tv_) > 0) else None
             if not r_["Remove"]:
                 final.append(dict(ln))
         st.caption(f"{len(final)} line · total baseline value Tk {_inr(sum(x['qty'] * x['rate'] for x in final), 0)} (Qty × Unit price)")
+        bad_t = [x["name"] for x in final if x.get("tgt") and x["tgt"] > x["qty"] + 1e-9]
+        if bad_t:
+            st.warning("Target Qty baseline Qty-r cheye beshi hote pare na: " + ", ".join(bad_t[:5]))
         if len(final) < len(lines) and st.button("🗑 Remove kora line gulo soraon", key=f"crm_rm_{gen}"):
             keep = {(x["section"], x["sl"]) for x in final}
             st.session_state[key] = [x for x in lines if (x["section"], x["sl"]) in keep]
             st.rerun()
-        if st.button(f"💾 Initial baseline save korun ({len(final)} line)", key=f"crm_save_{gen}", type="primary", disabled=not final, use_container_width=True) and guard():
+        if st.button(f"💾 Initial baseline save korun ({len(final)} line)", key=f"crm_save_{gen}", type="primary", disabled=(not final or bool(bad_t)), use_container_width=True) and guard():
             n = crm_save_baseline(f, mk, final, CRM_SRC_INIT)
             if n:
+                tl = [(x["section"], int(x["sl"]), (0.0 if x["qty"] - x["tgt"] < 1e-9 else None), (None if x["qty"] - x["tgt"] < 1e-9 else round(x["qty"] - x["tgt"], 6))) for x in final if x.get("tgt")]
+                if tl:
+                    crm_save_targets(f, mk, {}, tl)
                 st.session_state["crm_gen"] = gen + 1
                 st.session_state.pop(key, None)
                 done(f"✅ {n} line baseline save hoyeche ({_crm_label(mk)}).")
@@ -36710,6 +36730,7 @@ def _crm_tab_targets(f, mk, closed):
         crm_save_targets(f, mk, {r["Section"]: r["Reduction %"] for r in ed.to_dict("records")}, [])
         st.session_state["crm_tgen"] = gen + 1
         done("✅ Section target approve hoyeche.")
+    _crm_plan_block(f, mk, df)
     _crm_target_qty_editor(f, mk, df, tg, can, gen)
     st.markdown("**Item-wise alada target (ঐচ্ছিক)**")
     base = df[(df["has_base"]) & df["base_qty"].notna()] if not df.empty else df
@@ -36826,6 +36847,41 @@ def _crm_target_qty_editor(f, mk, df, tg, can, gen):
         crm_save_targets(f, mk, {}, chg)
         st.session_state["crm_tgen"] = gen + 1
         done(f"✅ {len(chg)}-ti item-er target save hoyeche.")
+
+
+def _crm_plan_doc(df, mk, f, ssel):
+    """Monthly Reduction Plan sheet: the manager gets it printed (last month issue per item), writes the Reduction Target Qty by hand and signs."""
+    d = df[(df["has_base"]) & df["base_qty"].notna()]
+    if ssel != "All Sections":
+        d = d[d["section"] == ssel]
+    cols = [("SL", "i"), ("Item Category", "t"), ("Item", "t"), ("UOM", "t"), ("Last Month Issue (Baseline Qty)", "q"), ("Rate (Tk)", "r"), ("Baseline Value (Tk)", "a"),
+            ("Reduction Target Qty", "q"), ("Target Qty", "q"), ("Reduction %", "p"), ("Manager Remarks", "t")]
+    blocks = []
+    for s_, g in d.groupby("section", sort=True):
+        g = g.sort_values(["cat", "item"])
+        rows = []
+        for n, r in enumerate(g.itertuples(), 1):
+            tr = r.tgt_red if (r.tgt_red is not None and r.tgt_red == r.tgt_red) else None
+            tp = r.tgt_pct if (r.tgt_pct is not None and r.tgt_pct == r.tgt_pct) else None
+            rows.append([n, r.cat, r.item, r.uom, r.base_qty, r.base_rate, r.base_value, tr, (r.base_qty - tr) if tr is not None else None, tp, None])
+        tot = ["TOTAL", None, None, None, None, None, float(pd.to_numeric(g["base_value"], errors="coerce").sum()), None, None, None, None]
+        blocks.append({"unit": f"{f}  ·  Section: {s_}", "sections": [
+            _rp_sec(cols, rows, tot, heading=f"REDUCTION PLAN - {s_}", sub=f"Baseline = {_crm_label(_crm_shift(mk, -1))} issue. Plan month: {_crm_label(mk)}."),
+            _rp_sec([("Section Manager", "t"), ("Signature", "t"), ("Date", "t")], [["", "", ""]], heading="MANAGER APPROVAL")]})
+    return _rp_doc("REDUCTION PLAN SHEET", "Monthly Reduction Plan", [f], _crm_label(mk),
+                   [("Section", ssel), ("Baseline month", _crm_label(_crm_shift(mk, -1)))], "L", blocks,
+                   ["Manager: write the Reduction Target Qty (how much LESS than last month) against each item, then sign and return this sheet to the Store.",
+                    "Target Qty = Last Month Issue (Baseline Qty) - Reduction Target Qty. The Store enters your figures in the software (Baseline & Targets > Reduction targets).",
+                    "Rows already carrying a target in the software show it pre-filled."])
+
+
+def _crm_plan_block(f, mk, df):
+    if df.empty or not bool(df["has_base"].any()):
+        return
+    if st.toggle("🖨 Reduction Plan Sheet - manager-ke print kore dewar jonno", key="crm_plan_on"):
+        secs = ["All Sections"] + sorted(set(df.loc[df["has_base"], "section"]))
+        ps = st.selectbox("Section", secs, key="crm_plan_sec")
+        _rp_show(_crm_plan_doc(df, mk, f, ps))
 
 
 def _crm_tab_base(units, mk):
@@ -37129,7 +37185,9 @@ def _crm_dept_view(g, mk, sname):
         st.markdown(_scx_band("🚨", "Items needing attention", "Target-er cheye beshi received"), unsafe_allow_html=True)
         st.markdown("".join(f"<div class='crm-al {c}'><span>{'🔴' if c == 'r' else '🟠'}</span><div>{html_lib.escape(x)}</div></div>" for c, x in at), unsafe_allow_html=True)
     st.markdown(_scx_band("📋", "Item-wise Target vs Actual", "Bar = actual vs last month · dark mark = target Qty"), unsafe_allow_html=True)
-    st.markdown(_scx_table(_CRM_DEPT_COLS, _crm_dept_item_rows(g)), unsafe_allow_html=True)
+    _foot = {"i": "TOTAL (items with baseline)", "tp": (f"{t['tp']:.1f}%" if t["tp"] is not None else "-"), "ap": (ap_txt if t["ap"] is not None else "-"),
+             "tv": t["tgt"], "av": t["act"], "vb": f"{t['bal']:+,.0f}"}
+    st.markdown(_scx_table(_CRM_DEPT_COLS, _crm_dept_item_rows(g), _foot), unsafe_allow_html=True)
     if len(g) > 300:
         st.caption(f"Prothom 300-ti dekhano holo (mot {len(g):,}) - shob pete niche Print / PDF / Excel report nin.")
     if t["pace"] < 1:
