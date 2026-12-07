@@ -11198,6 +11198,41 @@ def render_budget_line_fixer():
             st.caption("কোনো পরিবর্তন লগ নেই।")
 
 
+def render_budget_period_check(d1, d2):
+    """Shows exactly which dates the Budget page counted (so a month that did not restart from 0 can be spotted at once)."""
+    with st.expander("🔎 Budget hishab check - kon tarikh theke kon tarikh porjonto dhora hoyeche"):
+        if d1 is None:
+            st.caption("'সব সময়' bachai ache - tai shob tarikh dhora hocche. Upore 'এই মাস' bachun.")
+            return
+        fsql, fp = fw(FAC, "t.")
+        rows = q_c(f"""SELECT {_sql_date('t.date')} AS d, COUNT(*) AS n, SUM(t.qty*i.unit_price) AS v
+                       FROM transactions t JOIN inventory i ON t.sl_no=i.sl_no AND t.factory_name=i.factory_name
+                       WHERE t.trans_type IN ('Issued','Internal Issue'){fsql} GROUP BY 1 ORDER BY 1""", tuple(fp))
+        df = pd.DataFrame(rows, columns=["d", "n", "v"]) if rows else pd.DataFrame(columns=["d", "n", "v"])
+        df["v"] = pd.to_numeric(df["v"], errors="coerce").fillna(0.0)
+        bad = df[df["d"].isna()]
+        ok = df[df["d"].notna()].copy()
+        ok["d"] = pd.to_datetime(ok["d"]).dt.date
+        cur = ok[(ok["d"] >= d1) & (ok["d"] <= d2)]
+        pe = d1 - timedelta(days=1)
+        prv = ok[(ok["d"] >= pe.replace(day=1)) & (ok["d"] <= pe)]
+        st.markdown(f"**Ei hishabe dhora tarikh:** {d1:%d-%b-%Y} → {d2:%d-%b-%Y}")
+        c = st.columns(4)
+        c[0].metric("Ei period-er issue line", f"{int(cur['n'].sum()):,}")
+        c[1].metric("Ei period-er issue value", f"৳ {cur['v'].sum():,.0f}")
+        c[2].metric(f"Gotto mash ({pe:%b-%Y}) value", f"৳ {prv['v'].sum():,.0f}")
+        c[3].metric("Shob somoyer value", f"৳ {ok['v'].sum() + bad['v'].sum():,.0f}")
+        if int(bad["n"].sum()) > 0:
+            st.warning(f"{int(bad['n'].sum()):,}-ti issue line-er tarikh pora jayni (value ৳ {bad['v'].sum():,.0f}) - eigulo kono mash-er hishabe dhora hocche na. Transactions-e tarikh format thik korun.")
+        if cur.empty:
+            st.caption("Ei period-e kono issue nei - tai sob 0 thakar kotha.")
+        else:
+            st.caption("Din-wise issue (ei period-er shudhu):")
+            show = cur.rename(columns={"d": "Date", "n": "Issue lines", "v": "Value (৳)"})
+            st.dataframe(show, hide_index=True, use_container_width=True, height=min(80 + 35 * len(show), 320),
+                         column_config={"Value (৳)": st.column_config.NumberColumn(format="%.0f")})
+
+
 def tab_budget():
     if lazy_tab_select(["💰 Budget", "🛠 Budget লাইন সংশোধন"], "lz_bud") == 1:
         render_budget_line_fixer()
@@ -11229,6 +11264,10 @@ def tab_budget():
     m3.metric("Budget Used", f"{tot_pct:.1f}%")
     m4.metric("Remaining", f"৳ {tot_b - tot_u:,.0f}")
     st.markdown(budget_bar_html(tot_pct, "Total Budget Consumption"), unsafe_allow_html=True)
+    try:
+        render_budget_period_check(d1, d2)
+    except Exception as e:
+        st.caption(f"Budget hishab check load hoyni: {e}")
 
     st.markdown('<div class="section-title">Category Budget Cards</div>', unsafe_allow_html=True)
     cols = st.columns(3, gap="medium")
@@ -36715,6 +36754,7 @@ def _crm_tab_targets(f, mk, closed):
     can = _crm_can() and not closed
     if closed:
         st.warning("Month bondho - target lock.")
+    _crm_plan_block(f, mk, df)
     sections = sorted({x for x in (df["section"].tolist() if not df.empty else [])} | {n for ff, i, n in _crm_sections([f])})
     if not sections:
         st.info("Age baseline / section thakte hobe.")
@@ -36730,7 +36770,6 @@ def _crm_tab_targets(f, mk, closed):
         crm_save_targets(f, mk, {r["Section"]: r["Reduction %"] for r in ed.to_dict("records")}, [])
         st.session_state["crm_tgen"] = gen + 1
         done("✅ Section target approve hoyeche.")
-    _crm_plan_block(f, mk, df)
     _crm_target_qty_editor(f, mk, df, tg, can, gen)
     st.markdown("**Item-wise alada target (ঐচ্ছিক)**")
     base = df[(df["has_base"]) & df["base_qty"].notna()] if not df.empty else df
@@ -36876,9 +36915,10 @@ def _crm_plan_doc(df, mk, f, ssel):
 
 
 def _crm_plan_block(f, mk, df):
-    if df.empty or not bool(df["has_base"].any()):
-        return
     if st.toggle("🖨 Reduction Plan Sheet - manager-ke print kore dewar jonno", key="crm_plan_on"):
+        if df.empty or not bool(df["has_base"].any()):
+            st.info("Plan Sheet-e last month-er issue (baseline) lagbe - age 'Initial manual baseline' tab-e baseline save korun.")
+            return
         secs = ["All Sections"] + sorted(set(df.loc[df["has_base"], "section"]))
         ps = st.selectbox("Section", secs, key="crm_plan_sec")
         _rp_show(_crm_plan_doc(df, mk, f, ps))
