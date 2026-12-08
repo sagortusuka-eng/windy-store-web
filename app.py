@@ -19145,6 +19145,7 @@ def _ri_quick_form():
         with c4:
             section = _ri_section_pick(f"qi_sec_{gen}", fac)
         _tx_date_banner(tx_date, date_ok, "Issue", wkey="qi_dt")
+        _crm_left = _crm_issue_panel(fac, section, tx_date)
         confirm_existing = True
         if sr_no:
             used = q_c("SELECT COUNT(*) AS n FROM transactions WHERE factory_name=%s AND req_no=%s", (fac, sr_no))
@@ -19203,7 +19204,7 @@ def _ri_quick_form():
                         _sz = _html.escape(str(r['size'])) if r["size"] else ""
                         cc[1].markdown(f"<div class='qi-name' title='{_nm} {_sz}'><span class='qi-item'>{_nm}</span>"
                                        + (f"<span class='qi-sz'>{_sz}</span>" if _sz else "")
-                                       + ("" if r.get("own") else "<span class='qi-tag'>onno unit</span>") + "</div>", unsafe_allow_html=True)
+                                       + ("" if r.get("own") else "<span class='qi-tag'>onno unit</span>") + _crm_row_tag(_crm_left, sl_, qv_) + "</div>", unsafe_allow_html=True)
                         _cu = str(r["unit"] or "Pcs")
                         _uk = f"qi_u_{gen}_{sl_}"
                         if _uk not in st.session_state:
@@ -19500,6 +19501,7 @@ def _ri_form():
         with c4:
             section = _ri_section_pick(f"ri_sec_{gen}", fac)
         _tx_date_banner(tx_date, date_ok, "Issue", wkey="ri_dt")
+        _crm_issue_panel(fac, section, tx_date)
         notes = ""
         confirm_existing = True
         if sr_no:
@@ -36958,8 +36960,130 @@ def _crm_plan_block(f, mk, df):
         _rp_show(_crm_plan_doc(df, mk, f, ps))
 
 
+def _crm_section_left(fac, section, day):
+    """{item_sl: (item, uom, allowed, issued, left)} - items with a reduction target for this section, in the month of `day`."""
+    if not section:
+        return {}
+    try:
+        _crm_ensure()
+        mk = day.strftime("%Y-%m")
+        d1, d2 = _crm_bounds(mk)
+        sec = _crm_norm(section)
+        tg = {int(r["item_sl"] or 0): r for r in q_c("SELECT section_name, item_sl, target_pct, target_qty FROM crm_targets WHERE factory_name=%s AND month=%s ORDER BY id", (fac, mk))
+              if _crm_norm(r["section_name"]) == sec}
+        base = [r for r in q_c("SELECT section_name, item_sl, item_name, uom, base_qty FROM crm_baseline WHERE factory_name=%s AND month=%s", (fac, mk))
+                if _crm_norm(r["section_name"]) == sec]
+        if not tg or not base:
+            return {}
+        sql, p = period_sql("t.date", d1, d2)
+        used = {}
+        for r in q_c(f"""SELECT t.sl_no, COALESCE(t.section,'') AS section, SUM(t.qty) AS qty FROM transactions t
+                         WHERE t.factory_name=%s AND t.trans_type = ANY(%s){sql} GROUP BY 1,2""", tuple([fac, list(ISSUE_TYPES)] + p)):
+            if _crm_norm(r["section"]) == sec:
+                used[int(r["sl_no"])] = used.get(int(r["sl_no"]), 0.0) + float(r["qty"] or 0)
+        out = {}
+        for b in base:
+            sl, bq = int(b["item_sl"]), float(b["base_qty"] or 0)
+            t = tg.get(sl) or tg.get(0)
+            if not t or bq <= 0:
+                continue
+            red = float(t["target_qty"] or 0) or bq * float(t["target_pct"] or 0) / 100
+            if red > 0:
+                allow, got = max(bq - red, 0.0), used.get(sl, 0.0)
+                out[sl] = (b["item_name"], b["uom"] or "Pcs", allow, got, allow - got)
+        return out
+    except Exception as ex:
+        st.caption(f"Target দেখানো যায়নি: {ex}")
+        return {}
+
+
+def _crm_issue_panel(fac, section, day):
+    left = _crm_section_left(fac, section, day)
+    if not section:
+        return left
+    if not left:
+        st.caption(f"🎯 {section}: এই মাসে কোনো reduction target set নেই।")
+        return left
+    n_over = sum(1 for x in left.values() if x[4] <= 0)
+    with st.expander(f"🎯 {section} — Target item {len(left)} টি · limit শেষ {n_over} টি", expanded=True):
+        rows = [{"Item": x[0], "UOM": x[1], "মাসে পাবে": round(x[2], 2), "Issue হয়েছে": round(x[3], 2), "আর পাবে": round(max(x[4], 0), 2),
+                 "অবস্থা": "🔴 Over" if x[4] < 0 else "⛔ শেষ" if x[4] == 0 else "🟡 অল্প বাকি" if x[4] <= x[2] * 0.2 else "🟢 OK"}
+                for x in sorted(left.values(), key=lambda x: x[4])]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True, height=min(38 + 35 * len(rows), 280))
+    return left
+
+
+def _crm_row_tag(left, sl, qty):
+    x = left.get(sl)
+    if not x:
+        return ""
+    rest = x[4] - (qty or 0)
+    color = "#dc2626" if rest < 0 else "#0f766e"
+    text = f"🎯 limit-এর {-rest:g} বেশি" if rest < 0 else f"🎯 আর পাবে {x[4]:g}"
+    return f"<span class='qi-sz' style='color:{color};font-weight:700'>{text}</span>"
+
+
+@tx
+def crm_move_unit(src, dst, mk, ids, delete_only=False):
+    """Move wrongly entered baseline lines (and their item targets) to the other unit, or delete them."""
+    _crm_need_mgr()
+    if _crm_status_of(src, mk) == "Closed" or (not delete_only and _crm_status_of(dst, mk) == "Closed"):
+        raise ValueError("Month bondho - age month reopen korun.")
+    inv = q("SELECT sl_no, COALESCE(prod_id,'') AS prod_id, item_name, COALESCE(size,'') AS size FROM inventory WHERE factory_name=%s", (dst,))
+    old = {r["sl_no"]: r for r in q("SELECT sl_no, COALESCE(prod_id,'') AS prod_id, item_name, COALESCE(size,'') AS size FROM inventory WHERE factory_name=%s", (src,))}
+    by_code = {_crm_norm(i["prod_id"]): i["sl_no"] for i in inv if not is_blank_code(i["prod_id"])}
+    by_name = {(_crm_norm(i["item_name"]), _crm_norm(i["size"])): i["sl_no"] for i in inv}
+    ok, skip = 0, []
+    for b in q("SELECT * FROM crm_baseline WHERE id = ANY(%s) AND factory_name=%s AND month=%s AND COALESCE(locked,FALSE)=FALSE", (ids, src, mk)):
+        sec, sl = b["section_name"], b["item_sl"]
+        if delete_only:
+            run("DELETE FROM crm_targets WHERE factory_name=%s AND month=%s AND section_name=%s AND item_sl=%s", (src, mk, sec, sl))
+            run("DELETE FROM crm_baseline WHERE id=%s", (b["id"],))
+            ok += 1
+            continue
+        o = old.get(sl, {})
+        new = by_code.get(_crm_norm(o.get("prod_id"))) or by_name.get((_crm_norm(o.get("item_name") or b["item_name"]), _crm_norm(o.get("size"))))
+        if not new or q("SELECT 1 FROM crm_baseline WHERE factory_name=%s AND month=%s AND section_name=%s AND item_sl=%s", (dst, mk, sec, new)):
+            skip.append(f"{b['item_name']} ({'age theke ache' if new else 'item nei'})")
+            continue
+        sid = next((i for ff, i, n in _crm_sections([dst]) if _crm_norm(n) == _crm_norm(sec)), None)
+        run("UPDATE crm_baseline SET factory_name=%s, item_sl=%s, section_id=%s WHERE id=%s", (dst, new, sid, b["id"]))
+        run("UPDATE crm_targets SET factory_name=%s, item_sl=%s WHERE factory_name=%s AND month=%s AND section_name=%s AND item_sl=%s",
+            (dst, new, src, mk, sec, sl))
+        ok += 1
+    audit("CRM_UNIT_FIX", f"{src} -> {'DELETE' if delete_only else dst} {mk}: {ok} line(s)")
+    st.session_state["crm_fix_msg"] = f"✅ {ok} টি line ঠিক হয়েছে।" + (f" বাদ পড়েছে: {', '.join(skip)}" if skip else "")
+
+
+def _crm_tab_fix(mk):
+    msg = st.session_state.pop("crm_fix_msg", None)
+    if msg:
+        st.success(msg)
+    src = st.selectbox("ভুল করে কোন Unit-এ entry হয়েছে?", FACTORIES, key="crmfx_src")
+    dst = other_factory(src)
+    d = qdf("SELECT id, section_name, item_name, uom, base_qty, created_by, created_at FROM crm_baseline WHERE factory_name=%s AND month=%s "
+            "AND COALESCE(locked,FALSE)=FALSE ORDER BY created_at DESC, item_name", (src, mk))
+    if d.empty:
+        st.info("এই Unit / মাসে বদলানোর মতো baseline নেই।")
+        return
+    every = st.checkbox("সব select করুন", key="crmfx_all")
+    d.insert(0, "✔", every)
+    ed = st.data_editor(d, hide_index=True, use_container_width=True, disabled=list(d.columns[1:]), key=f"crmfx_{src}_{mk}_{every}")
+    ids = [int(i) for i in ed.loc[ed["✔"], "id"]]
+    st.caption(f"{len(ids)} টি select করা। কে কখন entry করেছে (created_by / created_at) দেখে ভুলগুলো বাছুন।")
+    sure = st.checkbox("আমি নিশ্চিত", key="crmfx_ok")
+    c = st.columns(2)
+    if c[0].button(f"🔁 {dst}-এ সরান", disabled=not (ids and sure), key="crmfx_mv") and crm_move_unit(src, dst, mk, ids):
+        st.rerun()
+    if c[1].button("🗑 Delete করুন", disabled=not (ids and sure), key="crmfx_del") and crm_move_unit(src, dst, mk, ids, True):
+        st.rerun()
+
+
 def _crm_tab_base(units, mk):
-    sub = lazy_tab_select(["🧾 Initial manual baseline", "🆕 New item / review", "🎯 Reduction targets", "📜 Baseline history"], "lz_crm_b")
+    sub = lazy_tab_select(["🧾 Initial manual baseline", "🆕 New item / review", "🎯 Reduction targets", "📜 Baseline history", "🔁 ভুল Unit ঠিক করুন"], "lz_crm_b")
+    if sub == 4:
+        _crm_tab_fix(mk)
+        return
     if sub == 3:
         d = qdf("SELECT * FROM crm_baseline WHERE factory_name = ANY(%s) AND month=%s ORDER BY factory_name, section_name, item_name", (list(units), mk))
         st.markdown(_scx_band("📜", f"Baseline history - {_crm_label(mk)}", "Kon baseline kothay theke eshechhe, ke likhechhe, lock achhe kina"), unsafe_allow_html=True)
@@ -37342,6 +37466,54 @@ def _crm_tab_dept(units, mk):
         _rp_show(_crm_dept_doc(dd, mk, units, ssel, _crm_report_status(units, mk)))
 
 
+def _crm_tab_left(units, mk):
+    """Search any target item: allowed this month, already issued, how much is left (per section)."""
+    df = _crm_frame(units, mk)
+    if not df.empty:
+        df = df[df["tgt_red"].fillna(0) > 0].copy()
+    if df.empty:
+        st.info("এই মাসে কোনো reduction target set নেই।")
+        return
+    info = {(f, int(r.sl_no)): (r.size, r.prod_id) for f in units for r in _crm_inventory(f).itertuples()}
+    df["size"] = [info.get((f, int(s)), ("", ""))[0] for f, s in zip(df["f"], df["sl"])]
+    df["code"] = [info.get((f, int(s)), ("", ""))[1] for f, s in zip(df["f"], df["sl"])]
+    c = st.columns([2.4, 1.4, 1.2])
+    term = c[0].text_input("🔎 Item নাম / code / size লিখে Enter চাপুন", key="crml_q").lower().split()
+    sec = c[1].selectbox("Section", ["সব Section"] + sorted(df["section"].astype(str).unique()), key="crml_s")
+    only = c[2].selectbox("অবস্থা", ["সব", "আর পাবে", "Limit শেষ / Over"], key="crml_o")
+    df["allow"] = (df["base_qty"] - df["tgt_red"]).clip(lower=0)
+    df["rest"] = df["allow"] - df["act_qty"]
+    if term:
+        hay = (df["item"].astype(str) + " " + df["size"].astype(str) + " " + df["code"].astype(str)).str.lower()
+        df = df[[all(w in h for w in term) for h in hay]]
+    if sec != "সব Section":
+        df = df[df["section"] == sec]
+    if only != "সব":
+        df = df[df["rest"] > 0] if only == "আর পাবে" else df[df["rest"] <= 0]
+    if df.empty:
+        st.warning("এই search-এ কোনো target item পাওয়া যায়নি। যে item-এ target নেই সেটি এখানে আসে না।")
+        return
+    df = df.sort_values(["item", "section"])
+    out = pd.DataFrame({
+        "Unit": df["f"], "Section": df["section"], "Item": df["item"], "Size": df["size"], "UOM": df["uom"],
+        "মাসে পাবে": df["allow"].round(2), "Issue হয়েছে": df["act_qty"].round(2), "আর পাবে": df["rest"].clip(lower=0).round(2),
+        "বেশি গেছে": (-df["rest"]).clip(lower=0).round(2),
+        "অবস্থা": ["🔴 Over" if r < 0 else "⛔ শেষ" if r == 0 else "🟡 অল্প বাকি" if r <= a * 0.2 else "🟢 OK" for r, a in zip(df["rest"], df["allow"])]})
+    if term and len(out) <= 6:          # short result: big cards, readable at a glance (also on mobile)
+        for r in out.to_dict("records"):
+            st.markdown(f"**{r['Item']}** {r['Size']} · {r['Section']} · {r['Unit']} · {r['অবস্থা']}")
+            k = st.columns(3)
+            k[0].metric("মাসে পাবে", f"{r['মাসে পাবে']:g} {r['UOM']}")
+            k[1].metric("Issue হয়েছে", f"{r['Issue হয়েছে']:g} {r['UOM']}")
+            if r["বেশি গেছে"] > 0:
+                k[2].metric("বেশি গেছে", f"{r['বেশি গেছে']:g} {r['UOM']}")
+            else:
+                k[2].metric("আর পাবে", f"{r['আর পাবে']:g} {r['UOM']}")
+    else:
+        st.dataframe(out, hide_index=True, use_container_width=True)
+    export_buttons(out, f"target_balance_{mk}", f"Target Balance - {_crm_label(mk)}")
+
+
 def tab_crm():
     st.markdown(_SCX_CSS + _CRM_CSS, unsafe_allow_html=True)
     try:
@@ -37362,9 +37534,11 @@ def tab_crm():
         if not _crm_single():
             c[1].markdown("<div style='height:30px'></div>", unsafe_allow_html=True)
             c[1].caption("Shob unit mile dekhano hocche. Baseline / target / month closing-er jonno ekta Unit select korun.")
-        sec = lazy_tab_select(["📊 Monitor", "🧾 Baseline & Targets", "🔒 Month Closing", "📚 History & Trend", "🏅 Department Report"], "lz_crm")
+        sec = lazy_tab_select(["📊 Monitor", "🧾 Baseline & Targets", "🔒 Month Closing", "📚 History & Trend", "🏅 Department Report", "🔎 আর কত পাবে"], "lz_crm")
         try:
-            if sec == 0:
+            if sec == 5:
+                _crm_tab_left(units, mk)
+            elif sec == 0:
                 _crm_dashboard(units, mk)
             elif sec == 1:
                 _crm_tab_base(units, mk)
@@ -38917,6 +39091,335 @@ def _pur_tab_settings():
 
 
 # ---------------------------------------------------------------- the page
+# ---------------------------------------------------------------- Budget vs Requisition vs Purchase (read-only, monthly budget)
+def _pur_bud_data(unit, d1, d2, basis):
+    """(category summary, purchased lines, pending lines) for one month. basis: 'po' = PO/order amount, 'store' = store received value."""
+    fac = None if unit == "All units" else unit
+    w, p = (" AND factory_name=%s", (fac,)) if fac else ("", ())
+    key = lambda s: " ".join(str(s or "").lower().split())
+    f = lambda v: float(v or 0)
+    reqs = q_c(f"""SELECT id, factory_name, req_no, req_date, item_name, COALESCE(size,'') AS size, COALESCE(prod_id,'') AS prod_id,
+                   COALESCE(budget_category,'') AS bcat, req_qty, audit_approved_qty, actual_received_qty, received_date
+                   FROM requisition_tracking WHERE 1=1{w}""", p)
+    inv = q_c(f"SELECT factory_name, prod_id, item_name, COALESCE(size,'') AS size, category, unit_price FROM inventory WHERE 1=1{w}", p)
+    by_code = {(i["factory_name"], key(i["prod_id"])): i for i in inv if not is_blank_code(i["prod_id"])}
+    by_name = {(i["factory_name"], key(i["item_name"]), key(i["size"])): i for i in inv}
+    ib = {x["req_item_id"]: x for x in q_c("SELECT req_item_id, est_unit_price, closed_at FROM pur_inbox")}
+    po = {}
+    for x in q_c("""SELECT l.req_item_id, l.ordered_qty, l.final_amount, p.po_date, p.po_no FROM pur_po_line l
+                    JOIN pur_po p ON p.id=l.po_id WHERE p.status<>'Cancelled'"""):
+        po.setdefault(x["req_item_id"], []).append(x)
+    in_month = lambda s: (lambda d: d is not None and d1 <= d <= d2)(_pur_date(s))
+    tot, bought, pending = {}, [], []
+    for b in q_c(f"SELECT factory_name, department_name, category_name, allocated_budget FROM category_budgets WHERE 1=1{w}", p):
+        t = tot.setdefault((b["factory_name"], key(b["category_name"])), {"Unit": b["factory_name"], "Department": b["department_name"],
+                           "Category": b["category_name"], "Budget": 0.0, "Requested": 0.0, "Purchased": 0.0, "Pending": 0.0})
+        t["Budget"] += f(b["allocated_budget"])
+    for r in reqs:
+        it = by_code.get((r["factory_name"], key(r["prod_id"]))) or by_name.get((r["factory_name"], key(r["item_name"]), key(r["size"]))) or {}
+        cat = str(r["bcat"] or it.get("category") or "").strip() or "(Category নেই)"
+        lines = po.get(r["id"], [])
+        box = ib.get(r["id"], {})
+        pq, pa = sum(f(x["ordered_qty"]) for x in lines), sum(f(x["final_amount"]) for x in lines)
+        po_rate = pa / pq if pq > 0 else 0.0
+        rate = f(box.get("est_unit_price")) or po_rate or f(it.get("unit_price"))
+        if basis == "po":
+            buys = [(x["po_date"], f(x["ordered_qty"]), f(x["final_amount"]), x["po_no"] or "(Without PO)") for x in lines]
+            done_qty = pq
+        else:
+            done_qty = f(r["actual_received_qty"])
+            buys = [(r["received_date"], done_qty, done_qty * (po_rate or rate), "Store received")] if done_qty > 0 else []
+        buys = [x for x in buys if in_month(x[0])]
+        asked = in_month(r["req_date"])
+        if not buys and not asked:
+            continue
+        t = tot.setdefault((r["factory_name"], key(cat)), {"Unit": r["factory_name"], "Department": "-", "Category": cat,
+                           "Budget": 0.0, "Requested": 0.0, "Purchased": 0.0, "Pending": 0.0})
+        base = {"Unit": r["factory_name"], "Category": t["Category"], "Req No": r["req_no"], "Item": r["item_name"], "Size": r["size"]}
+        for d, qty, amt, ref in buys:
+            t["Purchased"] += amt
+            bought.append({**base, "Date": d, "PO / Source": ref, "Qty": qty, "Amount (৳)": round(amt, 2)})
+        if asked:
+            t["Requested"] += f(r["req_qty"]) * rate
+            due = max((f(r["audit_approved_qty"]) or f(r["req_qty"])) - done_qty, 0.0)
+            if due > 0 and not box.get("closed_at"):
+                t["Pending"] += due * rate
+                pending.append({**base, "Req Date": r["req_date"], "Pending Qty": due, "Rate": round(rate, 2), "Amount (৳)": round(due * rate, 2),
+                                "Note": "" if rate > 0 else "⚠ rate নেই"})
+    out = []
+    for t in tot.values():
+        bud, got = t["Budget"], t["Purchased"]
+        t["Can Purchase"] = max(bud - got, 0.0)
+        t["Over"] = max(got - bud, 0.0) if bud > 0 else 0.0
+        t["Used %"] = round(got / bud * 100, 1) if bud > 0 else 0.0
+        t["Status"] = ("⚪ Budget নেই" if bud <= 0 else "🔴 Over Budget" if got > bud else "🟠 Requisition-সহ Over হবে" if got + t["Pending"] > bud
+                       else "🟡 80%+ ব্যবহার" if got >= bud * 0.8 else "🟢 Safe")
+        out.append(t)
+    out.sort(key=lambda t: (-t["Over"], -t["Used %"]))
+    return pd.DataFrame(out), pd.DataFrame(bought), pd.DataFrame(pending)
+
+
+def _pur_budget_view(unit, full=True):
+    today = local_now().date()
+    months = [(pd.Timestamp(today).to_period("M") - i) for i in range(18)]
+    c = st.columns([1.4, 2.6])
+    m = c[0].selectbox("📅 Budget মাস", months, format_func=lambda x: x.strftime("%B %Y"), key=f"pbud_m_{int(full)}")
+    basis = c[1].radio("Purchase হিসাব", ["po", "store"], horizontal=True, key=f"pbud_b_{int(full)}",
+                       format_func=lambda x: "PO / Order amount" if x == "po" else "Store received value")
+    df, bought, pending = _pur_bud_data(unit, m.start_time.date(), m.end_time.date(), basis)
+    if df.empty:
+        st.info("এই unit / মাসে কোনো budget বা requisition নেই।")
+        return
+    for u in [x for x in FACTORIES if x in set(df["Unit"])]:
+        d = df[df["Unit"] == u]
+        bud, got = float(d["Budget"].sum()), float(d["Purchased"].sum())
+        st.markdown(f"**🏭 {u}**")
+        k = st.columns(4)
+        k[0].metric("Budget", _pur_money(bud))
+        k[1].metric("Store Requisition Requested", _pur_money(d["Requested"].sum()))
+        k[2].metric("Purchase হয়েছে", _pur_money(got))
+        k[3].metric("আরও Purchase করা যাবে" if got <= bud else "Budget Over", _pur_money(abs(bud - got)))
+        pct = got / bud * 100 if bud > 0 else 0.0
+        st.progress(min(pct / 100, 1.0), text=f"Budget ব্যবহার {pct:.1f}% · Pending requisition {_pur_money(d['Pending'].sum())} · "
+                    f"Over category {int((d['Over'] > 0).sum())} টি")
+    cols = ["Unit", "Department", "Category", "Budget", "Requested", "Purchased", "Pending", "Can Purchase", "Over", "Used %", "Status"]
+    show = df[cols] if full else df[df["Status"] != "🟢 Safe"][cols]
+    if show.empty:
+        st.success("সব category budget-এর মধ্যে আছে।")
+    else:
+        st.dataframe(show.round(0), use_container_width=True, hide_index=True)
+    if not full:
+        st.caption("কোন item purchase হয়েছে দেখতে '💰 Budget Status' tab খুলুন।")
+        return
+    export_buttons(df[cols].round(2), f"budget_status_{m}", f"Budget Status - {m.strftime('%B %Y')}")
+    st.markdown("#### 🔍 Category-wise কী কী Purchase হয়েছে")
+    opts = list(df.index)
+    i = st.selectbox("Category (Over Budget গুলো আগে)", opts, key="pbud_cat",
+                     format_func=lambda i: f"{df.at[i, 'Status']} · {df.at[i, 'Category']} · {df.at[i, 'Unit']}")
+    r = df.loc[i]
+    st.caption(f"Budget {_pur_money(r['Budget'])} · Purchased {_pur_money(r['Purchased'])} · Over {_pur_money(r['Over'])} · Can purchase {_pur_money(r['Can Purchase'])}")
+    for title, data in (("🛒 Purchase হওয়া item", bought), ("⏳ Requisition করা কিন্তু Purchase বাকি", pending)):
+        st.markdown(f"**{title}**")
+        part = data[(data["Unit"] == r["Unit"]) & (data["Category"] == r["Category"])] if not data.empty else data
+        if part.empty:
+            st.caption("কোনো item নেই।")
+        else:
+            st.dataframe(part.sort_values("Amount (৳)", ascending=False), use_container_width=True, hide_index=True)
+
+
+# ---------------------------------------------------------------- Manager Desk: without-PO tracking, supplier bill/payment, store hold
+@tx
+def pur_bill_ddl():
+    run("""CREATE TABLE IF NOT EXISTS pur_bill (id SERIAL PRIMARY KEY, factory_name TEXT, supplier_name TEXT, bill_no TEXT, bill_date TEXT,
+           po_ref TEXT DEFAULT '', amount REAL DEFAULT 0, remarks TEXT DEFAULT '', cancelled BOOLEAN DEFAULT FALSE)""")
+    run("""CREATE TABLE IF NOT EXISTS pur_bill_pay (id SERIAL PRIMARY KEY, bill_id INTEGER, pay_date TEXT, amount REAL DEFAULT 0,
+           method TEXT DEFAULT '', reference TEXT DEFAULT '', cancelled BOOLEAN DEFAULT FALSE)""")
+
+
+@tx
+def pur_add_bill(fac, sup, no, date_s, po_ref, amount, remarks):
+    if not _pur_can("po"):
+        st.error("Permission nei.")
+        return False
+    if q("SELECT 1 FROM pur_bill WHERE NOT cancelled AND LOWER(supplier_name)=LOWER(%s) AND LOWER(bill_no)=LOWER(%s)", (sup, no)):
+        st.error("Ei supplier-er ei Bill No age theke ache.")
+        return False
+    run("INSERT INTO pur_bill (factory_name, supplier_name, bill_no, bill_date, po_ref, amount, remarks) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+        (fac, sup, no, date_s, po_ref, amount, remarks))
+    _pur_log("bill", no, "create", "", f"{sup} {amount}")
+
+
+@tx
+def pur_add_payment(bill_id, date_s, amount, method, ref):
+    if not _pur_can("po"):
+        st.error("Permission nei.")
+        return False
+    run("INSERT INTO pur_bill_pay (bill_id, pay_date, amount, method, reference) VALUES (%s,%s,%s,%s,%s)", (bill_id, date_s, amount, method, ref))
+    _pur_log("payment", bill_id, "create", "", amount)
+
+
+@tx
+def pur_edit_rows(table, changes):
+    """changes = [(id, column, old, new)] from the grid; every change goes to the audit log."""
+    if not _pur_can("po"):
+        st.error("Edit permission nei.")
+        return False
+    for rid, col, old, new in changes:
+        run(f"UPDATE {table} SET {col}=%s WHERE id=%s", (new, rid))
+        _pur_log(table, rid, col, old, new)
+
+
+@tx
+def pur_fix_order(po_id, po_no, date_s, supplier_id, lines):
+    if not _pur_can("po"):
+        st.error("Order edit permission nei.")
+        return False
+    o = q("SELECT po_no, po_date, supplier_id, order_type FROM pur_po WHERE id=%s", (po_id,))[0]
+    new = {"po_no": po_no, "po_date": date_s, "supplier_id": supplier_id, "order_type": "PO" if po_no else o["order_type"]}
+    for c, v in new.items():
+        if str(o[c] or "") != str(v or ""):
+            run(f"UPDATE pur_po SET {c}=%s WHERE id=%s", (v, po_id))
+            _pur_log("po", po_id, c, o[c], v)
+    for lid, qty, price in lines:
+        run("UPDATE pur_po_line SET ordered_qty=%s, unit_price=%s, amount=%s, final_amount=%s+COALESCE(charges,0) WHERE id=%s",
+            (qty, price, qty * price, qty * price, lid))
+        _pur_log("po_line", lid, "qty/rate", "", f"{qty} @ {price}")
+
+
+def _pur_grid(table, df, key, editable):
+    """Editable grid; ticking 'cancelled' removes the entry from totals (kept in the database)."""
+    ed = st.data_editor(df, key=key, hide_index=True, use_container_width=True, disabled=[c for c in df.columns if c not in editable])
+    if st.button("💾 Edit save করুন", key=key + "_s") and _pur_guard("po"):
+        changes = []
+        for i in df.index:
+            for c in editable:
+                a, b = df.at[i, c], ed.at[i, c]
+                if str(a) != str(b):
+                    b = bool(b) if c == "cancelled" else float(b or 0) if c == "amount" else str(b or "").strip()
+                    changes.append((int(df.at[i, "id"]), c, str(a), b))
+        if changes and pur_edit_rows(table, changes):
+            done(f"✅ {len(changes)} টি পরিবর্তন save হয়েছে।")
+
+
+def _pur_desk_nopo(w, p):
+    st.markdown("**⚠ Without-PO order — পরে PO করতে হবে**")
+    a = qdf(f"""SELECT p.id, r.factory_name AS "Unit", s.name AS "Supplier", r.req_no AS "Req No", r.item_name AS "Item", l.ordered_qty AS "Qty",
+               (SELECT COALESCE(SUM(c.received_qty),0) FROM pur_receiving c WHERE c.po_line_id=l.id AND NOT c.cancelled) AS "Delivered",
+               l.final_amount AS "Amount", p.po_date AS "Date", p.authorized_by AS "Authorized By"
+               FROM pur_po p JOIN pur_po_line l ON l.po_id=p.id JOIN requisition_tracking r ON r.id=l.req_item_id
+               LEFT JOIN pur_supplier s ON s.id=p.supplier_id WHERE p.order_type='NOPO' AND p.status<>'Cancelled'{w} ORDER BY p.id""", p)
+    b = qdf(f"""SELECT r.factory_name AS "Unit", r.req_no AS "Req No", r.item_name AS "Item", r.actual_received_qty AS "Delivered",
+               r.received_date AS "Received Date" FROM requisition_tracking r WHERE COALESCE(r.actual_received_qty,0)>0{w}
+               AND NOT EXISTS (SELECT 1 FROM pur_po_line l JOIN pur_po o ON o.id=l.po_id WHERE l.req_item_id=r.id AND o.status<>'Cancelled')
+               ORDER BY r.id DESC""", p)
+    today = local_now().date()
+    for title, d, col in (("Purchase module-এর Without-PO", a, "Date"), ("Store receive হয়েছে কিন্তু কোনো PO নেই", b, "Received Date")):
+        st.caption(f"{title}: {len(d)} টি line")
+        if not d.empty:
+            d["দিন"] = [_pur_days(x, today) for x in d[col]]
+            st.dataframe(d.drop(columns=["id"], errors="ignore"), hide_index=True, use_container_width=True)
+            export_buttons(d, "without_po_" + col.replace(" ", "_"), title)
+    st.markdown("**✏ Order সংশোধন / PO number বসান**")
+    orders = q(f"""SELECT DISTINCT p.id, p.po_no, p.po_date, p.supplier_id, p.order_type FROM pur_po p JOIN pur_po_line l ON l.po_id=p.id
+                   JOIN requisition_tracking r ON r.id=l.req_item_id WHERE p.status<>'Cancelled'{w} ORDER BY p.id DESC LIMIT 500""", p)
+    if not orders:
+        st.caption("Edit করার মতো কোনো order নেই।")
+        return
+    om = {o["id"]: o for o in orders}
+    oid = st.selectbox("Order", list(om), key="desk_o", format_func=lambda i: f"{om[i]['po_no'] or 'Without PO #' + str(i)} · {om[i]['po_date']}")
+    o = om[oid]
+    sup = {s["id"]: s["name"] for s in q("SELECT id, name FROM pur_supplier ORDER BY name")}
+    c = st.columns(3)
+    no = c[0].text_input("PO number", o["po_no"] or "", key=f"desk_no_{oid}")
+    dt_ = c[1].date_input("Order date", _pur_date(o["po_date"]) or local_now().date(), key=f"desk_dt_{oid}")
+    sid = c[2].selectbox("Supplier", list(sup), index=list(sup).index(o["supplier_id"]) if o["supplier_id"] in sup else 0,
+                         format_func=sup.get, key=f"desk_s_{oid}")
+    ln = qdf("""SELECT l.id, r.item_name, l.ordered_qty AS qty, l.unit_price AS rate,
+                (SELECT COALESCE(SUM(c.received_qty),0) FROM pur_receiving c WHERE c.po_line_id=l.id AND NOT c.cancelled) AS delivered
+                FROM pur_po_line l JOIN requisition_tracking r ON r.id=l.req_item_id WHERE l.po_id=%s ORDER BY l.id""", (oid,))
+    boss = _pur_can("cancel")
+    ed = st.data_editor(ln, key=f"desk_ln_{oid}", hide_index=True, use_container_width=True,
+                        disabled=["id", "item_name", "delivered"] if boss else True)
+    if st.button("💾 Order update করুন", key=f"desk_go_{oid}") and _pur_guard("po"):
+        changed = [(int(n.id), float(n.qty), float(n.rate)) for n, old in zip(ed.itertuples(), ln.itertuples())
+                   if (n.qty, n.rate) != (old.qty, old.rate)]
+        if any(not (n.qty >= n.delivered and n.qty > 0 and n.rate >= 0) for n in ed.itertuples()):
+            st.error("Qty delivered qty-র চেয়ে কম বা ০ হতে পারবে না, rate ঋণাত্মক হবে না।")
+        elif pur_fix_order(oid, no.strip(), _pur_dtxt(dt_), sid, changed):
+            done("✅ Order update হয়েছে।")
+
+
+def _pur_desk_bills(unit):
+    w, p = ("", ()) if unit == "All units" else (" AND factory_name=%s", (unit,))
+    bills = qdf(f"SELECT * FROM pur_bill WHERE 1=1{w} ORDER BY id DESC", p)
+    pays = qdf("SELECT * FROM pur_bill_pay ORDER BY id DESC")
+    if not bills.empty:
+        paid = pays[~pays["cancelled"].astype(bool)].groupby("bill_id")["amount"].sum() if not pays.empty else {}
+        bills["paid"] = [float(paid.get(i, 0)) for i in bills["id"]]
+        bills["pending"] = bills["amount"] - bills["paid"]
+        live = bills[~bills["cancelled"].astype(bool)]
+        s = live.groupby("supplier_name", as_index=False)[["amount", "paid", "pending"]].sum().sort_values("pending", ascending=False)
+        k = st.columns(3)
+        for col, name, f in zip(k, ("মোট Bill", "Payment হয়েছে", "Bill Pending"), ("amount", "paid", "pending")):
+            col.metric(name, _pur_money(live[f].sum()))
+        st.dataframe(s, hide_index=True, use_container_width=True)
+        export_buttons(s, "supplier_bill_status", "Supplier Bill & Payment")
+    with st.expander("➕ নতুন Bill entry"):
+        names = [x["name"] for x in q("SELECT name FROM pur_supplier ORDER BY name")]
+        c = st.columns(3)
+        fac = c[0].selectbox("Unit", FACTORIES, key="bl_f")
+        sup = c[1].selectbox("Supplier", names, key="bl_s")
+        no = c[2].text_input("Bill No", key="bl_n")
+        dt_ = c[0].date_input("Bill date", local_now().date(), key="bl_d")
+        amt = c[1].number_input("Bill amount", min_value=0.0, key="bl_a")
+        ref = c[2].text_input("PO / Challan ref", key="bl_r")
+        if st.button("Bill save", key="bl_go") and _pur_guard("po"):
+            if not (sup and no.strip() and amt > 0):
+                st.error("Supplier, Bill No ও amount দিন।")
+            elif pur_add_bill(fac, sup, no.strip(), _pur_dtxt(dt_), ref, amt, ""):
+                done("✅ Bill save হয়েছে।")
+    if bills.empty:
+        return
+    due = bills[(~bills["cancelled"].astype(bool)) & (bills["pending"] > 0.005)]
+    with st.expander("💵 Payment entry"):
+        if due.empty:
+            st.caption("কোনো Bill pending নেই।")
+        else:
+            m = {int(r.id): f"{r.supplier_name} · {r.bill_no} · pending {r.pending:,.0f}" for r in due.itertuples()}
+            bid = st.selectbox("Bill", list(m), format_func=m.get, key="py_b")
+            c = st.columns(4)
+            dt_ = c[0].date_input("Date", local_now().date(), key="py_d")
+            amt = c[1].number_input("Amount", min_value=0.0, key="py_a")
+            how = c[2].selectbox("Method", ["Cash", "Cheque", "Bank", "Mobile"], key="py_m")
+            ref = c[3].text_input("Reference", key="py_r")
+            if st.button("Payment save", key="py_go") and _pur_guard("po"):
+                if not 0 < amt <= float(due.loc[due["id"] == bid, "pending"].iloc[0]) + 0.005:
+                    st.error("Amount ০-র বেশি এবং pending-এর মধ্যে হতে হবে।")
+                elif pur_add_payment(bid, _pur_dtxt(dt_), amt, how, ref):
+                    done("✅ Payment save হয়েছে।")
+    st.markdown("**✏ Bill edit**")
+    _pur_grid("pur_bill", bills, "ed_bill", ["supplier_name", "bill_no", "bill_date", "po_ref", "amount", "remarks", "cancelled"])
+    mine = pays[pays["bill_id"].isin(bills["id"])] if not pays.empty else pays
+    if not mine.empty:
+        st.markdown("**✏ Payment edit**")
+        _pur_grid("pur_bill_pay", mine, "ed_pay", ["pay_date", "amount", "method", "reference", "cancelled"])
+
+
+def _pur_desk_hold(unit):
+    ensure_hold_bill_table()
+    w, p = ("", ()) if unit == "All units" else (" AND factory_name=%s", (unit,))
+    h = qdf(f"""SELECT factory_name AS "Unit", supplier_name AS "Supplier", item_name AS "Item", invoice_no AS "Invoice", challan_no AS "Challan",
+                qty AS "Qty", total_value AS "Value", received_date AS "Received", problem_type AS "Problem", remarks AS "Remarks"
+                FROM hold_bills WHERE COALESCE(status,'Open')='Open'{w}""", p)
+    if h.empty:
+        st.success("Store-এ কোনো Bill hold নেই।")
+        return
+    today = local_now().date()
+    h["কত দিন Hold"] = [_pur_days(x, today) for x in h["Received"]]
+    h = h.sort_values("কত দিন Hold", ascending=False)
+    s = h.groupby("Supplier", as_index=False).agg(Items=("Item", "count"), Value=("Value", "sum"), Oldest=("কত দিন Hold", "max"))
+    st.markdown(f"**Supplier-wise** · মোট {_pur_money(h['Value'].sum())}")
+    st.dataframe(s.sort_values("Value", ascending=False), hide_index=True, use_container_width=True)
+    pick = st.selectbox("Supplier filter", ["সব"] + sorted(s["Supplier"].astype(str)), key="desk_hs")
+    view = h if pick == "সব" else h[h["Supplier"].astype(str) == pick]
+    st.markdown("**Item-wise**")
+    st.dataframe(view, hide_index=True, use_container_width=True)
+    export_buttons(view, "store_hold_bills", "Store Hold Bills")
+    st.caption("Hold bill-এর ভুল ঠিক করতে 'Hold Bill in Store' page ব্যবহার করুন।")
+
+
+def _pur_desk(unit):
+    run_once_per_process("pur_bill_v1", pur_bill_ddl)
+    pick = st.radio("Desk", ["⚠ Without PO", "💳 Supplier Bill & Payment", "🏬 Store Hold Bill"], horizontal=True,
+                    key="desk_pick", label_visibility="collapsed")
+    if pick.startswith("⚠"):
+        _pur_desk_nopo(*(("", ()) if unit == "All units" else (" AND r.factory_name=%s", (unit,))))
+    elif pick.startswith("💳"):
+        _pur_desk_bills(unit)
+    else:
+        _pur_desk_hold(unit)
+
+
 def tab_purchase():
     st.markdown(_SCX_CSS + _PUR_CSS, unsafe_allow_html=True)
     try:
@@ -38944,8 +39447,16 @@ def tab_purchase():
         labels = ["📊 Dashboard", "📥 Requisition Inbox", "🔎 Purchase Tracking", "🧾 Purchase Orders", "🏢 Suppliers", "⚖ Quotations", "✅ Approvals", "📦 Material Receiving"]
         if role == "Store Manager" or _pur_can("flow"):
             labels.append("⚙ Settings")
+        labels += ["💰 Budget Status", "🧭 Manager Desk"]
         sec = lazy_tab_select(labels, "lz_pur")
-        if sec == 0:
+        if labels[sec] == "🧭 Manager Desk":
+            _pur_desk(unit)
+        elif labels[sec] == "💰 Budget Status":
+            _pur_budget_view(unit)
+        elif sec == 0:
+            st.markdown("#### 💰 Budget অবস্থা")
+            _pur_budget_view(unit, full=False)
+            st.divider()
             _pur_tab_dashboard(df)
         elif sec == 1:
             _pur_tab_inbox(df)
@@ -38968,6 +39479,7 @@ def tab_purchase():
 
 
 _RO_TX_ALLOW = tuple(_RO_TX_ALLOW) + _PUR_TX         # Purchase / Factory User roles may run ONLY these purchase writes (each one checks its own permission)
+_RO_TX_ALLOW += ("pur_bill_ddl", "pur_add_bill", "pur_add_payment", "pur_edit_rows", "pur_fix_order")
 
 
 # ---- Sidebar navigation: expandable grouped links (active group shows its pages). UI only: every choice writes the same NAV_KEY route
