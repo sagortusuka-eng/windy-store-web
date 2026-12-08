@@ -1850,7 +1850,7 @@ def user_admin_panel():
         else:
             labels = {f"{r['username']} - {r['full_name']}": r for r in pend}
             sel = labels[st.selectbox("Registration request", list(labels), key="ua_reg_sel")]
-            _ro = ["Store Officer", "Auditor", "Maintenance", "Admin", "Accounts"]
+            _ro = ["Store Officer", "Auditor", "Maintenance", "Admin", "Accounts", "Purchase", "Factory User"]
             role = st.selectbox("Assign role (Auditor = Audit; Maintenance / Admin / Accounts / Auditor shudhu dekhte parbe)", _ro,
                                 index=_ro.index(sel["role"]) if sel.get("role") in _ro else 0, key=f"ua_reg_role_{sel['id']}")
             c1, c2 = st.columns(2)
@@ -1906,12 +1906,12 @@ def create_login_session(username):
 UNIT_LOCK_ROLES = ("Store Officer",)   # roles that must pick one unit after login; it stays locked until sign-out
 # View-only roles: they can open every page and report but cannot add / edit / delete anything. Only Store Officer, Store Manager
 # and Executive can write.  ("Auditor" is the old name of the Audit role.)
-READ_ONLY_ROLES = ("Auditor", "Maintenance", "Admin", "Accounts")
-NEW_RO_ROLES = ("Maintenance", "Admin", "Accounts")
+READ_ONLY_ROLES = ("Auditor", "Maintenance", "Admin", "Accounts", "Purchase", "Factory User")
+NEW_RO_ROLES = ("Maintenance", "Admin", "Accounts", "Purchase", "Factory User")
 _RO_TX_ALLOW = ("scx_add_bill", "scx_add_payment", "scx_delete_payment", "scx_delete_bill", "scx_pay_lines", "scx_delete_line_payment",
                 "create_login_session", "save_session_factory", "end_login_session", "log_event", "change_password",
                 "request_password_reset", "register_user")
-REG_ROLE_CHOICES = {"Store Officer": "Store Officer", "Maintenance": "Maintenance", "Audit": "Auditor", "Admin": "Admin", "Accounts": "Accounts"}
+REG_ROLE_CHOICES = {"Store Officer": "Store Officer", "Maintenance": "Maintenance", "Audit": "Auditor", "Admin": "Admin", "Accounts": "Accounts", "Purchase": "Purchase", "Factory / Production": "Factory User"}
 
 
 # ============================================================
@@ -1923,7 +1923,7 @@ REG_ROLE_CHOICES = {"Store Officer": "Store Officer", "Maintenance": "Maintenanc
 # ============================================================
 ACL_SETTINGS_ROUTE = "⚙️ Settings"
 ACL_EDIT_CENTER_ROUTE = "🛠️ Edit Center (A–Z)"
-ACL_ROLES = ["Store Officer", "Executive", "Auditor", "Maintenance", "Admin", "Accounts", "Guest"]    # Store Manager is always full access
+ACL_ROLES = ["Store Officer", "Executive", "Auditor", "Maintenance", "Admin", "Accounts", "Purchase", "Factory User", "Guest"]    # Store Manager is always full access
 ACL_LABEL = {"edit": "✅ Full access", "view": "👁 View only", "none": "⛔ No access"}
 ACL_FROM = {v: k for k, v in ACL_LABEL.items()}
 _ACL_RUN = {}          # per-run cache (the script is re-executed on every interaction, so this is rebuilt each time)
@@ -1971,6 +1971,8 @@ def acl_base_level(route, role):
     """What the app has always allowed (no rule saved)."""
     if route in (ACL_SETTINGS_ROUTE, ACL_EDIT_CENTER_ROUTE):
         return "edit" if role == "Store Manager" else "none"
+    if role in ("Purchase", "Factory User"):
+        return "view" if route == globals().get("NAV_PUR") else "none"      # their writes are checked inside the Purchase module itself
     if role == "Accounts" and route == globals().get("NAV_SUBCON"):
         return "edit"                    # Accounts records Sub-Contract bills / payments (its store-side buttons stay blocked by guard())
     return "view" if (role in READ_ONLY_ROLES or role == "Guest") else "edit"
@@ -9355,9 +9357,34 @@ def can_set_audit_qty():
     return st.session_state.get("role") not in NEW_RO_ROLES
 
 
+def _pur_hist(rid, field, old, new):
+    """Purchase module: keeps the change history of Requested / Audit Approved quantity. Uses a savepoint on the live cursor, so a problem here can never undo or break the original save."""
+    try:
+        with get_conn().cursor() as cur:
+            cur.execute("SAVEPOINT pur_hist")
+            try:
+                cur.execute("INSERT INTO pur_qty_history (req_item_id, field, old_qty, new_qty, changed_by, changed_at) VALUES (%s,%s,%s,%s,%s,%s)",
+                            (int(rid), field, old, new, st.session_state.get("user") or "SYSTEM", datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                cur.execute("RELEASE SAVEPOINT pur_hist")
+            except Exception:
+                cur.execute("ROLLBACK TO SAVEPOINT pur_hist")
+    except Exception:
+        pass
+
+
+def _pur_ensure_safe():
+    try:
+        _pur_ensure()
+    except Exception:
+        pass
+
+
 @tx
 def set_audit_qty(rid, new_q, old_q, name, req_no):
+    _pur_ensure_safe()
     run("UPDATE requisition_tracking SET audit_approved_qty=%s WHERE id=%s", (new_q, rid))
+    if float(new_q or 0) != float(old_q or 0):
+        _pur_hist(rid, "audit_approved_qty", old_q, new_q)
     audit("EDIT_AUDIT_APPROVED", f"Req {req_no} / {name}: approved {old_q:g} -> {new_q:g}")
     return True
 
@@ -9372,6 +9399,8 @@ def set_po_receiving(rid, po_s, rec_q, rec_s, req_no, name):
 
 @tx
 def edit_requisition(rid, req_no, dept, req_date, req_qty, item, code, old_code, bud_cat=None):
+    _pur_ensure_safe()
+    _old_rq = q("SELECT req_qty FROM requisition_tracking WHERE id=%s", (rid,))
     if code and code != old_code:
         if q("SELECT item_name FROM inventory WHERE factory_name=%s AND prod_id=%s", (FAC, code)):
             st.error(f"ERP Code '{code}' already used in {FAC}.")
@@ -9385,6 +9414,8 @@ def edit_requisition(rid, req_no, dept, req_date, req_qty, item, code, old_code,
         if bud_cat:   # only an item that has no real Budget line yet gets this one
             run("""UPDATE inventory SET category=%s WHERE factory_name=%s AND prod_id=%s
                    AND (COALESCE(category,'')='' OR category=%s)""", (bud_cat, FAC, code or old_code, _UNCAT))
+    if _old_rq and float(_old_rq[0]["req_qty"] or 0) != float(req_qty or 0):
+        _pur_hist(rid, "requested_qty", _old_rq[0]["req_qty"], req_qty)
     audit("EDIT_REQUISITION", f"Req ID {rid}: {req_no} / {item}")
     return True
 
@@ -31639,6 +31670,9 @@ if NAV_SUBCON not in TAB_NAMES:          # after Settings -> existing RENDERERS 
 NAV_CRM = "📉 Cost Reduction Monitor"
 if NAV_CRM not in TAB_NAMES:             # same rule: registered before the guard, dispatched by name below
     TAB_NAMES.append(NAV_CRM)
+NAV_PUR = "🛒 Purchase Management"
+if NAV_PUR not in TAB_NAMES:
+    TAB_NAMES.append(NAV_PUR)
 if st.session_state.get(NAV_KEY) not in TAB_NAMES:
     st.session_state[NAV_KEY] = TAB_NAMES[0]  # Dashboard is the first page for new sessions.
 
@@ -33526,8 +33560,8 @@ def tab_asset():
 #  SETTINGS  (Store Manager only): users, approvals, access control, activity log
 # ============================================================
 NAV_SETTINGS = ACL_SETTINGS_ROUTE
-ST_DEPTS = ["Store", "Accounts", "Audit", "Maintenance", "Admin, HR & Compliance", "Warehouse", "Lab", "Management", "Other"]
-ST_ROLES = ["Store Officer", "Executive", "Auditor", "Maintenance", "Admin", "Accounts", "Store Manager"]
+ST_DEPTS = ["Store", "Accounts", "Audit", "Purchase", "Factory / Production", "Maintenance", "Admin, HR & Compliance", "Warehouse", "Lab", "Management", "Other"]
+ST_ROLES = ["Store Officer", "Executive", "Auditor", "Maintenance", "Admin", "Accounts", "Purchase", "Factory User", "Store Manager"]
 ST_ROLE_GUIDE = [
     ("Store Manager", "সব page + Settings + Edit Center", "সব কিছু (add / edit / delete / approve)", "সব Unit", "User approve, Access Control, Backup / Restore, Fresh Start"),
     ("Store Officer", "Access Control অনুযায়ী", "হ্যাঁ — add / edit", "Login-এর পর একটি Unit lock হয়", "দৈনিক store entry, issue, receive"),
@@ -37344,6 +37378,1598 @@ def tab_crm():
             st.error(f"Page load kora jayni: {e}")
 
 
+# ============================================================
+#  PURCHASE MANAGEMENT & TRACKING MODULE  (Stage 1 - 6)
+#  Additive: only NEW tables (pur_*). It READS requisition_tracking (one row per requisition item line, id = requisition item ID)
+#  and never writes requested / audit-approved / store-received quantities there.
+#  Roles: "Purchase" (level Officer / Manager / Head kept in pur_profile) and "Factory User" (own departments, view only).
+# ============================================================
+PUR_ROLES = ("Purchase", "Factory User")
+PUR_LEVELS = ("Purchase Officer", "Purchase Manager", "Purchase Head")
+PUR_PRIORITIES = ("Normal", "High", "Urgent")
+PUR_ATT_MAX = 5 * 1024 * 1024                     # PO / quotation / challan files are kept in the database, up to 5 MB each
+PUR_RATE_ALERT_PCT = 10.0                         # a new rate this much above the previous purchase rate is flagged
+_PUR_RUN = {}                                     # per-run cache (the script re-runs on every click)
+_PUR_P_OFFICER = {"view", "receive", "po", "supplier", "quote"}
+_PUR_P_MANAGER = _PUR_P_OFFICER | {"quote_select", "receiving", "cancel", "supplier_bank"}
+_PUR_P_HEAD = _PUR_P_MANAGER | {"override_budget", "flow"}
+_PUR_PERM_LEVEL = {"Purchase Officer": _PUR_P_OFFICER, "Purchase Manager": _PUR_P_MANAGER, "Purchase Head": _PUR_P_HEAD}
+_PUR_PERM_ROLE = {"Store Officer": {"view", "receiving"}, "Auditor": {"view"}, "Accounts": {"view"}, "Maintenance": {"view"},
+                  "Executive": {"view"}, "Admin": {"view"}, "Factory User": {"own"}}
+_PUR_APPROVER_ROLES = ["Auditor", "Purchase", "Accounts", "Maintenance", "Executive", "Factory User", "Store Officer", "Admin", "Store Manager"]
+_PUR_TX = ("pur_save_profile", "pur_receive_lines", "pur_save_supplier", "pur_add_quote", "pur_select_quote", "pur_create_order", "pur_cancel_order",
+           "pur_update_order", "pur_submit_approval", "pur_decide", "pur_resubmit", "pur_save_flow", "pur_receive_material", "pur_cancel_receiving",
+           "pur_close_line", "pur_save_prefix")
+
+
+def _pur_ddl():
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            for sql in (
+                "CREATE TABLE IF NOT EXISTS pur_profile (username TEXT PRIMARY KEY, level TEXT DEFAULT 'Purchase Officer', dept_scope TEXT DEFAULT '', show_price BOOLEAN DEFAULT FALSE, updated_by TEXT, updated_at TEXT)",
+                """CREATE TABLE IF NOT EXISTS pur_inbox (id SERIAL PRIMARY KEY, req_item_id INTEGER UNIQUE, received_by TEXT, received_at TEXT, handover_date TEXT,
+                   assigned_to TEXT DEFAULT '', priority TEXT DEFAULT 'Normal', required_date TEXT DEFAULT '', est_unit_price REAL DEFAULT 0, approved_budget REAL DEFAULT 0,
+                   remarks TEXT DEFAULT '', closed_by TEXT, closed_at TEXT, close_reason TEXT DEFAULT '')""",
+                """CREATE TABLE IF NOT EXISTS pur_qty_history (id SERIAL PRIMARY KEY, req_item_id INTEGER, field TEXT, old_qty REAL, new_qty REAL, changed_by TEXT, changed_at TEXT, note TEXT DEFAULT '')""",
+                """CREATE TABLE IF NOT EXISTS pur_supplier (id SERIAL PRIMARY KEY, code TEXT UNIQUE, name TEXT, contact_person TEXT DEFAULT '', phone TEXT DEFAULT '', email TEXT DEFAULT '',
+                   address TEXT DEFAULT '', category TEXT DEFAULT '', business_info TEXT DEFAULT '', bank_info TEXT DEFAULT '', status TEXT DEFAULT 'Active', remarks TEXT DEFAULT '',
+                   created_by TEXT, created_at TEXT)""",
+                """CREATE TABLE IF NOT EXISTS pur_quotation (id SERIAL PRIMARY KEY, req_item_id INTEGER, supplier_id INTEGER, quoted_qty REAL, unit_price REAL, total REAL, delivery_days INTEGER,
+                   payment_terms TEXT DEFAULT '', attachment_name TEXT DEFAULT '', attachment_data BYTEA, active BOOLEAN DEFAULT TRUE, is_selected BOOLEAN DEFAULT FALSE,
+                   selection_reason TEXT DEFAULT '', selected_by TEXT, selected_at TEXT, created_by TEXT, created_at TEXT)""",
+                """CREATE TABLE IF NOT EXISTS pur_po (id SERIAL PRIMARY KEY, po_no TEXT, order_type TEXT DEFAULT 'PO', po_date TEXT, supplier_id INTEGER, payment_terms TEXT DEFAULT '',
+                   expected_date TEXT DEFAULT '', vat REAL DEFAULT 0, transport REAL DEFAULT 0, other REAL DEFAULT 0, remarks TEXT DEFAULT '', status TEXT DEFAULT 'Open',
+                   nopo_reason TEXT DEFAULT '', authorized_by TEXT DEFAULT '', approval_ref TEXT DEFAULT '', budget_override_ref TEXT DEFAULT '',
+                   attachment_name TEXT DEFAULT '', attachment_data BYTEA, created_by TEXT, created_at TEXT, cancelled_by TEXT, cancelled_at TEXT, cancel_reason TEXT DEFAULT '')""",
+                "CREATE UNIQUE INDEX IF NOT EXISTS pur_po_no_uq ON pur_po (LOWER(po_no)) WHERE po_no IS NOT NULL AND po_no <> ''",
+                """CREATE TABLE IF NOT EXISTS pur_po_line (id SERIAL PRIMARY KEY, po_id INTEGER, req_item_id INTEGER, ordered_qty REAL, unit_price REAL, amount REAL, charges REAL DEFAULT 0,
+                   final_amount REAL, short_qty REAL DEFAULT 0, short_reason TEXT DEFAULT '')""",
+                "CREATE INDEX IF NOT EXISTS pur_po_line_req ON pur_po_line (req_item_id)",
+                """CREATE TABLE IF NOT EXISTS pur_flow (id SERIAL PRIMARY KEY, stage_order INTEGER, stage_name TEXT, approver_role TEXT, approver_level TEXT DEFAULT '', approver_user TEXT DEFAULT '',
+                   designation TEXT DEFAULT '', min_amount REAL DEFAULT 0, max_amount REAL DEFAULT 0, department TEXT DEFAULT '', category TEXT DEFAULT '', purchase_type TEXT DEFAULT '',
+                   active BOOLEAN DEFAULT TRUE)""",
+                """CREATE TABLE IF NOT EXISTS pur_approval (id SERIAL PRIMARY KEY, req_no TEXT, factory_name TEXT, stage_order INTEGER, stage_name TEXT, approver_role TEXT, approver_level TEXT DEFAULT '',
+                   approver_user TEXT DEFAULT '', designation TEXT DEFAULT '', department TEXT DEFAULT '', status TEXT DEFAULT 'Waiting', submitted_at TEXT, decided_by TEXT, decided_at TEXT,
+                   remarks TEXT DEFAULT '', reason TEXT DEFAULT '')""",
+                "CREATE INDEX IF NOT EXISTS pur_approval_req ON pur_approval (req_no, factory_name)",
+                """CREATE TABLE IF NOT EXISTS pur_receiving (id SERIAL PRIMARY KEY, po_line_id INTEGER, received_qty REAL, challan_no TEXT DEFAULT '', receive_date TEXT, received_by TEXT,
+                   remarks TEXT DEFAULT '', attachment_name TEXT DEFAULT '', attachment_data BYTEA, created_at TEXT, cancelled BOOLEAN DEFAULT FALSE, cancel_reason TEXT DEFAULT '', cancelled_by TEXT)""",
+                "CREATE INDEX IF NOT EXISTS pur_receiving_line ON pur_receiving (po_line_id)",
+                "CREATE TABLE IF NOT EXISTS pur_audit (id SERIAL PRIMARY KEY, entity TEXT, entity_id TEXT, field TEXT, old_value TEXT, new_value TEXT, username TEXT, at TEXT)",
+                "CREATE TABLE IF NOT EXISTS pur_counter (key TEXT PRIMARY KEY, last INTEGER DEFAULT 0)",
+            ):
+                cur.execute(sql)
+            cur.execute("SELECT COUNT(*) FROM pur_flow")
+            if int(cur.fetchone()[0] or 0) == 0:      # starting approval flow (Audit -> Purchase Manager -> Final authorization); Admin edits it in Purchase Settings
+                for o, n, r, lv, d in ((1, "Audit Department", "Auditor", "", "Audit"), (2, "Purchase Manager", "Purchase", "Purchase Manager", "Purchase Manager"),
+                                       (3, "Final Purchase Authorization", "Purchase", "Purchase Head", "Purchase Head")):
+                    cur.execute("INSERT INTO pur_flow (stage_order, stage_name, approver_role, approver_level, designation) VALUES (%s,%s,%s,%s,%s)", (o, n, r, lv, d))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _pur_ensure():
+    run_once_per_process("pur_schema_v1", _pur_ddl)
+
+
+# ---------------------------------------------------------------- permissions
+def _pur_user():
+    return st.session_state.get("user")
+
+
+def _pur_role():
+    return st.session_state.get("role") or "Guest"
+
+
+def _pur_profile():
+    if "profile" not in _PUR_RUN:
+        p = {"level": None, "dept_scope": [], "show_price": False}
+        u = _pur_user()
+        if u:
+            try:
+                r = q("SELECT level, dept_scope, show_price FROM pur_profile WHERE username=%s", (u,))
+                if r:
+                    p = {"level": r[0]["level"], "dept_scope": [x.strip() for x in str(r[0]["dept_scope"] or "").split("|") if x.strip()],
+                         "show_price": bool(r[0]["show_price"])}
+            except Exception:
+                pass
+        _PUR_RUN["profile"] = p
+    return _PUR_RUN["profile"]
+
+
+def _pur_level():
+    if _pur_role() != "Purchase":
+        return None
+    return _pur_profile()["level"] or "Purchase Officer"
+
+
+def _pur_can(action):
+    if not _pur_user():
+        return False
+    r = _pur_role()
+    if r == "Store Manager":
+        return True
+    try:
+        if acl_page_view_only(NAV_PUR):                  # Settings -> Access Control made this page view-only for the user
+            return action in ("view", "own")
+    except Exception:
+        pass
+    if r == "Purchase":
+        return action in _PUR_PERM_LEVEL.get(_pur_level(), _PUR_P_OFFICER)
+    return action in _PUR_PERM_ROLE.get(r, set())
+
+
+def _pur_guard(action):
+    if not _pur_user():
+        st.warning("🔑 Sidebar theke login korun.")
+        return False
+    if not _pur_can(action):
+        st.error("Ei kaj-er permission apnar nei - Purchase Settings-e Store Manager permission din.")
+        return False
+    return True
+
+
+def _pur_scope_depts():
+    """Factory User: the requisition departments this user may see (set in Purchase Settings; falls back to the user's own department)."""
+    if _pur_role() != "Factory User":
+        return None
+    sc = [x.lower() for x in _pur_profile()["dept_scope"]]
+    if not sc:
+        try:
+            r = q("SELECT COALESCE(department,'') AS d FROM users WHERE username=%s", (_pur_user(),))
+            d = (r[0]["d"] if r else "").strip().lower()
+            sc = [d] if d else []
+        except Exception:
+            sc = []
+    return sc
+
+
+# ---------------------------------------------------------------- small helpers
+def _pur_now():
+    return local_now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _pur_dtxt(d):
+    return d.strftime("%d-%b-%Y") if d else ""
+
+
+def _pur_date(s):
+    t = str(s or "").strip()
+    if not t:
+        return None
+    p = parse_date(t) or parse_date(t[:10]) or parse_date(t[:11])
+    return p.date() if p else None
+
+
+def _pur_days(s, today=None):
+    d = _pur_date(s)
+    if not d:
+        return None
+    return max(((today or local_now().date()) - d).days, 0)
+
+
+def _pur_bucket(n):
+    if n is None:
+        return ""
+    return "0-3 Days" if n <= 3 else ("4-7 Days" if n <= 7 else ("8-15 Days" if n <= 15 else "Above 15 Days"))
+
+
+def _pur_log(entity, eid, field, old, new):
+    run("INSERT INTO pur_audit (entity, entity_id, field, old_value, new_value, username, at) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+        (entity, str(eid), field, "" if old is None else str(old), "" if new is None else str(new), _pur_user() or "SYSTEM", _pur_now()))
+
+
+def _pur_att(f):
+    """uploaded file -> (name, bytes) or ('', None); raises ValueError when too big"""
+    if f is None:
+        return "", None
+    data = f.getvalue()
+    if len(data) > PUR_ATT_MAX:
+        raise ValueError("File 5 MB-er cheye boro.")
+    return f.name, psycopg2.Binary(data)
+
+
+def _pur_fmt_q(v):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return ""
+    return f"{v:,.2f}".rstrip("0").rstrip(".")
+
+
+def _pur_money(v):
+    try:
+        return f"৳ {float(v):,.0f}"
+    except (TypeError, ValueError):
+        return ""
+
+
+# ---------------------------------------------------------------- the one place every screen takes its quantities from
+_PUR_LINES_SQL = """
+SELECT r.id, r.factory_name AS unit, r.req_no, COALESCE(r.department,'') AS department, COALESCE(r.req_date,'') AS req_date, r.item_name,
+       COALESCE(r.size,'') AS size, COALESCE(r.uom,'') AS uom, COALESCE(r.prod_id,'') AS prod_id, COALESCE(r.budget_category,'') AS bcat,
+       COALESCE(r.req_qty,0) AS req_qty, COALESCE(r.audit_approved_qty,0) AS aud_qty, COALESCE(r.actual_received_qty,0) AS store_recv,
+       COALESCE(r.received_date,'') AS store_recv_date,
+       ib.received_at, ib.received_by, COALESCE(ib.assigned_to,'') AS assigned_to, COALESCE(ib.priority,'') AS priority, COALESCE(ib.required_date,'') AS required_date,
+       COALESCE(ib.est_unit_price,0) AS est_price, COALESCE(ib.approved_budget,0) AS appr_budget, COALESCE(ib.remarks,'') AS pur_remarks, ib.closed_at, COALESCE(ib.close_reason,'') AS close_reason,
+       COALESCE(pl.ordered,0) AS ordered, COALESCE(pl.amount,0) AS po_amount, COALESCE(pl.short,0) AS short_qty, COALESCE(pl.nopo_qty,0) AS nopo_qty, pl.last_po, pl.po_nos, pl.suppliers, pl.exp_date,
+       COALESCE(rc.recv,0) AS pur_recv, rc.last_recv,
+       COALESCE(ap.n,0) AS ap_n, COALESCE(ap.ok,0) AS ap_ok, COALESCE(ap.rej,0) AS ap_rej, COALESCE(ap.ret,0) AS ap_ret, ap.last_ap,
+       (SELECT a2.stage_name || ' - ' || COALESCE(NULLIF(a2.approver_user,''), NULLIF(a2.designation,''), a2.approver_role) FROM pur_approval a2
+         WHERE a2.req_no=r.req_no AND a2.factory_name=r.factory_name AND a2.status IN ('Pending','On Hold','Returned','Rejected') ORDER BY a2.stage_order LIMIT 1) AS pend_stage,
+       (SELECT a3.status FROM pur_approval a3 WHERE a3.req_no=r.req_no AND a3.factory_name=r.factory_name AND a3.status IN ('Pending','On Hold','Returned','Rejected')
+         ORDER BY a3.stage_order LIMIT 1) AS pend_status,
+       COALESCE(qt.n,0) AS qt_n, COALESCE(qt.sel,0) AS qt_sel
+FROM requisition_tracking r
+LEFT JOIN pur_inbox ib ON ib.req_item_id = r.id
+LEFT JOIN (SELECT l.req_item_id, SUM(l.ordered_qty) AS ordered, SUM(l.final_amount) AS amount, SUM(l.short_qty) AS short, SUM(CASE WHEN p.order_type='NOPO' THEN l.ordered_qty ELSE 0 END) AS nopo_qty, MAX(p.created_at) AS last_po,
+                  STRING_AGG(DISTINCT COALESCE(NULLIF(p.po_no,''),'(No PO)'), ', ') AS po_nos, STRING_AGG(DISTINCT s.name, ', ') AS suppliers, MAX(p.expected_date) AS exp_date
+           FROM pur_po_line l JOIN pur_po p ON p.id=l.po_id AND p.status<>'Cancelled' LEFT JOIN pur_supplier s ON s.id=p.supplier_id GROUP BY l.req_item_id) pl ON pl.req_item_id = r.id
+LEFT JOIN (SELECT l.req_item_id, SUM(c.received_qty) AS recv, MAX(c.created_at) AS last_recv
+           FROM pur_receiving c JOIN pur_po_line l ON l.id=c.po_line_id JOIN pur_po p ON p.id=l.po_id AND p.status<>'Cancelled'
+           WHERE c.cancelled = FALSE GROUP BY l.req_item_id) rc ON rc.req_item_id = r.id
+LEFT JOIN (SELECT req_no, factory_name, COUNT(*) AS n, SUM(CASE WHEN status='Approved' THEN 1 ELSE 0 END) AS ok, MAX(CASE WHEN status='Rejected' THEN 1 ELSE 0 END) AS rej,
+                  MAX(CASE WHEN status='Returned' THEN 1 ELSE 0 END) AS ret, MAX(decided_at) AS last_ap FROM pur_approval GROUP BY req_no, factory_name) ap
+       ON ap.req_no = r.req_no AND ap.factory_name = r.factory_name
+LEFT JOIN (SELECT req_item_id, COUNT(*) AS n, MAX(CASE WHEN is_selected THEN 1 ELSE 0 END) AS sel FROM pur_quotation WHERE active GROUP BY req_item_id) qt ON qt.req_item_id = r.id
+WHERE 1=1"""
+
+
+def _pur_has(v):
+    return v is not None and v == v and str(v).strip() != ""
+
+
+def _pur_stage(r):
+    """(status label, current stage, who holds it) for one requisition line - derived from the real records, never typed in by hand."""
+    aud, ordered, recv, short = float(r["aud_qty"]), float(r["ordered"]), float(r["pur_recv"]), float(r["short_qty"])
+    if _pur_has(r.get("closed_at")):
+        return "Completed", "Purchase Completed", "-"
+    if aud <= 0:
+        return "Audit Pending", "Audit Quantity Approval", "Audit"
+    if not _pur_has(r.get("received_at")):
+        return "New", "Purchase Receive", "Purchase"
+    if r["ap_n"] and r["ap_ok"] < r["ap_n"]:
+        who = r.get("pend_stage") if _pur_has(r.get("pend_stage")) else "Management"
+        return ("Approval " + (str(r["pend_status"]) if _pur_has(r.get("pend_status")) else "Pending")), "Management Approval", who
+    if ordered <= 0:
+        return "Purchase Pending", ("PO Issue" if r["qt_sel"] else "Supplier Selection / Quotation"), "Purchase"
+    due = ordered - recv - short
+    if due > 1e-9:
+        return ("Partial Delivery" if recv > 1e-9 else "PO Issued"), "Supplier Delivery", "Supplier"
+    if aud - ordered > 1e-9:
+        return "Balance To Order", "PO Issue (balance)", "Purchase"
+    return "Completed", "Purchase Completed", "-"
+
+
+def _pur_lines(unit=None, dept=None, scope=None, limit=1500):
+    """All requisition lines with Requested / Audit Approved / Ordered / Received and the derived status. scope = lower-case department list for Factory users."""
+    sql, p = _PUR_LINES_SQL, []
+    if unit and unit != "All units":
+        sql += " AND r.factory_name=%s"
+        p.append(unit)
+    if dept and dept != "All departments":
+        sql += " AND r.department=%s"
+        p.append(dept)
+    if scope is not None:
+        sql += " AND LOWER(COALESCE(r.department,'')) = ANY(%s)"
+        p.append(list(scope) or ["\u0000"])
+    sql += " ORDER BY r.id DESC LIMIT %s"
+    p.append(int(limit))
+    df = qdf(sql, tuple(p))
+    if df.empty:
+        return df
+    for c in ("req_qty", "aud_qty", "store_recv", "est_price", "appr_budget", "ordered", "po_amount", "short_qty", "nopo_qty", "pur_recv"):
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
+    df["not_appr"] = df["req_qty"] - df["aud_qty"]
+    df["rem_appr"] = df["aud_qty"] - df["ordered"]
+    df["rem_deliv"] = df["ordered"] - df["pur_recv"] - df["short_qty"]
+    df["est_total"] = df["est_price"] * df["req_qty"]
+    st_ = [_pur_stage(r) for r in df.to_dict("records")]
+    df["status"], df["stage"], df["owner"] = [x[0] for x in st_], [x[1] for x in st_], [x[2] for x in st_]
+    today = local_now().date()
+    df["age"] = [_pur_days(x, today) for x in df["req_date"]]
+    act = []
+    for r in df.to_dict("records"):
+        ds = [_pur_date(r["req_date"]), _pur_date(r["received_at"]), _pur_date(r["last_po"]), _pur_date(r["last_recv"]), _pur_date(r["last_ap"])]
+        ds = [d for d in ds if d]
+        act.append(max(((today - max(ds)).days if ds else 0), 0))
+    df["stage_days"] = act
+    df["aging"] = [("" if s == "Completed" else _pur_bucket(a)) for s, a in zip(df["status"], df["stage_days"])]
+    return df
+
+
+# ---------------------------------------------------------------- Stage 1: profile (Purchase level / Factory departments)
+@tx
+def pur_save_profile(username, level, dept_scope, show_price):
+    if _pur_role() != "Store Manager":
+        st.error("Shudhu Store Manager permission dite pare.")
+        return False
+    old = q("SELECT level, dept_scope, show_price FROM pur_profile WHERE username=%s", (username,))
+    run("""INSERT INTO pur_profile (username, level, dept_scope, show_price, updated_by, updated_at) VALUES (%s,%s,%s,%s,%s,%s)
+           ON CONFLICT (username) DO UPDATE SET level=EXCLUDED.level, dept_scope=EXCLUDED.dept_scope, show_price=EXCLUDED.show_price,
+           updated_by=EXCLUDED.updated_by, updated_at=EXCLUDED.updated_at""",
+        (username, level, "|".join(dept_scope), bool(show_price), _pur_user(), _pur_now()))
+    _pur_log("profile", username, "level / departments / price", (dict(old[0]) if old else ""), f"{level} / {'|'.join(dept_scope)} / {show_price}")
+    audit("PUR_PROFILE", f"{username}: level {level}, departments {', '.join(dept_scope) or '-'}, price visible {show_price}")
+    return True
+
+
+# ---------------------------------------------------------------- Stage 2: receive requisition lines in Purchase
+@tx
+def pur_receive_lines(rows, handover, assigned, priority, remarks, update_only=False):
+    """rows = [{id, est, budget, required}] -> creates (or, update_only, edits) pur_inbox rows. Requested / audit quantities are never touched."""
+    if not _pur_can("receive"):
+        st.error("Requisition receive korar permission nei.")
+        return False
+    ids = [int(r["id"]) for r in rows]
+    have = {int(x["req_item_id"]): x for x in q("SELECT * FROM pur_inbox WHERE req_item_id = ANY(%s)", (ids,))}
+    for r in rows:
+        rid = int(r["id"])
+        o = have.get(rid)
+        if o is None:
+            if update_only:
+                continue
+            run("""INSERT INTO pur_inbox (req_item_id, received_by, received_at, handover_date, assigned_to, priority, required_date, est_unit_price, approved_budget, remarks)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (rid, _pur_user(), _pur_now(), handover, assigned, priority, r.get("required") or "", float(r.get("est") or 0), float(r.get("budget") or 0), remarks or ""))
+            _pur_log("requisition_line", rid, "received_by_purchase", "", f"{_pur_user()} / {handover}")
+        else:
+            for col, new in (("est_unit_price", float(r.get("est") or 0)), ("approved_budget", float(r.get("budget") or 0)), ("required_date", r.get("required") or ""),
+                             ("priority", priority), ("assigned_to", assigned), ("remarks", remarks or "")):
+                oldv = o[col]
+                if (float(oldv or 0) != new) if isinstance(new, float) else (str(oldv or "") != str(new)):
+                    run(f"UPDATE pur_inbox SET {col}=%s WHERE req_item_id=%s", (new, rid))
+                    _pur_log("requisition_line", rid, col, oldv, new)
+    audit("PUR_RECEIVE" if not update_only else "PUR_UPDATE_LINE", f"{len(rows)} requisition line(s) by {_pur_user()}")
+    return True
+
+
+@tx
+def pur_close_line(req_item_id, reason):
+    if not _pur_can("cancel"):
+        st.error("Line close korar permission nei (Purchase Manager / Head).")
+        return False
+    if not (reason or "").strip():
+        st.error("Karon likhun.")
+        return False
+    run("UPDATE pur_inbox SET closed_by=%s, closed_at=%s, close_reason=%s WHERE req_item_id=%s", (_pur_user(), _pur_now(), reason.strip(), int(req_item_id)))
+    _pur_log("requisition_line", req_item_id, "closed", "", reason.strip())
+    return True
+
+
+# ---------------------------------------------------------------- Stage 4: suppliers, quotations, orders
+@tx
+def pur_save_supplier(sid, f):
+    if not _pur_can("supplier"):
+        st.error("Supplier edit permission nei.")
+        return False
+    if not (f.get("name") or "").strip():
+        st.error("Supplier name lagbe.")
+        return False
+    dup = q("SELECT id FROM pur_supplier WHERE LOWER(name)=LOWER(%s) AND id<>%s", (f["name"].strip(), int(sid or 0)))
+    if dup:
+        st.error("Ei nam-e supplier age-i ache.")
+        return False
+    bank_ok = _pur_can("supplier_bank")
+    if sid:
+        old = q("SELECT * FROM pur_supplier WHERE id=%s", (int(sid),))[0]
+        cols = ["name", "contact_person", "phone", "email", "address", "category", "business_info", "status", "remarks"] + (["bank_info"] if bank_ok else [])
+        for c in cols:
+            if str(old[c] or "") != str(f.get(c) or ""):
+                run(f"UPDATE pur_supplier SET {c}=%s WHERE id=%s", (f.get(c) or "", int(sid)))
+                _pur_log("supplier", sid, c, "***" if c == "bank_info" else old[c], "***" if c == "bank_info" else f.get(c))
+        return int(sid)
+    n = int(run("SELECT COALESCE(MAX(id),0)+1 FROM pur_supplier")[0][0])
+    code = (f.get("code") or "").strip() or f"SUP-{n:04d}"
+    if q("SELECT 1 AS x FROM pur_supplier WHERE LOWER(code)=LOWER(%s)", (code,)):
+        st.error("Ei supplier code age-i ache.")
+        return False
+    r = run("""INSERT INTO pur_supplier (code, name, contact_person, phone, email, address, category, business_info, bank_info, status, remarks, created_by, created_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+            (code, f["name"].strip(), f.get("contact_person") or "", f.get("phone") or "", f.get("email") or "", f.get("address") or "", f.get("category") or "",
+             f.get("business_info") or "", (f.get("bank_info") or "") if bank_ok else "", f.get("status") or "Active", f.get("remarks") or "", _pur_user(), _pur_now()))
+    _pur_log("supplier", r[0][0], "created", "", f["name"].strip())
+    return int(r[0][0])
+
+
+@tx
+def pur_add_quote(req_item_id, supplier_id, qty, price, days, terms, att):
+    if not _pur_can("quote"):
+        st.error("Quotation entry permission nei.")
+        return False
+    if qty <= 0 or price <= 0:
+        st.error("Qty ar Unit price 0-er cheye beshi hote hobe.")
+        return False
+    run("""INSERT INTO pur_quotation (req_item_id, supplier_id, quoted_qty, unit_price, total, delivery_days, payment_terms, attachment_name, attachment_data, created_by, created_at)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (int(req_item_id), int(supplier_id), float(qty), float(price), float(qty) * float(price), int(days or 0), terms or "", att[0], att[1], _pur_user(), _pur_now()))
+    _pur_log("quotation", req_item_id, "added", "", f"supplier {supplier_id} qty {qty:g} @ {price:g}")
+    return True
+
+
+@tx
+def pur_select_quote(qid, reason):
+    if not _pur_can("quote_select"):
+        st.error("Supplier select korar permission nei (Purchase Manager / Head).")
+        return False
+    if len((reason or "").strip()) < 5:
+        st.error("Selection-er karon likhun (kompokkhe 5 akkhor) - shobcheye kom dam hoilei supplier select hoy na.")
+        return False
+    r = q("SELECT req_item_id FROM pur_quotation WHERE id=%s AND active", (int(qid),))
+    if not r:
+        return False
+    rid = int(r[0]["req_item_id"])
+    run("UPDATE pur_quotation SET is_selected=FALSE WHERE req_item_id=%s", (rid,))
+    run("UPDATE pur_quotation SET is_selected=TRUE, selection_reason=%s, selected_by=%s, selected_at=%s WHERE id=%s", (reason.strip(), _pur_user(), _pur_now(), int(qid)))
+    _pur_log("quotation", rid, "selected", "", f"quote {qid}: {reason.strip()}")
+    return True
+
+
+def _pur_next_po_no():
+    pre = (q("SELECT setting_value FROM req_settings WHERE setting_key='pur_po_prefix'") or [{"setting_value": "PO"}])[0]["setting_value"] or "PO"
+    run("INSERT INTO pur_counter (key, last) VALUES ('po', 0) ON CONFLICT (key) DO NOTHING")
+    n = int(run("UPDATE pur_counter SET last=last+1 WHERE key='po' RETURNING last")[0][0])
+    return f"{pre}-{local_now():%Y}-{n:04d}"
+
+
+def _pur_approval_gate(cur_lines):
+    """None when purchase may go ahead, else the reason. A requisition whose approval flow was submitted must be fully Approved first."""
+    for (req_no, unit) in {(x["req_no"], x["unit"]) for x in cur_lines}:
+        rows = q("SELECT status FROM pur_approval WHERE req_no=%s AND factory_name=%s", (req_no, unit))
+        if rows and any(r["status"] != "Approved" for r in rows):
+            return f"Requisition {req_no}: Management approval ekhono complete hoyni."
+        if not rows and _pur_flow_for(req_no, unit):
+            return f"Requisition {req_no}: age 'Management Approval' tab theke approval-e pathan."
+    return None
+
+
+@tx
+def pur_create_order(h, lines, att):
+    """h = header dict, lines = [{id, qty, price}]. Checks: audit-approved remaining, approval flow, budget (override needs authority), unique PO no."""
+    if not _pur_can("po"):
+        st.error("PO create korar permission nei.")
+        return False
+    lines = [x for x in lines if float(x["qty"] or 0) > 0]
+    if not lines:
+        st.error("Kono line-er Order Qty deyni.")
+        return False
+    nopo = h["order_type"] == "NOPO"
+    if not h.get("supplier_id"):
+        st.error("Supplier select korun.")
+        return False
+    if nopo:
+        for k, lbl in (("reason", "Reason"), ("authorized_by", "Authorized person"), ("approval_ref", "Approval reference")):
+            if not (h.get(k) or "").strip():
+                st.error(f"Purchase Without PO: {lbl} lagbe.")
+                return False
+        po_no = ""
+    else:
+        po_no = (h.get("po_no") or "").strip()
+        if h.get("auto_no"):
+            if not _pur_can("quote_select"):
+                st.error("Auto PO number shudhu Purchase Manager / Head / Store Manager generate korte pare.")
+                return False
+            po_no = _pur_next_po_no()
+        if not po_no:
+            st.error("PO number likhun (ba authorized numbering use korun).")
+            return False
+        if q("SELECT 1 AS x FROM pur_po WHERE LOWER(po_no)=LOWER(%s)", (po_no,)):
+            st.error(f"PO number {po_no} age-i ache.")
+            return False
+    ids = [int(x["id"]) for x in lines]
+    run("SELECT id FROM requisition_tracking WHERE id = ANY(%s) FOR UPDATE", (ids,))          # two officers cannot order the same balance at once
+    recs = {int(r["id"]): r for r in q(_PUR_LINES_SQL.replace("WHERE 1=1", "WHERE r.id = ANY(%s) ORDER BY r.id", 1), (ids,))}
+    cur_lines = []
+    for x in lines:
+        r = recs.get(int(x["id"]))
+        if r is None or not _pur_has(r.get("received_at")):
+            st.error("Purchase-e receive kora hoyni emon line-e order dewa jabe na.")
+            return False
+        if float(r["aud_qty"] or 0) <= 0:
+            st.error(f"{r['item_name']}: Audit Approved Qty 0 - age Audit approve korben.")
+            return False
+        remaining = float(r["aud_qty"]) - float(r["ordered"] or 0)
+        if float(x["qty"]) > remaining + 1e-9:
+            st.error(f"{r['item_name']} ({r['req_no']}): Order Qty {float(x['qty']):g} > Remaining Approved {remaining:g}.")
+            return False
+        if float(x["price"] or 0) <= 0:
+            st.error(f"{r['item_name']}: Unit price lagbe.")
+            return False
+        cur_lines.append(r)
+    gate = _pur_approval_gate(cur_lines)
+    if gate:
+        st.error(gate)
+        return False
+    amount = sum(float(x["qty"]) * float(x["price"]) for x in lines)
+    extra = float(h.get("vat") or 0) + float(h.get("transport") or 0) + float(h.get("other") or 0)
+    # budget per requisition (all its lines): approved budget vs what is already ordered + this order
+    by_req = {}
+    for x in lines:
+        r = recs[int(x["id"])]
+        by_req.setdefault((r["req_no"], r["unit"]), 0.0)
+        share = (float(x["qty"]) * float(x["price"])) / amount if amount else 0
+        by_req[(r["req_no"], r["unit"])] += float(x["qty"]) * float(x["price"]) + extra * share
+    exceeded = []
+    for (rq, un), add in by_req.items():
+        b = q("""SELECT COALESCE(SUM(ib.approved_budget),0) AS b, COALESCE(SUM(pl.amount),0) AS used FROM requisition_tracking r
+                 LEFT JOIN pur_inbox ib ON ib.req_item_id=r.id
+                 LEFT JOIN (SELECT l.req_item_id, SUM(l.final_amount) AS amount FROM pur_po_line l JOIN pur_po p ON p.id=l.po_id AND p.status<>'Cancelled' GROUP BY l.req_item_id) pl ON pl.req_item_id=r.id
+                 WHERE r.req_no=%s AND r.factory_name=%s""", (rq, un))[0]
+        if float(b["b"]) > 0 and float(b["used"]) + add > float(b["b"]) + 1e-6:
+            exceeded.append(f"{rq}: approved ৳{float(b['b']):,.0f}, ei order-shoho ৳{float(b['used']) + add:,.0f}")
+    if exceeded:
+        if not (h.get("override_ref") or "").strip():
+            st.error("Approved budget-er cheye beshi: " + "; ".join(exceeded) + " — authorized approval reference lagbe.")
+            return False
+        if not _pur_can("override_budget"):
+            st.error("Budget exceed korar authority shudhu Purchase Head / Store Manager-er.")
+            return False
+    pid = int(run("""INSERT INTO pur_po (po_no, order_type, po_date, supplier_id, payment_terms, expected_date, vat, transport, other, remarks, nopo_reason, authorized_by, approval_ref,
+                                         budget_override_ref, attachment_name, attachment_data, created_by, created_at)
+                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                    (po_no, h["order_type"], h.get("po_date") or "", int(h["supplier_id"]), h.get("payment_terms") or "", h.get("expected_date") or "", float(h.get("vat") or 0),
+                     float(h.get("transport") or 0), float(h.get("other") or 0), h.get("remarks") or "", h.get("reason") or "", h.get("authorized_by") or "", h.get("approval_ref") or "",
+                     (h.get("override_ref") or "") if exceeded else "", att[0], att[1], _pur_user(), _pur_now()))[0][0])
+    for x in lines:
+        a = float(x["qty"]) * float(x["price"])
+        ch = extra * a / amount if amount else 0.0
+        run("INSERT INTO pur_po_line (po_id, req_item_id, ordered_qty, unit_price, amount, charges, final_amount) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+            (pid, int(x["id"]), float(x["qty"]), float(x["price"]), a, ch, a + ch))
+    _pur_log("po", pid, "created", "", f"{po_no or 'WITHOUT PO'} / {len(lines)} line(s) / ৳{amount + extra:,.0f}" + (" / BUDGET OVERRIDE " + h["override_ref"] if exceeded else ""))
+    audit("PUR_ORDER", f"{po_no or 'Purchase without PO'} created ({len(lines)} line(s), ৳{amount + extra:,.0f})" + (" with budget override" if exceeded else ""))
+    return po_no or f"(No PO) #{pid}"
+
+
+@tx
+def pur_cancel_order(po_id, reason):
+    if not _pur_can("cancel"):
+        st.error("Order cancel korar permission nei (Purchase Manager / Head).")
+        return False
+    if len((reason or "").strip()) < 5:
+        st.error("Cancel-er karon likhun.")
+        return False
+    got = q("""SELECT COUNT(*) AS n FROM pur_receiving c JOIN pur_po_line l ON l.id=c.po_line_id WHERE l.po_id=%s AND c.cancelled=FALSE""", (int(po_id),))[0]["n"]
+    if int(got) > 0:
+        st.error("Ei order-e material receive hoyeche - age receiving entry cancel korun.")
+        return False
+    run("UPDATE pur_po SET status='Cancelled', cancelled_by=%s, cancelled_at=%s, cancel_reason=%s WHERE id=%s AND status<>'Cancelled'", (_pur_user(), _pur_now(), reason.strip(), int(po_id)))
+    _pur_log("po", po_id, "cancelled", "Open", reason.strip())
+    audit("PUR_ORDER_CANCEL", f"PO id {po_id}: {reason.strip()}")
+    return True
+
+
+@tx
+def pur_update_order(po_id, expected, remarks):
+    if not _pur_can("po"):
+        st.error("Order edit permission nei.")
+        return False
+    o = q("SELECT expected_date, remarks, status FROM pur_po WHERE id=%s", (int(po_id),))[0]
+    if o["status"] == "Cancelled":
+        st.error("Cancelled order edit kora jay na.")
+        return False
+    for c, new in (("expected_date", expected), ("remarks", remarks)):
+        if str(o[c] or "") != str(new or ""):
+            run(f"UPDATE pur_po SET {c}=%s WHERE id=%s", (new or "", int(po_id)))
+            _pur_log("po", po_id, c, o[c], new)
+    return True
+
+
+# ---------------------------------------------------------------- Stage 5: multi-stage approval
+def _pur_flow_for(req_no, unit):
+    """Flow stages that apply to this requisition (by amount, department, budget category)."""
+    lines = q("""SELECT COALESCE(r.department,'') AS department, COALESCE(r.budget_category,'') AS bcat, COALESCE(ib.approved_budget,0) AS b, COALESCE(ib.est_unit_price,0)*COALESCE(r.req_qty,0) AS e
+                 FROM requisition_tracking r LEFT JOIN pur_inbox ib ON ib.req_item_id=r.id WHERE r.req_no=%s AND r.factory_name=%s""", (req_no, unit))
+    if not lines:
+        return []
+    amt = sum(float(x["b"]) if float(x["b"]) > 0 else float(x["e"]) for x in lines)
+    depts = {x["department"].lower() for x in lines}
+    cats = {x["bcat"].lower() for x in lines}
+    out = []
+    for f in q("SELECT * FROM pur_flow WHERE active ORDER BY stage_order, id"):
+        if float(f["min_amount"] or 0) > 0 and amt < float(f["min_amount"]):
+            continue
+        if float(f["max_amount"] or 0) > 0 and amt > float(f["max_amount"]):
+            continue
+        if (f["department"] or "").strip() and (f["department"].strip().lower() not in depts):
+            continue
+        if (f["category"] or "").strip() and (f["category"].strip().lower() not in cats):
+            continue
+        out.append(f)
+    return out
+
+
+@tx
+def pur_submit_approval(req_no, unit):
+    if not _pur_can("po"):
+        st.error("Approval-e pathanor permission nei.")
+        return False
+    if q("SELECT 1 AS x FROM pur_approval WHERE req_no=%s AND factory_name=%s", (req_no, unit)):
+        st.error("Ei requisition age-i approval-e gechhe.")
+        return False
+    flow = _pur_flow_for(req_no, unit)
+    if not flow:
+        st.error("Ei requisition-er jonno kono approval stage dorkar nei (Purchase Settings-er flow onujayi).")
+        return False
+    for i, f in enumerate(flow):
+        run("""INSERT INTO pur_approval (req_no, factory_name, stage_order, stage_name, approver_role, approver_level, approver_user, designation, department, status, submitted_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (req_no, unit, int(f["stage_order"]), f["stage_name"], f["approver_role"], f["approver_level"] or "", f["approver_user"] or "", f["designation"] or "",
+             f["department"] or "", "Pending" if i == 0 else "Waiting", _pur_now() if i == 0 else None))
+    _pur_log("approval", f"{unit}/{req_no}", "submitted", "", f"{len(flow)} stage(s)")
+    audit("PUR_APPROVAL_SUBMIT", f"{req_no} ({unit}) sent for approval, {len(flow)} stage(s)")
+    return True
+
+
+def _pur_stage_ok(a):
+    """May the signed-in user decide this approval stage?"""
+    if not _pur_user():
+        return False
+    role = _pur_role()
+    if role == "Store Manager":
+        return True
+    if (a.get("approver_user") or "").strip():
+        return a["approver_user"].strip().lower() == _pur_user().lower()
+    if role != a["approver_role"]:
+        return False
+    if a["approver_role"] == "Purchase":
+        need = a.get("approver_level") or ""
+        order = list(PUR_LEVELS)
+        return (not need) or (order.index(_pur_level() or order[0]) >= order.index(need))
+    return True
+
+
+@tx
+def pur_decide(aid, decision, remarks):
+    a = q("SELECT * FROM pur_approval WHERE id=%s FOR UPDATE", (int(aid),))
+    if not a:
+        return False
+    a = a[0]
+    if a["status"] not in ("Pending", "On Hold"):
+        st.error("Ei stage ekhon decision-er jonno khola nei.")
+        return False
+    if not _pur_stage_ok(a):
+        st.error("Ei stage approve korar authority apnar nei.")
+        return False
+    earlier = q("SELECT 1 AS x FROM pur_approval WHERE req_no=%s AND factory_name=%s AND stage_order<%s AND status<>'Approved'", (a["req_no"], a["factory_name"], a["stage_order"]))
+    if earlier:
+        st.error("Age-er stage complete hoyni - stage skip kora jay na.")
+        return False
+    if decision in ("Rejected", "Returned", "On Hold") and not (remarks or "").strip():
+        st.error("Karon / remarks likhun.")
+        return False
+    run("UPDATE pur_approval SET status=%s, decided_by=%s, decided_at=%s, remarks=%s, reason=%s WHERE id=%s",
+        (decision, _pur_user(), _pur_now(), (remarks or "").strip(), (remarks or "").strip() if decision in ("Rejected", "Returned") else "", int(aid)))
+    if decision == "Approved":
+        run("""UPDATE pur_approval SET status='Pending', submitted_at=%s WHERE id=(SELECT id FROM pur_approval WHERE req_no=%s AND factory_name=%s AND status='Waiting'
+                                                                                      ORDER BY stage_order LIMIT 1)""", (_pur_now(), a["req_no"], a["factory_name"]))
+    _pur_log("approval", f"{a['factory_name']}/{a['req_no']}", f"stage {a['stage_name']}", a["status"], f"{decision}: {(remarks or '').strip()}")
+    audit("PUR_APPROVAL", f"{a['req_no']} / {a['stage_name']}: {decision}")
+    return True
+
+
+@tx
+def pur_resubmit(aid):
+    if not _pur_can("po"):
+        st.error("Resubmit permission nei.")
+        return False
+    a = q("SELECT * FROM pur_approval WHERE id=%s", (int(aid),))
+    if not a or a[0]["status"] not in ("Returned", "Rejected"):
+        return False
+    run("UPDATE pur_approval SET status='Pending', submitted_at=%s, decided_by=NULL, decided_at=NULL WHERE id=%s", (_pur_now(), int(aid)))
+    _pur_log("approval", f"{a[0]['factory_name']}/{a[0]['req_no']}", f"stage {a[0]['stage_name']}", a[0]["status"], "Resubmitted")
+    return True
+
+
+@tx
+def pur_save_flow(rows):
+    if not _pur_can("flow"):
+        st.error("Approval flow bodlano-r permission nei (Purchase Head / Store Manager).")
+        return False
+    keep = []
+    for r in rows:
+        if not str(r.get("stage_name") or "").strip():
+            continue
+        vals = (int(r.get("stage_order") or 0), str(r["stage_name"]).strip(), r.get("approver_role") or "Purchase", r.get("approver_level") or "", (r.get("approver_user") or "").strip(),
+                (r.get("designation") or "").strip(), float(r.get("min_amount") or 0), float(r.get("max_amount") or 0), (r.get("department") or "").strip(),
+                (r.get("category") or "").strip(), (r.get("purchase_type") or "").strip(), bool(r.get("active", True)))
+        if r.get("id") not in (None, "") and r.get("id") == r.get("id"):
+            run("""UPDATE pur_flow SET stage_order=%s, stage_name=%s, approver_role=%s, approver_level=%s, approver_user=%s, designation=%s, min_amount=%s, max_amount=%s,
+                   department=%s, category=%s, purchase_type=%s, active=%s WHERE id=%s""", vals + (int(r["id"]),))
+            keep.append(int(r["id"]))
+        else:
+            keep.append(int(run("""INSERT INTO pur_flow (stage_order, stage_name, approver_role, approver_level, approver_user, designation, min_amount, max_amount, department, category,
+                                   purchase_type, active) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""", vals)[0][0]))
+    run("UPDATE pur_flow SET active=FALSE WHERE NOT (id = ANY(%s))", (keep or [0],))          # removed rows are switched off, never deleted
+    _pur_log("flow", "all", "saved", "", f"{len(keep)} stage(s)")
+    audit("PUR_FLOW", f"Approval flow saved by {_pur_user()} ({len(keep)} stage(s))")
+    return True
+
+
+@tx
+def pur_save_prefix(prefix):
+    if not _pur_can("flow"):
+        st.error("Permission nei.")
+        return False
+    prefix = re.sub(r"[^A-Za-z0-9\-]", "", prefix or "")[:12] or "PO"
+    run("""INSERT INTO req_settings (setting_key, setting_value) VALUES ('pur_po_prefix', %s) ON CONFLICT (setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value""", (prefix,))
+    _pur_log("settings", "po_prefix", "prefix", "", prefix)
+    return True
+
+
+# ---------------------------------------------------------------- Stage 6: material receiving (PO-wise delivery log)
+@tx
+def pur_receive_material(po_id, lines, challan, rdate, by, remarks, att):
+    """lines = [{po_line_id, qty, close_short, short_reason}]. Never changes requisition_tracking.actual_received_qty (the store receipt flow owns that figure)."""
+    if not _pur_can("receiving"):
+        st.error("Material receiving permission nei.")
+        return False
+    po = q("SELECT status FROM pur_po WHERE id=%s", (int(po_id),))
+    if not po or po[0]["status"] == "Cancelled":
+        st.error("Cancelled order-e receive kora jay na.")
+        return False
+    plan = []
+    for x in lines:                                   # 1) check every line first - nothing is written unless all lines are valid (the wrapper commits whatever was written)
+        qty = float(x.get("qty") or 0)
+        if qty <= 0 and not x.get("close_short"):
+            continue
+        l = q("SELECT ordered_qty, short_qty FROM pur_po_line WHERE id=%s AND po_id=%s FOR UPDATE", (int(x["po_line_id"]), int(po_id)))
+        if not l:
+            st.error("Line ei order-er nay.")
+            return False
+        l = l[0]
+        got = float(q("SELECT COALESCE(SUM(received_qty),0) AS s FROM pur_receiving WHERE po_line_id=%s AND cancelled=FALSE", (int(x["po_line_id"]),))[0]["s"])
+        remaining = float(l["ordered_qty"]) - got - float(l["short_qty"] or 0)
+        if qty > remaining + 1e-9:
+            st.error(f"Receive Qty {qty:g} > Remaining {remaining:g} (over-delivery receive kora jay na).")
+            return False
+        if x.get("close_short") and (remaining - qty) > 1e-9 and not (x.get("short_reason") or "").strip():
+            st.error("Short delivery close korte karon likhun.")
+            return False
+        plan.append((x, qty, remaining))
+    if not plan:
+        st.error("Kono Qty deyni.")
+        return False
+    n = 0
+    for x, qty, remaining in plan:                    # 2) write
+        if qty > 0:
+            run("""INSERT INTO pur_receiving (po_line_id, received_qty, challan_no, receive_date, received_by, remarks, attachment_name, attachment_data, created_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""", (int(x["po_line_id"]), qty, challan or "", rdate, by or _pur_user(), remarks or "", att[0], att[1], _pur_now()))
+            n += 1
+        left = remaining - qty
+        if x.get("close_short") and left > 1e-9:
+            run("UPDATE pur_po_line SET short_qty=COALESCE(short_qty,0)+%s, short_reason=%s WHERE id=%s", (left, x["short_reason"].strip(), int(x["po_line_id"])))
+            _pur_log("po_line", x["po_line_id"], "short_closed", "", f"{left:g} - {x['short_reason'].strip()}")
+    _pur_log("po", po_id, "material_received", "", f"challan {challan or '-'} / {n} line(s)")
+    audit("PUR_RECEIVE_MATERIAL", f"PO id {po_id}: challan {challan or '-'}, {n} line(s)")
+    return True
+
+
+@tx
+def pur_cancel_receiving(rid, reason):
+    if not _pur_can("cancel"):
+        st.error("Receiving cancel korar permission nei (Purchase Manager / Head).")
+        return False
+    if len((reason or "").strip()) < 5:
+        st.error("Karon likhun.")
+        return False
+    run("UPDATE pur_receiving SET cancelled=TRUE, cancel_reason=%s, cancelled_by=%s WHERE id=%s AND cancelled=FALSE", (reason.strip(), _pur_user(), int(rid)))
+    _pur_log("receiving", rid, "cancelled", "", reason.strip())
+    return True
+
+
+# ---------------------------------------------------------------- UI
+_PUR_CSS = """<style>
+.pur-hero{display:flex;align-items:center;gap:16px;padding:16px 22px;border-radius:18px;margin:2px 0 12px;color:#fff;background:linear-gradient(120deg,#0B2447,#19376D 60%,#0F766E)}
+.pur-hero .ic{width:50px;height:50px;border-radius:14px;display:flex;align-items:center;justify-content:center;font-size:24px;background:rgba(255,255,255,.14)}
+.pur-hero .t{font-size:20px;font-weight:800}.pur-hero .s{font-size:12.5px;opacity:.8;margin-top:2px}
+.pur-k{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:10px;margin:6px 0 14px}
+.pur-k>div{background:#fff;border:1px solid #E2E8F0;border-radius:14px;padding:11px 14px;border-top:4px solid var(--c,#0F766E);box-shadow:0 2px 10px rgba(11,36,71,.06)}
+.pur-k .l{font-size:11px;color:#64748B;font-weight:700;text-transform:uppercase;letter-spacing:.4px}.pur-k .v{font-size:23px;font-weight:800;color:#0B2447;line-height:1.15}
+.pur-qs{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:12px;margin:6px 0 12px}
+.pur-qc{background:#fff;border:1px solid #E2E8F0;border-radius:16px;padding:12px 14px;box-shadow:0 2px 10px rgba(11,36,71,.06)}
+.pur-qc .hd b{display:block;font-size:14.5px;color:#0B2447}.pur-qc .hd span{font-size:11.5px;color:#64748B}
+.pur-qc .tri{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:9px 0}
+.pur-qc .tri>div{border-radius:11px;padding:7px 9px;text-align:center}.pur-qc .tri i{display:block;font-style:normal;font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.3px}
+.pur-qc .tri b{font-size:21px;line-height:1.2}.pur-qc .a{background:#E0F2FE;color:#075985}.pur-qc .b{background:#EDE9FE;color:#5B21B6}.pur-qc .c{background:#DCFCE7;color:#166534}
+.pur-qc .sub{display:flex;flex-wrap:wrap;gap:10px;font-size:11.5px;color:#475569}.pur-qc .sub b{color:#0F172A}
+.pur-tl{margin:6px 0 14px;border-left:3px solid #CBD5E1;padding-left:18px}
+.pur-tl .s{position:relative;padding:5px 0 12px}.pur-tl .s::before{content:"";position:absolute;left:-27px;top:8px;width:15px;height:15px;border-radius:50%;background:#CBD5E1;border:3px solid #fff;box-shadow:0 0 0 2px #CBD5E1}
+.pur-tl .s.done::before{background:#16A34A;box-shadow:0 0 0 2px #16A34A}.pur-tl .s.cur::before{background:#F59E0B;box-shadow:0 0 0 2px #F59E0B}.pur-tl .s.na::before{background:#fff}
+.pur-tl .n{font-weight:800;color:#0B2447;font-size:14px}.pur-tl .m{font-size:12px;color:#64748B}.pur-tl .s.cur .n{color:#B45309}
+.pur-tl .tag{display:inline-block;font-size:10.5px;font-weight:800;padding:1px 8px;border-radius:999px;margin-left:6px;background:#E2E8F0;color:#475569}
+.pur-tl .done .tag{background:#DCFCE7;color:#166534}.pur-tl .cur .tag{background:#FEF3C7;color:#92400E}
+.pur-ap{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px;margin:6px 0 12px}
+.pur-ap>div{background:#fff;border:1px solid #E2E8F0;border-radius:14px;padding:10px 13px;border-left:5px solid var(--c,#94A3B8)}
+.pur-ap b{color:#0B2447}.pur-ap .m{font-size:11.5px;color:#64748B;margin-top:2px}
+</style>"""
+_PUR_STATUS_COL = {"Completed": "#16A34A", "Partial Delivery": "#0EA5E9", "PO Issued": "#0EA5E9", "New": "#F59E0B", "Audit Pending": "#94A3B8", "Purchase Pending": "#F97316",
+                   "Balance To Order": "#F97316", "Approval Pending": "#8B5CF6", "Approval On Hold": "#8B5CF6", "Approval Returned": "#DC2626", "Approval Rejected": "#DC2626"}
+
+
+def _pur_kpis(items):
+    h = "".join(f"<div style='--c:{c}'><div class='l'>{html_lib.escape(l)}</div><div class='v'>{v}</div></div>" for l, v, c in items)
+    st.markdown(f"<div class='pur-k'>{h}</div>", unsafe_allow_html=True)
+
+
+def _pur_qty_html(df, limit=30):
+    e = html_lib.escape
+    out = []
+    for r in df.head(limit).to_dict("records"):
+        out.append(f"<div class='pur-qc'><div class='hd'><b>{e(str(r['item_name']))} {e(str(r['size'])) if r['size'] else ''}</b>"
+                   f"<span>{e(str(r['req_no']))} · {e(str(r['department']))} · {e(str(r['unit']))} · {e(str(r['uom']) or 'Pcs')}</span></div>"
+                   f"<div class='tri'><div class='a'><i>Factory Requested</i><b>{_pur_fmt_q(r['req_qty'])}</b></div>"
+                   f"<div class='b'><i>Audit Approved</i><b>{_pur_fmt_q(r['aud_qty'])}</b></div>"
+                   f"<div class='c'><i>Purchase Ordered</i><b>{_pur_fmt_q(r['ordered'])}</b></div></div>"
+                   f"<div class='sub'><span>Not approved <b>{_pur_fmt_q(r['not_appr'])}</b></span><span>Remaining approved <b>{_pur_fmt_q(r['rem_appr'])}</b></span>"
+                   f"<span>Delivered <b>{_pur_fmt_q(r['pur_recv'])}</b></span><span>Status <b>{e(str(r['status']))}</b></span></div></div>")
+    return "<div class='pur-qs'>" + "".join(out) + "</div>"
+
+
+def _pur_line_label(r):
+    return f"{r['unit']} | {r['req_no']} | {r['item_name']}{(' ' + r['size']) if r['size'] else ''} | #{r['id']}"
+
+
+def _pur_req_label(unit, req_no, dept=""):
+    return f"{unit} | {req_no}" + (f" | {dept}" if dept else "")
+
+
+def _pur_attach_dl(table, rid, key):
+    r = q(f"SELECT COALESCE(attachment_name,'') AS n FROM {table} WHERE id=%s", (int(rid),))
+    if not r or not r[0]["n"]:
+        st.caption("Attachment nei.")
+        return
+    if st.session_state.get(key) == int(rid):
+        d = q(f"SELECT attachment_data AS d FROM {table} WHERE id=%s", (int(rid),))[0]["d"]
+        st.download_button(f"⬇ {r[0]['n']}", bytes(d), file_name=r[0]["n"], key=key + "_dl")
+    elif st.button(f"📎 {r[0]['n']} - load korun", key=key + "_ld"):
+        st.session_state[key] = int(rid)
+        st.rerun()
+
+
+def _pur_table(df, cols, names=None, height=None):
+    d = df[cols].copy()
+    if names:
+        d = d.rename(columns=names)
+    st.dataframe(d, hide_index=True, use_container_width=True, height=height or min(90 + 35 * len(d), 460))
+    return d
+
+
+# ---------------------------------------------------------------- Dashboard
+def _pur_tab_dashboard(df):
+    if df.empty:
+        st.info("Ei filter-e kono requisition nei.")
+        return
+    st_ = df["status"]
+    rec = df["received_at"].map(_pur_has)
+    today = local_now().date()
+    over = 0
+    for r in df.to_dict("records"):
+        if r["status"] == "Completed":
+            continue
+        rd = _pur_date(r["required_date"])
+        if (rd and rd < today) or (r["stage_days"] > 15):
+            over += 1
+    _pur_kpis([("Total Requisitions", df[["unit", "req_no"]].drop_duplicates().shape[0], "#0B2447"), ("New (not received)", int((st_ == "New").sum()), "#F59E0B"),
+               ("Purchase Received", int(rec.sum()), "#0F766E"), ("Audit Pending", int((st_ == "Audit Pending").sum()), "#94A3B8"),
+               ("Mgmt Approval Pending", int(st_.str.startswith("Approval").sum()), "#8B5CF6"), ("Purchase Pending", int(st_.isin(["Purchase Pending", "Balance To Order"]).sum()), "#F97316"),
+               ("PO Issued (lines)", int(((df["ordered"] - df["nopo_qty"]) > 0).sum()), "#0EA5E9"), ("Purchase Without PO", int((df["nopo_qty"] > 0).sum()), "#DC2626"),
+               ("Partial Delivery", int((st_ == "Partial Delivery").sum()), "#0EA5E9"), ("Completed", int((st_ == "Completed").sum()), "#16A34A"),
+               ("Overdue", over, "#DC2626"), ("Total Purchase Amount", _pur_money(df["po_amount"].sum()), "#0B2447")])
+    st.caption("Count gulo requisition line (item) dhore. Charts / reports Stage 7-e ashbe.")
+    ag = df[df["status"] != "Completed"]["aging"].value_counts()
+    if len(ag):
+        st.markdown("**Pending aging (days in current stage)**")
+        st.dataframe(pd.DataFrame({"Aging": ["0-3 Days", "4-7 Days", "8-15 Days", "Above 15 Days"], "Lines": [int(ag.get(k, 0)) for k in ("0-3 Days", "4-7 Days", "8-15 Days", "Above 15 Days")]}),
+                     hide_index=True, use_container_width=True)
+
+
+# ---------------------------------------------------------------- Requisition Inbox (Stage 2 + 3)
+def _pur_est_prices(unit, prod_ids):
+    ids = [p for p in prod_ids if p]
+    if not ids:
+        return {}
+    return {r["prod_id"]: float(r["unit_price"] or 0) for r in q("SELECT prod_id, unit_price FROM inventory WHERE factory_name=%s AND prod_id = ANY(%s)", (unit, ids))}
+
+
+def _pur_tab_inbox(df):
+    if df.empty:
+        st.info("Ei filter-e kono requisition nei.")
+        return
+    c = st.columns([1.3, 2, 1.2])
+    stat = c[0].selectbox("Status", ["All"] + sorted(df["status"].unique()), key="pur_in_stat")
+    txt = c[1].text_input("🔎 Req no / item / department", key="pur_in_txt").strip().lower()
+    only_new = c[2].checkbox("Shudhu notun (receive hoyni)", key="pur_in_new")
+    v = df
+    if stat != "All":
+        v = v[v["status"] == stat]
+    if only_new:
+        v = v[~v["received_at"].map(_pur_has)]
+    if txt:
+        v = v[(v["req_no"].astype(str) + " " + v["item_name"].astype(str) + " " + v["department"].astype(str)).str.lower().str.contains(txt, regex=False)]
+    show = v.assign(received=v["received_at"].map(lambda x: "Yes" if _pur_has(x) else "No"))
+    t = _pur_table(show, ["unit", "req_no", "req_date", "department", "item_name", "size", "uom", "req_qty", "aud_qty", "ordered", "not_appr", "rem_appr", "priority", "required_date",
+                          "est_total", "appr_budget", "received", "age", "status"],
+                   {"unit": "Unit", "req_no": "Req No", "req_date": "Req Date", "department": "Department", "item_name": "Item", "size": "Size", "uom": "UOM", "req_qty": "Factory Requested",
+                    "aud_qty": "Audit Approved", "ordered": "Purchase Ordered", "not_appr": "Not Approved", "rem_appr": "Remaining Approved", "priority": "Priority",
+                    "required_date": "Required", "est_total": "Est. Budget", "appr_budget": "Approved Budget", "received": "Purchase Received", "age": "Age (days)", "status": "Status"})
+    export_buttons(t, "purchase_requisition_inbox")
+    reqs = list(dict.fromkeys(_pur_req_label(r["unit"], r["req_no"], r["department"]) for r in v.to_dict("records")))
+    if not reqs:
+        return
+    pick = st.selectbox("📂 Requisition khulun", reqs, key="pur_in_pick")
+    pu, prn = pick.split(" | ")[0], pick.split(" | ")[1]
+    lines = df[(df["unit"] == pu) & (df["req_no"] == prn)]
+    st.markdown(_pur_qty_html(lines), unsafe_allow_html=True)
+    todo = lines[~lines["received_at"].map(_pur_has)]
+    done_l = lines[lines["received_at"].map(_pur_has)]
+    if not todo.empty and _pur_can("receive"):
+        with st.container(border=True):
+            st.markdown("**📥 Receive Requisition**")
+            st.caption("Receive korle Received By, tarikh-somoy automatic save hobe. Requested ar Audit Approved Qty Purchase theke bodlano jay na.")
+            prices = _pur_est_prices(pu, todo["prod_id"].tolist())
+            ed = pd.DataFrame({"Item": todo["item_name"].tolist(), "Size": todo["size"].tolist(), "Audit Approved": todo["aud_qty"].tolist(),
+                               "Est. Unit Price": [round(prices.get(p, 0.0), 2) for p in todo["prod_id"]],
+                               "Approved Budget": [round(prices.get(p, 0.0) * a, 2) for p, a in zip(todo["prod_id"], todo["aud_qty"])]})
+            e1 = st.data_editor(ed, hide_index=True, use_container_width=True, key=f"pur_rcv_ed_{pu}_{prn}", disabled=["Item", "Size", "Audit Approved"],
+                                column_config={"Est. Unit Price": st.column_config.NumberColumn(min_value=0.0, format="%.2f"), "Approved Budget": st.column_config.NumberColumn(min_value=0.0, format="%.2f")})
+            c1 = st.columns(4)
+            ho = c1[0].date_input("Purchase handover date", value=local_now().date(), key=f"pur_rcv_ho_{pu}_{prn}")
+            asg = c1[1].text_input("Assigned purchase person", value=_pur_user() or "", key=f"pur_rcv_as_{pu}_{prn}")
+            pri = c1[2].selectbox("Priority", PUR_PRIORITIES, key=f"pur_rcv_pr_{pu}_{prn}")
+            use_req = c1[3].checkbox("Required date dibo", key=f"pur_rcv_ur_{pu}_{prn}")
+            req_d = st.date_input("Required date", value=local_now().date() + timedelta(days=7), key=f"pur_rcv_rd_{pu}_{prn}") if use_req else None
+            rem = st.text_input("Purchase remarks", key=f"pur_rcv_rm_{pu}_{prn}")
+            if st.button("✅ Receive Requisition", type="primary", key=f"pur_rcv_go_{pu}_{prn}") and _pur_guard("receive"):
+                rows = [{"id": int(i), "est": float(a or 0), "budget": float(b or 0), "required": _pur_dtxt(req_d)}
+                        for i, a, b in zip(todo["id"].tolist(), e1["Est. Unit Price"].tolist(), e1["Approved Budget"].tolist())]
+                if pur_receive_lines(rows, _pur_dtxt(ho), asg.strip(), pri, rem):
+                    done(f"✅ Requisition {prn} Purchase-e receive hoyeche.")
+    if not done_l.empty and _pur_can("receive"):
+        with st.expander("✏️ Received line-er price / budget / required date / priority update"):
+            ed2 = pd.DataFrame({"Item": done_l["item_name"].tolist(), "Size": done_l["size"].tolist(), "Est. Unit Price": done_l["est_price"].round(2).tolist(),
+                                "Approved Budget": done_l["appr_budget"].round(2).tolist(), "Required Date": done_l["required_date"].tolist()})
+            e2 = st.data_editor(ed2, hide_index=True, use_container_width=True, key=f"pur_upd_ed_{pu}_{prn}", disabled=["Item", "Size"],
+                                column_config={"Est. Unit Price": st.column_config.NumberColumn(min_value=0.0, format="%.2f"), "Approved Budget": st.column_config.NumberColumn(min_value=0.0, format="%.2f")})
+            f0 = done_l.iloc[0]
+            u1 = st.columns(3)
+            pri2 = u1[0].selectbox("Priority", PUR_PRIORITIES, index=PUR_PRIORITIES.index(f0["priority"]) if f0["priority"] in PUR_PRIORITIES else 0, key=f"pur_upd_pr_{pu}_{prn}")
+            asg2 = u1[1].text_input("Assigned person", value=f0["assigned_to"], key=f"pur_upd_as_{pu}_{prn}")
+            rem2 = u1[2].text_input("Purchase remarks", value=f0["pur_remarks"], key=f"pur_upd_rm_{pu}_{prn}")
+            if st.button("💾 Update", key=f"pur_upd_go_{pu}_{prn}") and _pur_guard("receive"):
+                rows = [{"id": int(i), "est": float(a or 0), "budget": float(b or 0), "required": str(rq or "")}
+                        for i, a, b, rq in zip(done_l["id"].tolist(), e2["Est. Unit Price"].tolist(), e2["Approved Budget"].tolist(), e2["Required Date"].tolist())]
+                if pur_receive_lines(rows, "", asg2.strip(), pri2, rem2, update_only=True):
+                    done("✅ Update hoyeche.")
+    if _pur_can("cancel") and not done_l.empty:
+        with st.expander("🔒 Line close (aro purchase hobe na)"):
+            lab = {_pur_line_label(r): r for r in done_l.to_dict("records") if not _pur_has(r["closed_at"])}
+            if lab:
+                pk = st.selectbox("Line", list(lab), key=f"pur_cl_pk_{pu}_{prn}")
+                rs = st.text_input("Karon", key=f"pur_cl_rs_{pu}_{prn}")
+                if st.button("Close line", key=f"pur_cl_go_{pu}_{prn}") and _pur_guard("cancel"):
+                    if pur_close_line(lab[pk]["id"], rs):
+                        done("Line close hoyeche.")
+            else:
+                st.caption("Shob line already close.")
+    with st.expander("🕘 Requisition history (kar kobe ki bodleche)"):
+        ids = [int(i) for i in lines["id"].tolist()]
+        h1 = qdf("SELECT changed_at AS \"When\", req_item_id AS \"Line ID\", field AS \"Field\", old_qty AS \"Old\", new_qty AS \"New\", changed_by AS \"By\" FROM pur_qty_history WHERE req_item_id = ANY(%s) ORDER BY id DESC LIMIT 100", (ids,))
+        h2 = qdf("SELECT at AS \"When\", entity_id AS \"Line ID\", field AS \"Field\", old_value AS \"Old\", new_value AS \"New\", username AS \"By\" FROM pur_audit WHERE entity='requisition_line' AND entity_id = ANY(%s) ORDER BY id DESC LIMIT 100",
+                 ([str(i) for i in ids],))
+        if h1.empty and h2.empty:
+            st.caption("Ekhono kono change nei.")
+        if not h1.empty:
+            st.markdown("**Quantity change history (Requested / Audit Approved)**")
+            st.dataframe(h1, hide_index=True, use_container_width=True)
+        if not h2.empty:
+            st.markdown("**Purchase-side changes**")
+            st.dataframe(h2, hide_index=True, use_container_width=True)
+
+
+# ---------------------------------------------------------------- Purchase Tracking (timeline)
+def _pur_timeline(r):
+    aps = q("SELECT * FROM pur_approval WHERE req_no=%s AND factory_name=%s ORDER BY stage_order", (r["req_no"], r["unit"]))
+    pos = q("""SELECT COALESCE(NULLIF(p.po_no,''),'(Without PO)') AS po_no, p.po_date, p.created_by FROM pur_po_line l JOIN pur_po p ON p.id=l.po_id AND p.status<>'Cancelled'
+               WHERE l.req_item_id=%s ORDER BY p.id""", (int(r["id"]),))
+    sel = q("SELECT s.name AS sup, q.selected_by, q.selected_at FROM pur_quotation q LEFT JOIN pur_supplier s ON s.id=q.supplier_id WHERE q.req_item_id=%s AND q.is_selected", (int(r["id"]),))
+    ap_done = bool(aps) and all(a["status"] == "Approved" for a in aps)
+    pend = next((a for a in aps if a["status"] != "Approved"), None)
+    qh = q("SELECT MIN(changed_at) AS t FROM pur_qty_history WHERE req_item_id=%s AND field='audit_approved_qty'", (int(r["id"]),))
+    st_list = [
+        ("Factory Requisition Submitted", "done", r["req_date"], r["department"], f"Requested {_pur_fmt_q(r['req_qty'])} {r['uom']}"),
+        ("Audit Quantity Approved", "done" if r["aud_qty"] > 0 else "wait", (qh[0]["t"] if qh and qh[0]["t"] else ""), "Audit", f"Approved {_pur_fmt_q(r['aud_qty'])} {r['uom']}" if r["aud_qty"] > 0 else "Audit approval pending"),
+        ("Management Approval", ("na" if not aps else ("done" if ap_done else "wait")), (max([a["decided_at"] for a in aps if a["decided_at"]] or [""])), (pend["stage_name"] + " - " + (pend["approver_user"] or pend["designation"] or pend["approver_role"])) if pend else ("Completed" if aps else "Not submitted"),
+         (f"{pend['status']} since {pend['submitted_at'] or '-'}" if pend else "")),
+        ("Purchase Received", "done" if _pur_has(r["received_at"]) else "wait", r["received_at"] or "", r["received_by"] or "Purchase", f"Assigned: {r['assigned_to']}" if r["assigned_to"] else ""),
+        ("Supplier Selection", "done" if (r["qt_sel"] or r["ordered"] > 0) else "wait", (sel[0]["selected_at"] if sel else ""), (sel[0]["sup"] if sel else "Purchase"),
+         f"{r['qt_n']} quotation(s)" if r["qt_n"] else "No quotation yet"),
+        ("PO Issued", "done" if r["ordered"] > 0 else "wait", r["last_po"] or "", (pos[0]["created_by"] if pos else "Purchase"), ", ".join(p["po_no"] for p in pos)),
+        ("Supplier Delivery", "done" if (r["ordered"] > 0 and r["rem_deliv"] <= 1e-9) else "wait", r["last_recv"] or "", r["suppliers"] if _pur_has(r["suppliers"]) else "Supplier",
+         f"Delivered {_pur_fmt_q(r['pur_recv'])} of {_pur_fmt_q(r['ordered'])}" if r["ordered"] > 0 else ""),
+        ("Factory Material Received (Store)", "done" if r["store_recv"] > 0 else "wait", r["store_recv_date"], "Store / Factory", f"Received {_pur_fmt_q(r['store_recv'])} {r['uom']}"),
+        ("Purchase Completed", "done" if r["status"] == "Completed" else "wait", "", "Purchase", ""),
+    ]
+    cur = next((i for i, x in enumerate(st_list) if x[1] == "wait"), None)
+    e = html_lib.escape
+    h = ["<div class='pur-tl'>"]
+    for i, (nm, stt, dt, who, rem) in enumerate(st_list):
+        cls = "done" if stt == "done" else ("na" if stt == "na" else ("cur" if i == cur else ""))
+        tag = "Done" if stt == "done" else ("Not required" if stt == "na" else (f"Pending {r['stage_days']} day(s)" if i == cur else "Waiting"))
+        h.append(f"<div class='s {cls}'><div class='n'>{e(nm)}<span class='tag'>{e(tag)}</span></div><div class='m'>{e(str(dt or '-'))} · {e(str(who or '-'))}"
+                 + (f" · {e(str(rem))}" if rem else "") + "</div></div>")
+    h.append("</div>")
+    return "".join(h)
+
+
+def _pur_tab_tracking(df):
+    if df.empty:
+        st.info("Ei filter-e kono requisition nei.")
+        return
+    v = df[df["status"] != "Completed"] if st.checkbox("Shudhu cholmaan (Completed bad)", value=True, key="pur_tr_open") else df
+    _pur_kpis([("0-3 Days", int((v["aging"] == "0-3 Days").sum()), "#16A34A"), ("4-7 Days", int((v["aging"] == "4-7 Days").sum()), "#F59E0B"),
+               ("8-15 Days", int((v["aging"] == "8-15 Days").sum()), "#F97316"), ("Above 15 Days", int((v["aging"] == "Above 15 Days").sum()), "#DC2626")])
+    t = _pur_table(v, ["unit", "req_no", "department", "item_name", "req_qty", "aud_qty", "ordered", "pur_recv", "status", "stage", "owner", "stage_days", "aging", "po_nos", "suppliers", "exp_date"],
+                   {"unit": "Unit", "req_no": "Req No", "department": "Department", "item_name": "Item", "req_qty": "Requested", "aud_qty": "Audit Approved", "ordered": "Ordered", "pur_recv": "Delivered",
+                    "status": "Status", "stage": "Current Stage", "owner": "Delay / Pending With", "stage_days": "Days in stage", "aging": "Aging", "po_nos": "PO No", "suppliers": "Supplier", "exp_date": "Expected Delivery"})
+    export_buttons(t, "purchase_tracking")
+    lab = {_pur_line_label(r): r for r in v.to_dict("records")[:400]}
+    if lab:
+        pk = st.selectbox("🧭 Timeline dekhte line bachun", list(lab), key="pur_tr_pick")
+        r = lab[pk]
+        st.markdown(_pur_qty_html(pd.DataFrame([r])), unsafe_allow_html=True)
+        st.markdown(_pur_timeline(r), unsafe_allow_html=True)
+        st.caption(f"Ekhon: **{r['stage']}** · dayitto: **{r['owner']}** · {r['stage_days']} din dhore ei dhape.")
+
+
+# ---------------------------------------------------------------- Suppliers
+def _pur_tab_suppliers():
+    sup = qdf("""SELECT s.id, s.code, s.name, s.contact_person, s.phone, s.email, s.address, s.category, s.business_info, s.status, s.remarks,
+                        COALESCE(a.n,0) AS orders, COALESCE(a.amt,0) AS amount
+                 FROM pur_supplier s LEFT JOIN (SELECT p.supplier_id, COUNT(DISTINCT p.id) AS n, SUM(l.final_amount) AS amt FROM pur_po p JOIN pur_po_line l ON l.po_id=p.id
+                                                 WHERE p.status<>'Cancelled' GROUP BY p.supplier_id) a ON a.supplier_id=s.id ORDER BY s.name LIMIT 500""")
+    if not sup.empty:
+        t = _pur_table(sup, ["code", "name", "contact_person", "phone", "category", "status", "orders", "amount"],
+                       {"code": "Code", "name": "Supplier", "contact_person": "Contact", "phone": "Phone", "category": "Category", "status": "Status", "orders": "Orders", "amount": "Total Purchase (৳)"})
+        export_buttons(t, "purchase_suppliers")
+    else:
+        st.info("Ekhono kono supplier register kora hoyni.")
+    if _pur_can("supplier"):
+        opts = ["➕ New supplier"] + [f"{r['code']} - {r['name']}" for r in sup.to_dict("records")]
+        pk = st.selectbox("Supplier (edit / notun)", opts, key="pur_sup_pick")
+        cur = sup[sup["code"] == pk.split(" - ")[0]].iloc[0].to_dict() if pk != opts[0] else {}
+        bank = ""
+        if cur and _pur_can("supplier_bank"):
+            bank = (q("SELECT bank_info FROM pur_supplier WHERE id=%s", (int(cur["id"]),)) or [{"bank_info": ""}])[0]["bank_info"] or ""
+        k = f"pur_sup_{cur.get('id', 'new')}"
+        with st.container(border=True):
+            c = st.columns(3)
+            nm = c[0].text_input("Supplier name *", value=cur.get("name", ""), key=k + "_n")
+            cp = c[1].text_input("Contact person", value=cur.get("contact_person", ""), key=k + "_cp")
+            ph = c[2].text_input("Phone", value=cur.get("phone", ""), key=k + "_ph")
+            c = st.columns(3)
+            em = c[0].text_input("Email", value=cur.get("email", ""), key=k + "_em")
+            ct = c[1].text_input("Product / service category", value=cur.get("category", ""), key=k + "_ct")
+            stt = c[2].selectbox("Status", ["Active", "Inactive", "Blacklisted"], index=["Active", "Inactive", "Blacklisted"].index(cur.get("status", "Active")) if cur.get("status", "Active") in ("Active", "Inactive", "Blacklisted") else 0, key=k + "_st")
+            ad = st.text_input("Address", value=cur.get("address", ""), key=k + "_ad")
+            bi = st.text_input("Trade license / business information", value=cur.get("business_info", ""), key=k + "_bi")
+            bk = st.text_input("Bank information (restricted)", value=bank, key=k + "_bk", disabled=not _pur_can("supplier_bank"), type="password" if cur else "default")
+            rm = st.text_input("Remarks", value=cur.get("remarks", ""), key=k + "_rm")
+            if st.button("💾 Save supplier", type="primary", key=k + "_go") and _pur_guard("supplier"):
+                r = pur_save_supplier(cur.get("id"), {"name": nm, "contact_person": cp, "phone": ph, "email": em, "address": ad, "category": ct, "business_info": bi, "bank_info": bk, "status": stt, "remarks": rm})
+                if r:
+                    done("✅ Supplier save hoyeche.")
+    if not sup.empty:
+        with st.expander("📚 Supplier-wise purchase history"):
+            pk2 = st.selectbox("Supplier", [f"{r['code']} - {r['name']}" for r in sup.to_dict("records")], key="pur_sup_hist")
+            sid = int(sup[sup["code"] == pk2.split(" - ")[0]].iloc[0]["id"])
+            h = qdf("""SELECT COALESCE(NULLIF(p.po_no,''),'(Without PO)') AS "PO No", p.po_date AS "Date", p.status AS "Status",
+                              (SELECT SUM(final_amount) FROM pur_po_line WHERE po_id=p.id) AS "Amount (৳)",
+                              (SELECT STRING_AGG(DISTINCT r.req_no, ', ') FROM pur_po_line l JOIN requisition_tracking r ON r.id=l.req_item_id WHERE l.po_id=p.id) AS "Requisitions"
+                       FROM pur_po p WHERE p.supplier_id=%s ORDER BY p.id DESC LIMIT 200""", (sid,))
+            st.dataframe(h, hide_index=True, use_container_width=True) if not h.empty else st.caption("Ei supplier-er kono order nei.")
+
+
+# ---------------------------------------------------------------- Quotations
+def _pur_tab_quotes(df):
+    cand = df[df["received_at"].map(_pur_has) & (df["aud_qty"] > 0)]
+    if cand.empty:
+        st.info("Quotation-er jonno Purchase-e receive kora ar Audit approved line lagbe.")
+        return
+    lab = {_pur_line_label(r): r for r in cand.to_dict("records")[:500]}
+    pk = st.selectbox("Requisition line", list(lab), key="pur_q_pick")
+    r = lab[pk]
+    st.markdown(_pur_qty_html(pd.DataFrame([r])), unsafe_allow_html=True)
+    qs = qdf("""SELECT q.id, s.name AS supplier, q.quoted_qty, q.unit_price, q.total, q.delivery_days, q.payment_terms, q.is_selected, q.selection_reason, q.selected_by, q.created_by, q.created_at,
+                       COALESCE(q.attachment_name,'') AS att FROM pur_quotation q LEFT JOIN pur_supplier s ON s.id=q.supplier_id WHERE q.req_item_id=%s ORDER BY q.unit_price, q.id""", (int(r["id"]),))
+    if qs.empty:
+        st.caption("Ekhono kono quotation nei.")
+    else:
+        low = qs["unit_price"].min()
+        qs["Lowest"] = qs["unit_price"].map(lambda x: "✔ Lowest" if abs(x - low) < 1e-9 else "")
+        qs["Selected"] = qs["is_selected"].map(lambda x: "★ Selected" if x else "")
+        t = _pur_table(qs, ["supplier", "quoted_qty", "unit_price", "total", "delivery_days", "payment_terms", "Lowest", "Selected", "selection_reason", "selected_by", "att", "created_by", "created_at"],
+                       {"supplier": "Supplier", "quoted_qty": "Qty", "unit_price": "Unit Price", "total": "Total", "delivery_days": "Delivery (days)", "payment_terms": "Payment Terms",
+                        "selection_reason": "Selection Reason", "selected_by": "Selected By", "att": "Attachment", "created_by": "Entered By", "created_at": "Entered At"})
+        if _pur_can("quote_select"):
+            ql = {f"{x['supplier']} - ৳{x['unit_price']:,.2f} x {x['quoted_qty']:g}": int(x["id"]) for x in qs.to_dict("records")}
+            c = st.columns([2, 3, 1])
+            qpk = c[0].selectbox("Supplier select korun", list(ql), key="pur_q_sel")
+            rsn = c[1].text_input("Selection-er karon (bodhyotamulok)", key="pur_q_rsn")
+            c[2].write("")
+            if c[2].button("★ Select", key="pur_q_go") and _pur_guard("quote_select"):
+                if pur_select_quote(ql[qpk], rsn):
+                    done("✅ Supplier select hoyeche.")
+        st.caption("Shobcheye kom dam automatic select hoy na - authorized user karon likhe select kore.")
+        with st.expander("📎 Quotation attachment"):
+            al = {f"{x['supplier']} - #{x['id']}": int(x["id"]) for x in qs.to_dict("records") if x["att"]}
+            if al:
+                _pur_attach_dl("pur_quotation", al[st.selectbox("Quotation", list(al), key="pur_q_att")], "pur_q_attk")
+            else:
+                st.caption("Kono attachment nei.")
+    if _pur_can("quote"):
+        sup = q("SELECT id, code, name FROM pur_supplier WHERE status='Active' ORDER BY name")
+        if not sup:
+            st.warning("Age 'Suppliers' tab-e supplier register korun.")
+            return
+        with st.container(border=True):
+            st.markdown("**➕ Quotation entry**")
+            c = st.columns(4)
+            sp = c[0].selectbox("Supplier", [f"{s['code']} - {s['name']}" for s in sup], key="pur_qa_s")
+            qty = c[1].number_input("Quoted Qty", min_value=0.0, value=float(max(r["rem_appr"], 0)), step=1.0, key="pur_qa_q")
+            pr = c[2].number_input("Unit price", min_value=0.0, value=0.0, step=0.5, format="%.2f", key="pur_qa_p")
+            dd = c[3].number_input("Delivery (days)", min_value=0, value=7, step=1, key="pur_qa_d")
+            c = st.columns([2, 2])
+            pt = c[0].text_input("Payment terms", key="pur_qa_pt")
+            fl = c[1].file_uploader("Quotation attachment (PDF / image, max 5 MB)", type=["pdf", "png", "jpg", "jpeg"], key="pur_qa_f")
+            if st.button("💾 Quotation save", type="primary", key="pur_qa_go") and _pur_guard("quote"):
+                try:
+                    att = _pur_att(fl)
+                except ValueError as ex:
+                    st.error(str(ex))
+                    return
+                sid = [s["id"] for s in sup if f"{s['code']} - {s['name']}" == sp][0]
+                if pur_add_quote(r["id"], sid, qty, pr, dd, pt, att):
+                    done("✅ Quotation save hoyeche.")
+
+
+# ---------------------------------------------------------------- Purchase orders
+def _pur_prev_rate(r):
+    row = q("""SELECT l.unit_price, p.po_date, COALESCE(s.name,'') AS sup FROM pur_po_line l JOIN pur_po p ON p.id=l.po_id AND p.status<>'Cancelled'
+               JOIN requisition_tracking r2 ON r2.id=l.req_item_id LEFT JOIN pur_supplier s ON s.id=p.supplier_id
+               WHERE ((COALESCE(r2.prod_id,'')<>'' AND r2.prod_id=%s) OR (LOWER(r2.item_name)=LOWER(%s) AND LOWER(COALESCE(r2.size,''))=LOWER(%s))) ORDER BY l.id DESC LIMIT 1""",
+            (r["prod_id"], r["item_name"], r["size"]))
+    return row[0] if row else None
+
+
+def _pur_tab_orders(df):
+    sub = st.radio("", ["➕ New Order", "📚 Orders"], horizontal=True, key="pur_ord_sub", label_visibility="collapsed")
+    if sub == "📚 Orders":
+        return _pur_orders_list()
+    if not _pur_can("po"):
+        st.info("PO create korar permission nei - shudhu 'Orders' dekhte parben.")
+        return
+    cand = df[df["received_at"].map(_pur_has) & (df["aud_qty"] > 0) & (df["rem_appr"] > 1e-9) & ~df["closed_at"].map(_pur_has)]
+    if cand.empty:
+        st.info("Order dewar moto line nei (Purchase-e receive + Audit approved + Remaining approved > 0 lagbe).")
+        return
+    reqs = list(dict.fromkeys(_pur_req_label(r["unit"], r["req_no"], r["department"]) for r in cand.to_dict("records")))
+    pick = st.selectbox("Requisition", reqs, key="pur_o_req")
+    pu, prn = pick.split(" | ")[0], pick.split(" | ")[1]
+    lines = cand[(cand["unit"] == pu) & (cand["req_no"] == prn)]
+    full = df[(df["unit"] == pu) & (df["req_no"] == prn)]
+    otype = st.radio("Order type", ["Purchase With PO", "Purchase Without PO"], horizontal=True, key="pur_o_type")
+    nopo = otype == "Purchase Without PO"
+    qsel = {int(x["req_item_id"]): x for x in q("""SELECT q.req_item_id, q.unit_price, q.supplier_id FROM pur_quotation q WHERE q.is_selected AND q.req_item_id = ANY(%s)""", ([int(i) for i in lines["id"]],))}
+    ed = pd.DataFrame({"Item": lines["item_name"].tolist(), "Size": lines["size"].tolist(), "UOM": lines["uom"].tolist(), "Audit Approved": lines["aud_qty"].tolist(), "Ordered so far": lines["ordered"].tolist(),
+                       "Remaining Approved": lines["rem_appr"].tolist(), "Order Qty": [0.0] * len(lines),
+                       "Unit Price": [round(float(qsel[int(i)]["unit_price"]) if int(i) in qsel else float(e or 0), 2) for i, e in zip(lines["id"], lines["est_price"])]})
+    e1 = st.data_editor(ed, hide_index=True, use_container_width=True, key=f"pur_o_ed_{pu}_{prn}", disabled=["Item", "Size", "UOM", "Audit Approved", "Ordered so far", "Remaining Approved"],
+                        column_config={"Order Qty": st.column_config.NumberColumn(min_value=0.0, format="%g"), "Unit Price": st.column_config.NumberColumn(min_value=0.0, format="%.2f")})
+    ol = [{"id": int(i), "qty": float(a or 0), "price": float(b or 0)} for i, a, b in zip(lines["id"], e1["Order Qty"], e1["Unit Price"])]
+    sel_lines = [x for x in ol if x["qty"] > 0]
+    sup = q("SELECT id, code, name FROM pur_supplier WHERE status='Active' ORDER BY name")
+    if not sup:
+        st.warning("Age 'Suppliers' tab-e supplier register korun.")
+        return
+    sel_sup = [qsel[x["id"]]["supplier_id"] for x in sel_lines if x["id"] in qsel]
+    labels = [f"{s['code']} - {s['name']}" for s in sup]
+    di = labels.index(next((f"{s['code']} - {s['name']}" for s in sup if s["id"] == sel_sup[0]), labels[0])) if sel_sup else 0
+    with st.container(border=True):
+        c = st.columns(3)
+        supp = c[0].selectbox("Supplier", labels, index=di, key=f"pur_o_sup_{pu}_{prn}")
+        pdt = c[1].date_input("Order / PO date", value=local_now().date(), key=f"pur_o_pd_{pu}_{prn}")
+        exd = c[2].date_input("Expected delivery", value=local_now().date() + timedelta(days=7), key=f"pur_o_ex_{pu}_{prn}")
+        c = st.columns(4)
+        pterm = c[0].text_input("Payment terms", key=f"pur_o_pt_{pu}_{prn}")
+        vat = c[1].number_input("VAT / Tax", min_value=0.0, step=1.0, key=f"pur_o_v_{pu}_{prn}")
+        trn = c[2].number_input("Transportation", min_value=0.0, step=1.0, key=f"pur_o_t_{pu}_{prn}")
+        oth = c[3].number_input("Other charges", min_value=0.0, step=1.0, key=f"pur_o_o_{pu}_{prn}")
+        po_no, auto_no, reason, authby, apref = "", False, "", "", ""
+        if nopo:
+            c = st.columns(3)
+            reason = c[0].text_input("Reason for ordering without PO *", key=f"pur_o_rs_{pu}_{prn}")
+            authby = c[1].text_input("Authorized person *", key=f"pur_o_au_{pu}_{prn}")
+            apref = c[2].text_input("Approval reference *", key=f"pur_o_ar_{pu}_{prn}")
+            st.caption("Purchase Without PO-te kono PO number toiri hoy na.")
+        else:
+            c = st.columns([2, 2])
+            auto_no = c[1].checkbox("Authorized numbering theke auto number (Manager / Head)", key=f"pur_o_an_{pu}_{prn}", disabled=not _pur_can("quote_select"))
+            po_no = c[0].text_input("PO number *", key=f"pur_o_pn_{pu}_{prn}", disabled=auto_no, placeholder="auto number hole khali")
+        rem = st.text_input("Purchase remarks", key=f"pur_o_rm_{pu}_{prn}")
+        fl = st.file_uploader("PO / supporting document (PDF / image, max 5 MB)", type=["pdf", "png", "jpg", "jpeg"], key=f"pur_o_fl_{pu}_{prn}")
+        amount = sum(x["qty"] * x["price"] for x in sel_lines)
+        final = amount + vat + trn + oth
+        used = float(full["po_amount"].sum())
+        bud = float(full["appr_budget"].sum())
+        est = float(full["est_total"].sum())
+        c = st.columns(5)
+        c[0].metric("Order amount", _pur_money(amount))
+        c[1].metric("Final purchase amount", _pur_money(final))
+        c[2].metric("Estimated budget", _pur_money(est))
+        c[3].metric("Approved budget", _pur_money(bud) if bud > 0 else "Not set")
+        c[4].metric("Budget difference (after)", _pur_money(bud - used - final) if bud > 0 else "-")
+        over = bud > 0 and final > 0 and (used + final) > bud + 1e-6
+        ovr = ""
+        if over:
+            st.error(f"⚠ Approved budget ({_pur_money(bud)}) cross hocche: ei requisition-e ager PO {_pur_money(used)} + ei order {_pur_money(final)}. Authorized approval lagbe.")
+            if _pur_can("override_budget"):
+                ovr = st.text_input("Budget exceed approval reference *", key=f"pur_o_ov_{pu}_{prn}")
+            else:
+                st.caption("Budget exceed korar authority shudhu Purchase Head / Store Manager-er.")
+        for x in sel_lines:
+            r = lines[lines["id"] == x["id"]].iloc[0].to_dict()
+            pv = _pur_prev_rate(r)
+            if pv and float(pv["unit_price"]) > 0:
+                pct = (x["price"] - float(pv["unit_price"])) / float(pv["unit_price"]) * 100
+                (st.warning if pct >= PUR_RATE_ALERT_PCT else st.caption)(f"{r['item_name']}: previous rate {float(pv['unit_price']):,.2f} ({pv['sup'] or '-'}, {pv['po_date'] or '-'}) → now {x['price']:,.2f} ({pct:+.1f}%)")
+        if st.button("💾 Order save korun", type="primary", key=f"pur_o_go_{pu}_{prn}") and _pur_guard("po"):
+            try:
+                att = _pur_att(fl)
+            except ValueError as ex:
+                st.error(str(ex))
+                return
+            sid = [s["id"] for s in sup if f"{s['code']} - {s['name']}" == supp][0]
+            res = pur_create_order({"order_type": "NOPO" if nopo else "PO", "po_no": po_no, "auto_no": auto_no, "po_date": _pur_dtxt(pdt), "supplier_id": sid, "payment_terms": pterm,
+                                    "expected_date": _pur_dtxt(exd), "vat": vat, "transport": trn, "other": oth, "remarks": rem, "reason": reason, "authorized_by": authby,
+                                    "approval_ref": apref, "override_ref": ovr}, sel_lines, att)
+            if res:
+                done(f"✅ Order save hoyeche: {res}")
+
+
+def _pur_orders_list():
+    unit = st.session_state.get("pur_unit", "All units")
+    p = []
+    sql = """SELECT p.id, COALESCE(NULLIF(p.po_no,''),'(Without PO)') AS po_no, p.order_type, p.po_date, COALESCE(s.name,'') AS supplier, p.expected_date, p.status, p.created_by,
+                    (SELECT STRING_AGG(DISTINCT r.req_no, ', ') FROM pur_po_line l JOIN requisition_tracking r ON r.id=l.req_item_id WHERE l.po_id=p.id) AS req_nos,
+                    (SELECT COALESCE(SUM(final_amount),0) FROM pur_po_line WHERE po_id=p.id) AS amount, (SELECT COALESCE(SUM(ordered_qty),0) FROM pur_po_line WHERE po_id=p.id) AS qty,
+                    (SELECT COALESCE(SUM(c.received_qty),0) FROM pur_receiving c JOIN pur_po_line l ON l.id=c.po_line_id WHERE l.po_id=p.id AND c.cancelled=FALSE) AS got
+             FROM pur_po p LEFT JOIN pur_supplier s ON s.id=p.supplier_id WHERE 1=1"""
+    if unit != "All units":
+        sql += " AND EXISTS (SELECT 1 FROM pur_po_line l JOIN requisition_tracking r ON r.id=l.req_item_id WHERE l.po_id=p.id AND r.factory_name=%s)"
+        p.append(unit)
+    o = qdf(sql + " ORDER BY p.id DESC LIMIT 300", tuple(p))
+    if o.empty:
+        st.info("Ekhono kono order nei.")
+        return
+    o["received_pct"] = [round(g / qy * 100, 1) if qy else 0 for g, qy in zip(o["got"], o["qty"])]
+    t = _pur_table(o, ["po_no", "order_type", "po_date", "supplier", "req_nos", "qty", "amount", "expected_date", "received_pct", "status", "created_by"],
+                   {"po_no": "PO No", "order_type": "Type", "po_date": "Date", "supplier": "Supplier", "req_nos": "Requisition(s)", "qty": "Qty", "amount": "Final Amount (৳)",
+                    "expected_date": "Expected", "received_pct": "Received %", "status": "Status", "created_by": "By"})
+    export_buttons(t, "purchase_orders")
+    lab = {f"{r['po_no']} | {r['supplier']} | #{r['id']}": r for r in o.to_dict("records")}
+    pk = st.selectbox("Order details", list(lab), key="pur_ol_pick")
+    r = lab[pk]
+    pid = int(r["id"])
+    ln = qdf("""SELECT l.id, rq.req_no, rq.item_name, COALESCE(rq.size,'') AS size, l.ordered_qty, l.unit_price, l.amount, l.charges, l.final_amount,
+                       COALESCE((SELECT SUM(c.received_qty) FROM pur_receiving c WHERE c.po_line_id=l.id AND c.cancelled=FALSE),0) AS got, COALESCE(l.short_qty,0) AS short_qty
+                FROM pur_po_line l JOIN requisition_tracking rq ON rq.id=l.req_item_id WHERE l.po_id=%s ORDER BY l.id""", (pid,))
+    ln["remaining"] = ln["ordered_qty"] - ln["got"] - ln["short_qty"]
+    _pur_table(ln, ["req_no", "item_name", "size", "ordered_qty", "unit_price", "amount", "charges", "final_amount", "got", "short_qty", "remaining"],
+               {"req_no": "Req No", "item_name": "Item", "size": "Size", "ordered_qty": "Ordered", "unit_price": "Unit Price", "amount": "Amount", "charges": "VAT/Charges share",
+                "final_amount": "Final", "got": "Received", "short_qty": "Closed short", "remaining": "Remaining"})
+    hd = q("SELECT payment_terms, vat, transport, other, remarks, nopo_reason, authorized_by, approval_ref, budget_override_ref, cancel_reason FROM pur_po WHERE id=%s", (pid,))[0]
+    st.caption(f"Payment: {hd['payment_terms'] or '-'} · VAT {hd['vat']:,.0f} · Transport {hd['transport']:,.0f} · Other {hd['other']:,.0f} · Remarks: {hd['remarks'] or '-'}"
+               + (f" · WITHOUT PO: {hd['nopo_reason']} / authorized by {hd['authorized_by']} / ref {hd['approval_ref']}" if r["order_type"] == "NOPO" else "")
+               + (f" · BUDGET OVERRIDE ref {hd['budget_override_ref']}" if hd["budget_override_ref"] else "") + (f" · CANCELLED: {hd['cancel_reason']}" if r["status"] == "Cancelled" else ""))
+    _pur_attach_dl("pur_po", pid, f"pur_po_att_{pid}")
+    if r["status"] != "Cancelled" and _pur_can("po"):
+        with st.expander("✏️ Expected date / remarks"):
+            c = st.columns(3)
+            ex2 = c[0].text_input("Expected delivery (DD-Mon-YYYY)", value=r["expected_date"] or "", key=f"pur_ol_ex_{pid}")
+            rm2 = c[1].text_input("Remarks", value=hd["remarks"] or "", key=f"pur_ol_rm_{pid}")
+            c[2].write("")
+            if c[2].button("Update", key=f"pur_ol_up_{pid}") and _pur_guard("po"):
+                if pur_update_order(pid, ex2, rm2):
+                    done("Update hoyeche.")
+    if r["status"] != "Cancelled" and _pur_can("cancel"):
+        with st.expander("🗑 Order cancel (soft - record thakbe)"):
+            cr = st.text_input("Cancel-er karon", key=f"pur_ol_cr_{pid}")
+            if st.button("Cancel order", key=f"pur_ol_cx_{pid}") and _pur_guard("cancel"):
+                if pur_cancel_order(pid, cr):
+                    done("Order cancel hoyeche.")
+
+
+# ---------------------------------------------------------------- Management approval
+def _pur_tab_approvals(df):
+    mine = [a for a in q("SELECT * FROM pur_approval WHERE status IN ('Pending','On Hold') ORDER BY submitted_at LIMIT 300") if _pur_stage_ok(a)]
+    if mine:
+        st.markdown(f"**🔔 Apnar approval-er opekkhay ({len(mine)})**")
+        st.dataframe(pd.DataFrame([{"Unit": a["factory_name"], "Req No": a["req_no"], "Stage": a["stage_name"], "Status": a["status"], "Since": a["submitted_at"], "Days": _pur_days(a["submitted_at"])} for a in mine]),
+                     hide_index=True, use_container_width=True)
+    recd = df[df["received_at"].map(_pur_has)]
+    if recd.empty:
+        st.info("Approval-er jonno Purchase-e receive kora requisition lagbe.")
+        return
+    reqs = list(dict.fromkeys(_pur_req_label(r["unit"], r["req_no"], r["department"]) for r in recd.to_dict("records")))
+    pick = st.selectbox("Requisition", reqs, key="pur_ap_pick")
+    pu, prn = pick.split(" | ")[0], pick.split(" | ")[1]
+    aps = q("SELECT * FROM pur_approval WHERE req_no=%s AND factory_name=%s ORDER BY stage_order", (prn, pu))
+    if not aps:
+        fl = _pur_flow_for(prn, pu)
+        if not fl:
+            st.success("Ei requisition-er jonno kono management approval stage dorkar nei (flow onujayi).")
+        else:
+            st.info("Approval flow: " + " → ".join(f["stage_name"] for f in fl))
+            if _pur_can("po") and st.button("📨 Approval-e pathan", type="primary", key=f"pur_ap_sub_{pu}_{prn}") and _pur_guard("po"):
+                if pur_submit_approval(prn, pu):
+                    done("Approval-e pathano hoyeche.")
+        return
+    col = {"Approved": "#16A34A", "Pending": "#F59E0B", "Waiting": "#94A3B8", "Rejected": "#DC2626", "Returned": "#F97316", "On Hold": "#8B5CF6"}
+    e = html_lib.escape
+    h = ["<div class='pur-ap'>"]
+    for a in aps:
+        sd = _pur_days(a["submitted_at"]) if a["status"] in ("Pending", "On Hold") else None
+        h.append(f"<div style='--c:{col.get(a['status'], '#94A3B8')}'><b>{a['stage_order']}. {e(a['stage_name'])}</b> <span class='tag'>{e(a['status'])}</span>"
+                 f"<div class='m'>{e(a['approver_user'] or a['designation'] or a['approver_role'])}{' · Dept: ' + e(a['department']) if a['department'] else ''}</div>"
+                 f"<div class='m'>Submitted: {e(str(a['submitted_at'] or '-'))}" + (f" · Pending {sd} day(s)" if sd is not None else "") + "</div>"
+                 f"<div class='m'>Decision: {e(str(a['decided_at'] or '-'))} {('by ' + e(a['decided_by'])) if a['decided_by'] else ''}</div>"
+                 + (f"<div class='m'>Remarks: {e(a['remarks'])}</div>" if a["remarks"] else "") + (f"<div class='m'>Reason: {e(a['reason'])}</div>" if a["reason"] else "") + "</div>")
+    h.append("</div>")
+    st.markdown("".join(h), unsafe_allow_html=True)
+    cur = next((a for a in aps if a["status"] in ("Pending", "On Hold")), None)
+    blk = next((a for a in aps if a["status"] in ("Rejected", "Returned")), None)
+    if cur:
+        st.markdown(f"**Ekhon pending: {cur['stage_name']} ({cur['approver_user'] or cur['designation'] or cur['approver_role']})**")
+        if _pur_stage_ok(cur):
+            rm = st.text_input("Remarks / karon", key=f"pur_ap_rm_{cur['id']}")
+            c = st.columns(4)
+            for i, (lbl, dec, kind) in enumerate((("✅ Approve", "Approved", "primary"), ("↩ Return for correction", "Returned", "secondary"), ("⏸ Hold", "On Hold", "secondary"), ("❌ Reject", "Rejected", "secondary"))):
+                if c[i].button(lbl, key=f"pur_ap_{dec}_{cur['id']}", type=kind, use_container_width=True) and _pur_user():
+                    if pur_decide(cur["id"], dec, rm):
+                        done(f"Stage {dec}.")
+        else:
+            st.caption("Ei stage decide korar authority apnar nei.")
+    elif blk and _pur_can("po"):
+        st.warning(f"{blk['stage_name']}: {blk['status']} - {blk['reason'] or blk['remarks']}")
+        if st.button("🔁 Resubmit", key=f"pur_ap_re_{blk['id']}"):
+            if pur_resubmit(blk["id"]):
+                done("Resubmit hoyeche.")
+    elif all(a["status"] == "Approved" for a in aps):
+        st.success("✅ Shob approval stage complete.")
+
+
+# ---------------------------------------------------------------- Material receiving
+def _pur_tab_receiving():
+    unit = st.session_state.get("pur_unit", "All units")
+    p = []
+    sql = """SELECT p.id, COALESCE(NULLIF(p.po_no,''),'(Without PO)') AS po_no, COALESCE(s.name,'') AS supplier,
+                    (SELECT STRING_AGG(DISTINCT r.req_no, ', ') FROM pur_po_line l JOIN requisition_tracking r ON r.id=l.req_item_id WHERE l.po_id=p.id) AS req_nos,
+                    (SELECT COALESCE(SUM(l.ordered_qty - COALESCE(l.short_qty,0)),0) FROM pur_po_line l WHERE l.po_id=p.id) -
+                    (SELECT COALESCE(SUM(c.received_qty),0) FROM pur_receiving c JOIN pur_po_line l ON l.id=c.po_line_id WHERE l.po_id=p.id AND c.cancelled=FALSE) AS due
+             FROM pur_po p LEFT JOIN pur_supplier s ON s.id=p.supplier_id WHERE p.status='Open'"""
+    if unit != "All units":
+        sql += " AND EXISTS (SELECT 1 FROM pur_po_line l JOIN requisition_tracking r ON r.id=l.req_item_id WHERE l.po_id=p.id AND r.factory_name=%s)"
+        p.append(unit)
+    pos = [r for r in q(sql + " ORDER BY p.id DESC LIMIT 300", tuple(p)) if float(r["due"] or 0) > 1e-9]
+    allp = q("SELECT p.id, COALESCE(NULLIF(p.po_no,''),'(Without PO)') AS po_no, COALESCE(s.name,'') AS supplier FROM pur_po p LEFT JOIN pur_supplier s ON s.id=p.supplier_id WHERE p.status='Open' ORDER BY p.id DESC LIMIT 300")
+    if not allp:
+        st.info("Ekhono kono open order nei.")
+        return
+    st.caption("Remaining delivery shesh hoyni emon order gulo age dekhano hocche; shob order dekhte nicher checkbox.")
+    show_all = st.checkbox("Delivery shesh hoye gechhe emon order-o dekhan", key="pur_rv_all")
+    src = allp if show_all else [{"id": r["id"], "po_no": r["po_no"], "supplier": r["supplier"]} for r in pos]
+    if not src:
+        st.success("Shob open order-er delivery complete.")
+        return
+    lab = {f"{r['po_no']} | {r['supplier']} | #{r['id']}": int(r["id"]) for r in src}
+    pk = st.selectbox("Order (PO)", list(lab), key="pur_rv_pick")
+    pid = lab[pk]
+    ln = qdf("""SELECT l.id, rq.req_no, rq.item_name, COALESCE(rq.size,'') AS size, COALESCE(rq.uom,'') AS uom, l.ordered_qty,
+                       COALESCE((SELECT SUM(c.received_qty) FROM pur_receiving c WHERE c.po_line_id=l.id AND c.cancelled=FALSE),0) AS got, COALESCE(l.short_qty,0) AS short_qty,
+                       COALESCE(rq.actual_received_qty,0) AS store_recv
+                FROM pur_po_line l JOIN requisition_tracking rq ON rq.id=l.req_item_id WHERE l.po_id=%s ORDER BY l.id""", (pid,))
+    ln["remaining"] = ln["ordered_qty"] - ln["got"] - ln["short_qty"]
+    ln["delivery"] = ["Short Delivery" if s > 0 else ("Completed" if r <= 1e-9 else ("Partial" if g > 0 else "Pending")) for s, r, g in zip(ln["short_qty"], ln["remaining"], ln["got"])]
+    _pur_table(ln, ["req_no", "item_name", "size", "uom", "ordered_qty", "got", "short_qty", "remaining", "delivery", "store_recv"],
+               {"req_no": "Req No", "item_name": "Item", "size": "Size", "uom": "UOM", "ordered_qty": "Ordered", "got": "Previously received (PO log)", "short_qty": "Closed short",
+                "remaining": "Remaining", "delivery": "Delivery status", "store_recv": "Store receipt (Requisition system)"})
+    st.caption("'Store receipt' Requisition system-er nijer figure - eta ekhan theke bodlay na, shudhu tulona-r jonno.")
+    if _pur_can("receiving"):
+        open_l = ln[ln["remaining"] > 1e-9]
+        if not open_l.empty:
+            with st.container(border=True):
+                st.markdown("**📦 Delivery receive korun**")
+                ed = pd.DataFrame({"Item": open_l["item_name"].tolist(), "Size": open_l["size"].tolist(), "Remaining": open_l["remaining"].tolist(), "Current Received": [0.0] * len(open_l),
+                                   "Close as Short": [False] * len(open_l), "Short reason": [""] * len(open_l)})
+                e1 = st.data_editor(ed, hide_index=True, use_container_width=True, key=f"pur_rv_ed_{pid}", disabled=["Item", "Size", "Remaining"],
+                                    column_config={"Current Received": st.column_config.NumberColumn(min_value=0.0, format="%g")})
+                c = st.columns(4)
+                ch = c[0].text_input("Challan no *", key=f"pur_rv_ch_{pid}")
+                rd = c[1].date_input("Receive date", value=local_now().date(), key=f"pur_rv_dt_{pid}")
+                rb = c[2].text_input("Received by", value=_pur_user() or "", key=f"pur_rv_by_{pid}")
+                rm = c[3].text_input("Remarks", key=f"pur_rv_rm_{pid}")
+                fl = st.file_uploader("Delivery challan (PDF / image, max 5 MB)", type=["pdf", "png", "jpg", "jpeg"], key=f"pur_rv_fl_{pid}")
+                if st.button("✅ Receive save", type="primary", key=f"pur_rv_go_{pid}") and _pur_guard("receiving"):
+                    if not ch.strip():
+                        st.error("Challan number lagbe.")
+                    else:
+                        try:
+                            att = _pur_att(fl)
+                        except ValueError as ex:
+                            st.error(str(ex))
+                            return
+                        lines = [{"po_line_id": int(i), "qty": float(a or 0), "close_short": bool(b), "short_reason": str(c_ or "")}
+                                 for i, a, b, c_ in zip(open_l["id"], e1["Current Received"], e1["Close as Short"], e1["Short reason"])]
+                        if pur_receive_material(pid, lines, ch.strip(), _pur_dtxt(rd), rb.strip(), rm, att):
+                            done("✅ Delivery receive save hoyeche.")
+    hist = qdf("""SELECT c.id, c.receive_date, c.challan_no, rq.item_name, c.received_qty, c.received_by, c.remarks, c.cancelled, c.cancel_reason, COALESCE(c.attachment_name,'') AS att
+                  FROM pur_receiving c JOIN pur_po_line l ON l.id=c.po_line_id JOIN requisition_tracking rq ON rq.id=l.req_item_id WHERE l.po_id=%s ORDER BY c.id DESC""", (pid,))
+    if not hist.empty:
+        with st.expander(f"🧾 Receiving history ({len(hist)})"):
+            hist["state"] = hist["cancelled"].map(lambda x: "Cancelled" if x else "OK")
+            _pur_table(hist, ["receive_date", "challan_no", "item_name", "received_qty", "received_by", "remarks", "state", "cancel_reason", "att"],
+                       {"receive_date": "Date", "challan_no": "Challan", "item_name": "Item", "received_qty": "Qty", "received_by": "By", "remarks": "Remarks", "state": "State", "cancel_reason": "Cancel reason", "att": "Attachment"})
+            ok = hist[~hist["cancelled"]]
+            if not ok.empty:
+                al = {f"#{r['id']} {r['challan_no']} - {r['item_name']} ({r['received_qty']:g})": int(r["id"]) for r in ok.to_dict("records")}
+                ak = st.selectbox("Entry", list(al), key=f"pur_rv_hk_{pid}")
+                _pur_attach_dl("pur_receiving", al[ak], f"pur_rv_att_{pid}")
+                if _pur_can("cancel"):
+                    cr = st.text_input("Cancel-er karon", key=f"pur_rv_cr_{pid}")
+                    if st.button("Ei receiving entry cancel", key=f"pur_rv_cx_{pid}") and _pur_guard("cancel"):
+                        if pur_cancel_receiving(al[ak], cr):
+                            done("Receiving entry cancel hoyeche.")
+
+
+# ---------------------------------------------------------------- Factory view
+def _pur_tab_my(df):
+    if df.empty:
+        st.info("Apnar department-er kono requisition paoya jayni. (Department Store Manager Purchase Settings-e thik kore dite pare.)")
+        return
+    prof = _pur_profile()
+    price_ok = _pur_role() != "Factory User" or prof["show_price"]
+    d = df.assign(rcv=df["received_at"].map(lambda x: x if _pur_has(x) else "Not yet"))
+    d["approval"] = [(f"{p}" if _pur_has(p) else ("Approved" if n and ok >= n else ("Not required / not started" if not n else "In progress")))
+                     for p, n, ok in zip(d["pend_stage"].map(lambda x: str(x).split(" - ")[0] if _pur_has(x) else ""), d["ap_n"], d["ap_ok"])]
+    cols = ["req_no", "req_date", "item_name", "req_qty", "aud_qty", "ordered", "rem_appr", "rcv", "assigned_to", "approval", "po_nos", "suppliers"] + (["est_price"] if price_ok else []) + \
+           ["exp_date", "store_recv", "rem_deliv", "stage_days", "pur_remarks", "status"]
+    names = {"req_no": "Req No", "req_date": "Date", "item_name": "Item", "req_qty": "Requested", "aud_qty": "Audit Approved", "ordered": "Purchase Ordered", "rem_appr": "Remaining Approved",
+             "rcv": "Purchase Received", "assigned_to": "Responsible", "approval": "Current Approval Stage", "po_nos": "PO No", "suppliers": "Supplier", "est_price": "Unit Price (est.)",
+             "exp_date": "Expected Delivery", "store_recv": "Factory Received", "rem_deliv": "Remaining Delivery", "stage_days": "Pending Days", "pur_remarks": "Latest Purchase Remarks", "status": "Status"}
+    _pur_kpis([("Requisition lines", len(d), "#0B2447"), ("Purchase received", int(d["received_at"].map(_pur_has).sum()), "#0F766E"), ("PO issued", int((d["ordered"] > 0).sum()), "#0EA5E9"),
+               ("Completed", int((d["status"] == "Completed").sum()), "#16A34A")])
+    t = _pur_table(d, cols, names)
+    export_buttons(t, "my_purchase_tracking")
+    lab = {_pur_line_label(r): r for r in d.to_dict("records")[:300]}
+    pk = st.selectbox("🧭 Line-er timeline", list(lab), key="pur_my_pick")
+    st.markdown(_pur_timeline(lab[pk]), unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------- Settings
+def _pur_tab_settings():
+    if _pur_role() == "Store Manager":
+        with st.container(border=True):
+            st.markdown("**👥 Purchase / Factory user permissions**")
+            us = q("SELECT username, full_name, role, COALESCE(department,'') AS department FROM users WHERE role = ANY(%s) AND COALESCE(status,'Active')='Active' ORDER BY username", (list(PUR_ROLES),))
+            if not us:
+                st.caption("Ekhono kono Purchase / Factory User nei - Settings → Users theke role diye user khulun ba registration approve korun.")
+            else:
+                pk = st.selectbox("User", [f"{u['username']} - {u['full_name']} ({u['role']})" for u in us], key="pur_set_user")
+                u = us[[f"{x['username']} - {x['full_name']} ({x['role']})" for x in us].index(pk)]
+                cur = (q("SELECT level, dept_scope, show_price FROM pur_profile WHERE username=%s", (u["username"],)) or [{"level": "Purchase Officer", "dept_scope": "", "show_price": False}])[0]
+                if u["role"] == "Purchase":
+                    lv = st.selectbox("Purchase level", list(PUR_LEVELS), index=list(PUR_LEVELS).index(cur["level"]) if cur["level"] in PUR_LEVELS else 0, key=f"pur_set_lv_{u['username']}")
+                    sc, sp = [], False
+                else:
+                    depts = [r["d"] for r in q("SELECT DISTINCT COALESCE(department,'') AS d FROM requisition_tracking WHERE COALESCE(department,'')<>'' ORDER BY 1")]
+                    pre = [x for x in str(cur["dept_scope"] or "").split("|") if x in depts]
+                    sc = st.multiselect("Je department-er requisition dekhte parbe", depts, default=pre, key=f"pur_set_sc_{u['username']}")
+                    sp = st.checkbox("Unit price dekhte parbe", value=bool(cur["show_price"]), key=f"pur_set_sp_{u['username']}")
+                    lv = cur["level"] or "Purchase Officer"
+                if st.button("💾 Permission save", type="primary", key=f"pur_set_go_{u['username']}"):
+                    if pur_save_profile(u["username"], lv, sc, sp):
+                        done("✅ Permission save hoyeche.")
+    if _pur_can("flow"):
+        with st.container(border=True):
+            st.markdown("**✅ Approval flow (Admin configure kore)**")
+            st.caption("Amount / department / category / purchase type onujayi stage lagbe ki na ta ekhane thik hoy. Khali = shob khetre prozojjo. Min / Max amount 0 = limit nei. Row soriye dile stage off hoy, record thake.")
+            fl = qdf("SELECT id, stage_order, stage_name, approver_role, approver_level, approver_user, designation, min_amount, max_amount, department, category, purchase_type, active FROM pur_flow ORDER BY active DESC, stage_order, id")
+            e1 = st.data_editor(fl, hide_index=True, use_container_width=True, num_rows="dynamic", key="pur_flow_ed",
+                                column_config={"id": None, "approver_role": st.column_config.SelectboxColumn("Approver role", options=_PUR_APPROVER_ROLES),
+                                               "approver_level": st.column_config.SelectboxColumn("Purchase level", options=["", *PUR_LEVELS]),
+                                               "purchase_type": st.column_config.SelectboxColumn("Purchase type", options=["", "PO", "NOPO"]),
+                                               "stage_order": st.column_config.NumberColumn("Order", min_value=1, step=1)})
+            if st.button("💾 Flow save", type="primary", key="pur_flow_go") and _pur_guard("flow"):
+                rows = []
+                for r in e1.to_dict("records"):
+                    r = {k: ("" if (isinstance(v, float) and v != v and k != "id") else v) for k, v in r.items()}
+                    if not (isinstance(r.get("id"), (int, float)) and r.get("id") == r.get("id")):
+                        r["id"] = None
+                    rows.append(r)
+                if pur_save_flow(rows):
+                    done("✅ Approval flow save hoyeche.")
+        with st.container(border=True):
+            st.markdown("**🔢 PO numbering (authorized)**")
+            pre = (q("SELECT setting_value FROM req_settings WHERE setting_key='pur_po_prefix'") or [{"setting_value": "PO"}])[0]["setting_value"]
+            last = (q("SELECT last FROM pur_counter WHERE key='po'") or [{"last": 0}])[0]["last"]
+            c = st.columns([1, 1, 2])
+            np_ = c[0].text_input("Prefix", value=pre, key="pur_set_pre")
+            c[1].metric("Last auto number", int(last))
+            c[2].caption(f"Next: {np_ or 'PO'}-{local_now():%Y}-{int(last) + 1:04d}. Manual PO number-o dewa jay; fake number kokhono automatic toiri hoy na.")
+            if st.button("Save prefix", key="pur_set_pre_go") and _pur_guard("flow"):
+                if pur_save_prefix(np_):
+                    done("Prefix save hoyeche.")
+    if not (_pur_role() == "Store Manager" or _pur_can("flow")):
+        st.info("Settings shudhu Store Manager / Purchase Head-er jonno.")
+
+
+# ---------------------------------------------------------------- the page
+def tab_purchase():
+    st.markdown(_SCX_CSS + _PUR_CSS, unsafe_allow_html=True)
+    try:
+        _pur_ensure()
+    except Exception as ex:
+        st.error(f"Purchase module setup failed: {ex}")
+        return
+    if not _pur_user():
+        st.info("🔑 Purchase module dekhte sidebar theke login korun.")
+        return
+    role = _pur_role()
+    lvl = _pur_level()
+    st.markdown(f"<div class='pur-hero'><div class='ic'>🛒</div><div><div class='t'>Purchase Management & Tracking</div>"
+                f"<div class='s'>Requisition → Audit → Approval → PO → Delivery → Factory receive · {html_lib.escape(role)}{(' · ' + html_lib.escape(lvl)) if lvl else ''}</div></div></div>", unsafe_allow_html=True)
+    scope = _pur_scope_depts()
+    try:
+        if role == "Factory User":
+            _pur_tab_my(_pur_lines(None, None, scope))
+            return
+        c = st.columns([1.4, 1.6, 3])
+        unit = c[0].selectbox("🏭 Unit", ["All units"] + FACTORIES, key="pur_unit")
+        deps = ["All departments"] + [r["d"] for r in q("SELECT DISTINCT COALESCE(department,'') AS d FROM requisition_tracking WHERE COALESCE(department,'')<>'' ORDER BY 1")]
+        dept = c[1].selectbox("Department", deps, key="pur_dept")
+        df = _pur_lines(unit, dept, None)
+        labels = ["📊 Dashboard", "📥 Requisition Inbox", "🔎 Purchase Tracking", "🧾 Purchase Orders", "🏢 Suppliers", "⚖ Quotations", "✅ Approvals", "📦 Material Receiving"]
+        if role == "Store Manager" or _pur_can("flow"):
+            labels.append("⚙ Settings")
+        sec = lazy_tab_select(labels, "lz_pur")
+        if sec == 0:
+            _pur_tab_dashboard(df)
+        elif sec == 1:
+            _pur_tab_inbox(df)
+        elif sec == 2:
+            _pur_tab_tracking(df)
+        elif sec == 3:
+            _pur_tab_orders(df)
+        elif sec == 4:
+            _pur_tab_suppliers()
+        elif sec == 5:
+            _pur_tab_quotes(df)
+        elif sec == 6:
+            _pur_tab_approvals(df)
+        elif sec == 7:
+            _pur_tab_receiving()
+        else:
+            _pur_tab_settings()
+    except Exception as ex:
+        st.error(f"Purchase page load kora jayni: {ex}")
+
+
+_RO_TX_ALLOW = tuple(_RO_TX_ALLOW) + _PUR_TX         # Purchase / Factory User roles may run ONLY these purchase writes (each one checks its own permission)
+
+
 # ---- Sidebar navigation: expandable grouped links (active group shows its pages). UI only: every choice writes the same NAV_KEY route
 #      value the old buttons wrote, so all route strings, shortcuts (e.g. ERP Audit card) and RENDERERS are unchanged.
 NAV_GROUPS = [
@@ -37394,6 +39020,7 @@ NAV_GROUPS = [
         ("Cost Reduction Monitor", NAV_CRM),
     ]),
 ]
+NAV_GROUPS.append(("Purchase", [("Purchase Management", NAV_PUR)]))
 NAV_GROUPS.append(("Settings", [("Settings & Access Control", NAV_SETTINGS)]))      # shown to the Store Manager only (see acl_level)
 _NAV_GROUP_NAMES = [_g for _g, _p in NAV_GROUPS]
 _NAV_PAGES = {_g: dict(_p) for _g, _p in NAV_GROUPS}                       # group -> {visible label: route}
@@ -37569,6 +39196,8 @@ RENDERERS = [tab_dashboard, tab_transactions, tab_inventory, tab_stock_report, t
              tab_unit_compare, tab_exec_summary, tab_mgmt_pack, tab_consumption_trend, tab_issued_stock_check,
              tab_item_journey, tab_edit_center, tab_asset, tab_settings]
 active_tab = st.session_state.get(NAV_KEY, TAB_NAMES[0])
+if st.session_state.get("user") and st.session_state.get("role") in ("Purchase", "Factory User") and active_tab != NAV_PUR:
+    active_tab = st.session_state[NAV_KEY] = NAV_PUR            # Purchase / Factory users only ever see the Purchase page
 # --- tab switch: no stacked blank space at the top + always start at the top of the new page (CSS/JS only, no extra DB work) ---
 st.markdown("""<style>
 div[data-testid="stElementContainer"]:has(> div[data-testid="stMarkdown"] div[data-testid="stMarkdownContainer"] > style:only-child),
@@ -37606,6 +39235,8 @@ else:
         tab_subcon()
     elif active_tab == NAV_CRM:
         tab_crm()
+    elif active_tab == NAV_PUR:
+        tab_purchase()
     else:
         RENDERERS[TAB_NAMES.index(active_tab)]()
 render_session_cookie_js()
