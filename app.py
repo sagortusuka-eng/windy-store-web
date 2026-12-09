@@ -4052,11 +4052,168 @@ def _rx_transfer(fac, item, xqty, rcv_qty, challan, supplier, date_s, time_s, us
     return ref_no
 
 
-def _receipt_core(fac, user, item, qty, ttype, day, notes, date_s, time_s, supplier, challan, po_flag, po_date, rate, rate_mode, req_qty=None, xfer_qty=0):
+
+# ---------------------------------------------------------------- Receive -> Requisition link + Budget category + Receive FIX
+def _rcv_fix_ddl():
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""CREATE TABLE IF NOT EXISTS receipt_req_fix (
+                           id SERIAL PRIMARY KEY, factory_name TEXT, tx_id INTEGER, sl_no INTEGER, prod_id TEXT, item_name TEXT,
+                           size TEXT DEFAULT '', rec_date TEXT, challan_no TEXT DEFAULT '', supplier_name TEXT DEFAULT '',
+                           qty REAL DEFAULT 0, remaining_qty REAL DEFAULT 0, budget_category TEXT DEFAULT '', status TEXT DEFAULT 'Open',
+                           reason TEXT DEFAULT '', created_by TEXT, created_at TEXT, fixed_by TEXT, fixed_at TEXT, fixed_note TEXT DEFAULT '')""")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_rrf_fac_status ON receipt_req_fix (factory_name, status)")
+            cur.execute("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS budget_category TEXT DEFAULT ''")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    _bump_data_version()
+
+
+def _rcv_fix_ensure():
+    _req_bm_ensure()
+    run_once_per_process("receipt_req_fix_tbl", _rcv_fix_ddl)
+
+
+def _req_open_lines(fac, sl, fresh=False):
+    """Open requisition lines (still waiting for quantity) of one inventory item, oldest first - the same matching rule the
+    automatic Received-qty update uses. Each: id, req_no, req_date, bm (Budget month label), pend, bcat."""
+    qf = q if fresh else q_c
+    x = qf("SELECT prod_id, item_name, COALESCE(size,'') AS size FROM inventory WHERE factory_name=%s AND sl_no=%s", (fac, int(sl)))
+    if not x:
+        return []
+    inv = dict(x[0])
+    key = norm_name(inv.get("item_name"))[:5]
+    rows = qf("""SELECT id, req_no, req_date, COALESCE(budget_month,'') AS bm, COALESCE(budget_category,'') AS bcat, req_qty,
+                        COALESCE(audit_approved_qty,0) AS aud, COALESCE(actual_received_qty,0) AS rec,
+                        COALESCE(prod_id,'') AS prod_id, COALESCE(item_name,'') AS item_name, COALESCE(size,'') AS size
+                 FROM requisition_tracking
+                 WHERE factory_name=%s AND (prod_id=%s OR (%s<>'' AND LOWER(REGEXP_REPLACE(COALESCE(item_name,''),'[^a-zA-Z0-9]','','g')) LIKE %s))""",
+              (fac, inv.get("prod_id"), key, key + "%"))
+    out = []
+    for r in rows:
+        r = dict(r)
+        if not _req_line_matches(inv, r):
+            continue
+        pend = (float(r["aud"] or 0) if float(r["aud"] or 0) > 0 else float(r["req_qty"] or 0)) - float(r["rec"] or 0)
+        if pend > 1e-9:
+            bd = _req_bm_date(r["bm"], r["req_date"])
+            out.append({"id": int(r["id"]), "req_no": r["req_no"], "req_date": r["req_date"], "bm": bd.strftime("%b-%Y") if bd else "-",
+                        "pend": pend, "bcat": r["bcat"], "_o": (parse_date(r["req_date"]) or datetime.max, int(r["id"]))})
+    out.sort(key=lambda o: o["_o"])
+    return out
+
+
+def _req_alloc_to(fac, rid, qty, date_s, tx_id, bcat=""):
+    """Receive `qty` against ONE chosen requisition line (never above what it still needs). Returns (req_no, qty) or None."""
+    r = q("""SELECT id, req_no, req_qty, COALESCE(audit_approved_qty,0) AS aud, COALESCE(actual_received_qty,0) AS rec,
+                    COALESCE(budget_category,'') AS bcat FROM requisition_tracking WHERE id=%s AND factory_name=%s""", (int(rid), fac))
+    if not r:
+        return None
+    r = r[0]
+    pend = (float(r["aud"]) if float(r["aud"]) > 0 else float(r["req_qty"] or 0)) - float(r["rec"])
+    take = min(float(qty), pend)
+    if take <= 1e-9:
+        return None
+    run("UPDATE requisition_tracking SET actual_received_qty=COALESCE(actual_received_qty,0)+%s, received_date=%s WHERE id=%s", (take, date_s, int(rid)))
+    run("INSERT INTO req_receipt_links (tx_id, req_id, qty) VALUES (%s,%s,%s)", (tx_id, int(rid), take))
+    if bcat and not _clean(r["bcat"]):
+        run("UPDATE requisition_tracking SET budget_category=%s WHERE id=%s", (bcat, int(rid)))
+    audit("REQ_CHOSEN_RECEIVE", f"{fac}: receipt tx {tx_id} qty {take:g} -> Req {r['req_no']} (chosen at receive)")
+    return (r["req_no"], take)
+
+
+def _rcv_after_receipt(fac, user, item, tx_id, left, date_s, supplier, challan, bcat, req_choice):
+    """Budget category of the receipt + the quantity no requisition took (goes to the Receive FIX tab)."""
+    bcat = _clean(bcat)
+    sl = item["sl_no"]
+    cur = inv_budget_category(fac, sl=sl)
+    use = bcat if (bcat and bcat != _UNCAT) else (cur if cur and cur != _UNCAT else "")
+    if use:
+        run("UPDATE transactions SET budget_category=%s WHERE id=%s", (use, tx_id))
+        if bcat and bcat != _UNCAT and (not cur or cur == _UNCAT):     # item had no Budget line yet -> give it the one chosen now
+            run("UPDATE inventory SET category=%s WHERE factory_name=%s AND sl_no=%s", (bcat, fac, int(sl)))
+            audit("SET_BUDGET_CAT", f"{fac}: {item['item_name']} category '{cur}' -> '{bcat}' (supplier receipt)")
+    if left > 1e-9:
+        why = "Requisition nei / pore set korbo" if req_choice == "none" else "Open requisition paoa jayni"
+        run("""INSERT INTO receipt_req_fix (factory_name, tx_id, sl_no, prod_id, item_name, size, rec_date, challan_no, supplier_name, qty,
+               remaining_qty, budget_category, status, reason, created_by, created_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'Open',%s,%s,%s)""",
+            (fac, tx_id, int(sl), item.get("prod_id") or "", item.get("item_name") or "", item.get("size") or "", date_s, challan or "", supplier or "",
+             left, left, use, why, user, local_now().strftime("%d-%b-%Y %I:%M %p")))
+        _t = f"⚠ {item['item_name']} {left:g} qty-r requisition nei → '🧩 Receive FIX' tab-e requisition number set korun"
+        _prev = st.session_state.get("_req_auto_note", "")
+        st.session_state["_req_auto_note"] = (_prev + " | " + _t) if _prev else _t
+
+
+@tx
+def rcv_fix_apply(fix_id, req_id, take, note=""):
+    f = q("SELECT * FROM receipt_req_fix WHERE id=%s AND status='Open'", (int(fix_id),))
+    if not f:
+        st.error("Ei line ager-i fix hoyeche ba paoa jayni - page refresh korun.")
+        return False
+    f = f[0]
+    left = float(f["remaining_qty"] or 0)
+    r = q("""SELECT id, req_no, req_qty, COALESCE(audit_approved_qty,0) AS aud, COALESCE(actual_received_qty,0) AS rec,
+                    COALESCE(budget_category,'') AS bcat FROM requisition_tracking WHERE id=%s AND factory_name=%s""", (int(req_id), f["factory_name"]))
+    if not r:
+        st.error("Requisition line paoa jayni.")
+        return False
+    r = r[0]
+    pend = (float(r["aud"]) if float(r["aud"]) > 0 else float(r["req_qty"] or 0)) - float(r["rec"])
+    take = min(float(take), left, pend)
+    if take <= 1e-9:
+        st.error("Ei requisition-e pending qty nei.")
+        return False
+    run("UPDATE requisition_tracking SET actual_received_qty=COALESCE(actual_received_qty,0)+%s, received_date=%s WHERE id=%s",
+        (take, f["rec_date"], int(req_id)))
+    if f["tx_id"]:
+        run("INSERT INTO req_receipt_links (tx_id, req_id, qty) VALUES (%s,%s,%s)", (int(f["tx_id"]), int(req_id), take))
+    if _clean(f["budget_category"]) and not _clean(r["bcat"]):
+        run("UPDATE requisition_tracking SET budget_category=%s WHERE id=%s", (_clean(f["budget_category"]), int(req_id)))
+    new_left = left - take
+    run("""UPDATE receipt_req_fix SET remaining_qty=%s, status=%s, fixed_by=%s, fixed_at=%s,
+           fixed_note=COALESCE(fixed_note,'') || %s WHERE id=%s""",
+        (max(new_left, 0.0), "Open" if new_left > 1e-9 else "Fixed", st.session_state.get("user", ""),
+         local_now().strftime("%d-%b-%Y %I:%M %p"), f"[Req {r['req_no']} +{take:g}] {note}".strip() + " ", int(fix_id)))
+    audit("RCV_FIX", f"{f['factory_name']}: receipt tx {f['tx_id']} ({f['item_name']}) {take:g} -> Req {r['req_no']}")
+    return take
+
+
+@tx
+def rcv_fix_close(ids, reason):
+    if st.session_state.get("role") != "Store Manager":
+        st.error("Close korte parbe shudhu Store Manager.")
+        return False
+    if not (reason or "").strip():
+        st.error("Karon likhun.")
+        return False
+    for i in ids:
+        run("""UPDATE receipt_req_fix SET status='Closed - no requisition', fixed_by=%s, fixed_at=%s, fixed_note=%s
+               WHERE id=%s AND status='Open'""", (st.session_state.get("user", ""), local_now().strftime("%d-%b-%Y %I:%M %p"), reason.strip(), int(i)))
+    audit("RCV_FIX_CLOSE", f"{len(ids)} receipt line(s) closed without requisition: {reason.strip()}")
+    return len(ids) or None
+
+
+def _rcv_fix_open_count():
+    try:
+        _rcv_fix_ensure()
+        r = q_c("SELECT COUNT(*) AS n, COALESCE(SUM(remaining_qty),0) AS s FROM receipt_req_fix f WHERE f.status='Open'"
+                + fw(FAC, "f.")[0], fw(FAC, "f.")[1])
+        return int(r[0]["n"] or 0)
+    except Exception:
+        return 0
+
+
+def _receipt_core(fac, user, item, qty, ttype, day, notes, date_s, time_s, supplier, challan, po_flag, po_date, rate, rate_mode, req_qty=None, xfer_qty=0,
+                  req_choice=None, bcat=""):
     """Everything a received item needs: stock, purchase rate -> unit price, the receipt row and the requisition Received qty.
     Runs inside the caller's transaction (used by the single Transactions form and by the multi-item receipt slip)."""
     sl, pid, name = item["sl_no"], item["prod_id"], item["item_name"]
     stock = float(item["stock"] or 0)
+    if ttype == "Supplier. Rec":
+        _rcv_fix_ensure()          # no-op after the first run (done before any write of this receipt)
     grn = "Pending" if ttype == "Supplier. Rec" else "Not Required"
     run("UPDATE inventory SET current_stock=current_stock+%s WHERE sl_no=%s AND factory_name=%s", (qty, sl, fac))
     tx_price = float(item.get("price") or 0)
@@ -4081,7 +4238,18 @@ def _receipt_core(fac, user, item, qty, ttype, day, notes, date_s, time_s, suppl
     if price_note:
         audit("PURCHASE_RATE", f"{fac}: {pid} ({name}){price_note}")
     if ttype == "Supplier. Rec":
-        _got = req_auto_receive(fac, sl, pid, qty if req_qty is None else req_qty, date_s)
+        _rq = float(qty if req_qty is None else req_qty)
+        _lt = q("SELECT id FROM transactions WHERE factory_name=%s AND sl_no=%s AND trans_type='Supplier. Rec' ORDER BY id DESC LIMIT 1", (fac, sl))
+        _txid = int(_lt[0]["id"]) if _lt else None
+        if req_choice == "none":                       # the officer says: no requisition for this one (set it later in Receive FIX)
+            _got = []
+        elif isinstance(req_choice, int) and _txid:     # the officer picked ONE requisition line
+            _one = _req_alloc_to(fac, req_choice, _rq, date_s, _txid, _clean(bcat))
+            _got = [_one] if _one else []
+        else:                                          # automatic: oldest open requisition first
+            _got = req_auto_receive(fac, sl, pid, _rq, date_s)
+        if _txid:
+            _rcv_after_receipt(fac, user, item, _txid, _rq - sum(float(v) for _, v in _got), date_s, supplier, challan, bcat, req_choice)
         if _got:
             _txt = ", ".join(f"{n} +{v:g}" for n, v in _got)
             _prev = st.session_state.get("_req_auto_note", "")
@@ -4097,6 +4265,8 @@ def save_transaction(fac, item, qty, ttype, tx_dt, notes, verified, xfer_ok, sup
         run_once_per_process("receipt_transfer_cols", ensure_receipt_transfer_columns)
         st.session_state.pop("_rx_xfer_note", None)
     user = st.session_state.get("user", "")
+    if ttype == "Supplier. Rec":
+        _rcv_fix_ensure()
     req_no = (req_no or "").strip() if ttype in ISSUE_TYPES else ""
     sl, pid, name = item["sl_no"], item["prod_id"], item["item_name"]
     stock = float(item["stock"] or 0)
@@ -4180,6 +4350,7 @@ def save_transaction(fac, item, qty, ttype, tx_dt, notes, verified, xfer_ok, sup
 def save_supplier_receipt(fac, lines, tx_dt, supplier, challan, notes, po_pending, rate_mode):
     """One challan, many items: all saved together or none (stock, purchase rate, requisition Received qty). Returns item count."""
     user = st.session_state.get("user", "")
+    _rcv_fix_ensure()
     date_s, time_s, day = tx_dt.strftime(DATE_FMT), datetime.now().strftime("%I:%M %p"), tx_dt.day
     po_flag, po_date = ("Pending", date_s) if po_pending else ("", None)
     st.session_state.pop("_req_auto_note", None)
@@ -4204,7 +4375,8 @@ def save_supplier_receipt(fac, lines, tx_dt, supplier, challan, notes, po_pendin
         if qty <= 0:
             raise ValueError(f"{item['item_name']}: quantity 0-r beshi din.")
         _receipt_core(fac, user, item, qty, "Supplier. Rec", day, line_notes, date_s, time_s, supplier, challan, po_flag, po_date,
-                      (float(ln.get("rate") or 0) or None), rate_mode, req_qty=req_q, xfer_qty=line_xfer)
+                      (float(ln.get("rate") or 0) or None), rate_mode, req_qty=req_q, xfer_qty=line_xfer,
+                      req_choice=ln.get("req"), bcat=ln.get("bcat", ""))
         audit("TRANSACTION", f"{fac}: Supplier. Rec {qty:g} of {item['prod_id']} ({item['item_name']}) [Challan {challan}]"
               + (" [ERP PO Pending ticked]" if po_pending else ""))
         n += 1
@@ -18589,7 +18761,7 @@ def _ri_mode_bar(modes):
         box = st.container()
     with box:
         cols = st.columns(len(modes))
-        _fixed = {"📤": 1, "📥": 2, "⏳": 3, "🧰": 4, "🧾": 5, "🕵️": 6, "⚡": 7}      # fixed colour slot per tab (a hidden tab does not shift the others)
+        _fixed = {"📤": 1, "📥": 2, "⏳": 3, "🧰": 4, "🧾": 5, "🕵️": 6, "⚡": 7, "🧩": 8}      # fixed colour slot per tab (a hidden tab does not shift the others)
         for i, (c, m) in enumerate(zip(cols, modes), 1):
             n = next((v for kx, v in _fixed.items() if m.startswith(kx)), i)
             c.button(m, key=f"ri_tab_{n}", type="primary" if m == cur else "secondary", use_container_width=True,
@@ -18641,6 +18813,7 @@ def _tab_req_issue_body():
         _modes.append("🧾 Challan Center (edit / fix)")
     else:           # store officers: look only (no edit / delete / move)
         _modes.append("🧾 Challan Center (shudhu dekha)")
+    _modes.append("🧩 Receive FIX (requisition set)")
     if st.session_state.get("role") in IW_VIEW_ROLES:
         _modes.append("🕵️ Skip Watch (Manager)")
     mode = _ri_mode_bar(_modes)        # 5 coloured tabs sit right under the one header card
@@ -18648,6 +18821,10 @@ def _tab_req_issue_body():
     with _pv_slot:
         if mode.startswith("📤") or mode.startswith("📥"):
             _ri_status_strip(mode)
+            if mode.startswith("📥"):
+                _n_fix = _rcv_fix_open_count()
+                if _n_fix:
+                    st.warning(f"🧩 {_n_fix} receive line-er requisition number set kora baki - '🧩 Receive FIX' tab-e giye set korun.")
         else:
             _ri_saved_banner()
     if mode.startswith("🕵️"):
@@ -18674,6 +18851,12 @@ def _tab_req_issue_body():
             _ri_sr_center()
         except Exception as e:
             st.error(f"SR Center load kora jayni: {e}")
+        return
+    if mode.startswith("🧩"):
+        try:
+            _ri_receive_fix()
+        except Exception as e:
+            st.error(f"Receive FIX load kora jayni: {e}")
         return
     if mode.startswith("🧾"):
         try:
@@ -19929,6 +20112,111 @@ def _rr_quick_add_item(gen):
 
 
 @_frag
+
+def _rr_line_req_ui(fac, gen, ln, qty):
+    """Under each received line: Budget category + the requisition this receipt goes to (with its Budget month). Returns (bcat, choice, bad)."""
+    sl = int(ln["sl"])
+    bmap = budget_line_map(fac)
+    cur = inv_budget_category(fac, sl=sl)
+    cats = list(bmap)
+    if cur and cur != _UNCAT and cur not in cats:
+        cats.append(cur)
+    PH = "— Budget category bachun —"
+    kb, kr = f"rr_bc_{gen}_{sl}", f"rr_rq_{gen}_{sl}"
+    if kb not in st.session_state or st.session_state[kb] not in [PH] + cats:
+        st.session_state[kb] = cur if cur in cats else PH
+    openl = _req_open_lines(fac, sl)
+    AUTO, NONE = "🔄 Auto (shobcheye purono open requisition age)", "🚫 Requisition nei / pore set korbo → Receive FIX tab"
+    ropts = {AUTO: "auto"}
+    for o in openl:
+        ropts[f"{o['req_no']} · Budget {o['bm']} · Req {o['req_date']} · pending {o['pend']:g}"] = int(o["id"])
+    ropts[NONE] = "none"
+    if st.session_state.get(kr) not in ropts:
+        st.session_state[kr] = AUTO
+    c1, c2 = st.columns([1.4, 2.6])
+    bc = c1.selectbox("💰 Budget category", [PH] + cats, key=kb)
+    pick = c2.selectbox("📑 Kon requisition-er under receive hocche?", list(ropts), key=kr)
+    choice = ropts[pick]
+    msg = ""
+    if qty > 0:
+        if choice == "none":
+            msg = f"⚠ {qty:g} qty 'Receive FIX' tab-e jabe - Store officer pore requisition number set korbe."
+        elif choice == "auto":
+            left, parts = qty, []
+            for o in openl:
+                if left <= 1e-9:
+                    break
+                t = min(left, o["pend"])
+                parts.append(f"{o['req_no']} (Budget {o['bm']}) +{t:g}")
+                left -= t
+            msg = ("✅ Receive hobe: " + ", ".join(parts)) if parts else ""
+            if left > 1e-9:
+                msg += (" · " if parts else "") + f"⚠ {left:g} qty-r kono open requisition nei → Receive FIX tab-e jabe"
+        else:
+            o = next((x for x in openl if x["id"] == choice), None)
+            if o:
+                t = min(qty, o["pend"])
+                msg = f"✅ {o['req_no']} (Budget {o['bm']}) te +{t:g}" + (f" · ⚠ {qty - t:g} qty Receive FIX-e jabe" if qty > o["pend"] + 1e-9 else "")
+    if msg:
+        st.caption(msg)
+    bad = bool(bmap) and bc == PH
+    if bad:
+        st.caption("⚠ Budget category bachai korun.")
+    return ("" if bc == PH else bc), choice, bad
+
+
+def _ri_receive_fix():
+    """Receipts that no requisition took: the store officer sets the requisition number here, so the tracking stays complete."""
+    _rcv_fix_ensure()
+    fac = FAC
+    st.markdown("##### 🧩 Receive FIX — Product receive hoyeche kintu requisition number nei: requisition number set korun")
+    fsql, fp = fw(fac, "f.")
+    rows = q(f"""SELECT f.* FROM receipt_req_fix f WHERE f.status='Open'
+                 AND (f.tx_id IS NULL OR EXISTS (SELECT 1 FROM transactions t WHERE t.id=f.tx_id)){fsql} ORDER BY f.id""", fp)
+    m1, m2 = st.columns(2)
+    m1.metric("Requisition number baki (line)", len(rows))
+    m2.metric("Total qty", f"{sum(float(r['remaining_qty'] or 0) for r in rows):,.0f}")
+    if not rows:
+        st.success("Sob receive-er requisition number set kora ache.")
+    else:
+        df = pd.DataFrame([{"ID": r["id"], "Date": r["rec_date"], "Challan": r["challan_no"], "Supplier": r["supplier_name"], "Item": r["item_name"],
+                            "Size": r["size"], "Qty baki": float(r["remaining_qty"] or 0), "Budget category": r["budget_category"] or "-",
+                            "Karon": r["reason"], "Age (days)": age_days(r["rec_date"])} for r in rows])
+        st.dataframe(df, hide_index=True, use_container_width=True, height=min(80 + 35 * len(df), 380))
+        by_id = {int(r["id"]): r for r in rows}
+        pick = st.selectbox("Kon receive-er requisition set korben?", list(by_id), key="rcvfix_pick",
+                            format_func=lambda i: f"#{i} · {by_id[i]['item_name']} [{by_id[i]['size'] or '-'}] · {float(by_id[i]['remaining_qty']):g} qty · Challan {by_id[i]['challan_no'] or '-'}")
+        f = by_id[pick]
+        openl = _req_open_lines(fac, int(f["sl_no"]), fresh=True)
+        if not openl:
+            st.info("Ei item-er kono open requisition ekhono nei. Requisition tab-e requisition import korun, tarpor ekhane asun - requisition list-e dekha jabe.")
+        else:
+            ropts = {f"{o['req_no']} · Budget {o['bm']} · Req {o['req_date']} · pending {o['pend']:g}": o for o in openl}
+            lab = st.selectbox("📑 Requisition number", list(ropts), key=f"rcvfix_req_{pick}")
+            o = ropts[lab]
+            take = st.number_input("Koto qty ei requisition-e dhorben?", min_value=0.0, value=float(min(float(f["remaining_qty"]), o["pend"])),
+                                   step=1.0, format="%g", key=f"rcvfix_qty_{pick}")
+            note = st.text_input("Note (optional)", key=f"rcvfix_note_{pick}")
+            if st.button("✅ Requisition number set korun", type="primary", key=f"rcvfix_go_{pick}") and guard():
+                got = rcv_fix_apply(pick, o["id"], take, note)
+                if got:
+                    done(f"✅ {f['item_name']}: {got:g} qty Req {o['req_no']} (Budget {o['bm']})-e set hoyeche - tracking update.")
+        if st.session_state.get("role") == "Store Manager":
+            with st.expander("🗑 Requisition lagbe na (direct purchase / purber) - Close korun"):
+                sel = st.multiselect("Line bachun", list(by_id), key="rcvfix_close_sel",
+                                     format_func=lambda i: f"#{i} · {by_id[i]['item_name']} · {float(by_id[i]['remaining_qty']):g}")
+                why = st.text_input("Karon (bad-dhomulok)", key="rcvfix_close_why")
+                if st.button("Close korun", key="rcvfix_close_btn", disabled=not sel) and guard():
+                    if rcv_fix_close(sel, why):
+                        done(f"{len(sel)} line close kora hoyeche.")
+    hist = q(f"""SELECT f.rec_date, f.challan_no, f.item_name, f.qty, f.status, f.fixed_by, f.fixed_at, f.fixed_note FROM receipt_req_fix f
+                 WHERE f.status<>'Open'{fsql} ORDER BY f.id DESC LIMIT 40""", fp)
+    if hist:
+        st.markdown("**✔ Shesh fix kora line**")
+        st.dataframe(pd.DataFrame(hist).rename(columns={"rec_date": "Date", "challan_no": "Challan", "item_name": "Item", "qty": "Qty", "status": "Status",
+                                                        "fixed_by": "By", "fixed_at": "At", "fixed_note": "Note"}), hide_index=True, use_container_width=True)
+
+
 def _rr_form():
     fac = FAC
     gen = st.session_state.get("rr_gen", 0)
@@ -20036,7 +20324,7 @@ def _rr_form():
         for col, t in zip(h, ["#", "আইটেম", "ERP Code", "স্টক", "Unit (বদলানো যায়)", "রিসিভ পরিমাণ", "Rate (৳)", "অবস্থা", ""]):
             col.markdown(f'<div class="pv-th">{t}</div>', unsafe_allow_html=True)
         remove, qtys, rates, bad = None, [], [], False
-        xfers = []
+        xfers, bcats, rqs = [], [], []
         uoms = get_uoms()
         _pks, packs = _pk_states(fac, [x["sl"] for x in lines]), []
         can_write_ui = bool(st.session_state.get("user")) and st.session_state.get("role") not in READ_ONLY_ROLES
@@ -20079,6 +20367,10 @@ def _rr_form():
                                      float(q_), has_pack=bool(_pk), compact=True)
             xfers.append(_xq)
             bad = bad or _xbad
+            _bcx, _rqx, _bcbad = _rr_line_req_ui(fac, gen, ln, float(q_))      # Budget category + requisition of this receipt
+            bcats.append(_bcx)
+            rqs.append(_rqx)
+            bad = bad or _bcbad
     if remove is not None:
         lines.pop(remove)
         st.session_state["rr_lines"] = lines
@@ -20103,11 +20395,12 @@ def _rr_form():
         elif not challan:
             st.error("Challan No. likhun - eta bad-dhomulok.")
         elif bad:
-            st.error("তালিকায় সমস্যা আছে (পরিমাণ ০ বা Pack/Pcs প্রশ্নের উত্তর বাকি) — ঠিক করে আবার চেষ্টা করুন।")
+            st.error("তালিকায় সমস্যা আছে (পরিমাণ ০, Budget category বাছা হয়নি বা Pack/Pcs প্রশ্নের উত্তর বাকি) — ঠিক করে আবার চেষ্টা করুন।")
         elif not confirm_existing:
             st.error("এই challan আগে রিসিভ হয়েছে — নিশ্চিত করার টিক দিন।")
         elif guard():
-            n = save_supplier_receipt(fac, [{"sl": ln["sl"], "qty": q_, "rate": rt_, "pack": pk_, "xfer": xf_} for ln, q_, rt_, pk_, xf_ in zip(lines, qtys, rates, packs, xfers)],
+            n = save_supplier_receipt(fac, [{"sl": ln["sl"], "qty": q_, "rate": rt_, "pack": pk_, "xfer": xf_, "bcat": bc_, "req": rq_}
+                                       for ln, q_, rt_, pk_, xf_, bc_, rq_ in zip(lines, qtys, rates, packs, xfers, bcats, rqs)],
                                       tx_date, supplier, challan, notes.strip(), po_pending, rate_mode)
             if n:
                 who = st.session_state.get("user", "")
@@ -39450,6 +39743,9 @@ def _pur_budget_control(unit):
     cur = pd.Timestamp(today).to_period("M")
     months = [cur + k for k in (2, 1, 0)] + [cur - i for i in range(1, 18)]
     st.markdown("#### 🏆 Budget Control (Premium) · Budget line vs Requisition → Audit → PO → Store receive")
+    _nfx = _rcv_fix_open_count()
+    if _nfx:
+        st.warning(f"🧩 {_nfx} receive line-er requisition number ekhono set hoyni (Requisition Issue → Receive FIX). Set na hole requisition-wise received sathik dekhabe na.")
     m = st.selectbox("📅 Budget month", months, index=2, format_func=lambda x: x.strftime("%B %Y") + ("  (running)" if x == cur else ""), key="pbc_m")
     d1, d2 = m.start_time.date(), m.end_time.date()
     df, lines, carry, no_cat, no_rate = _pur_bc_data(unit, d1, d2)
