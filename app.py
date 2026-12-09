@@ -840,6 +840,10 @@ st.markdown("""<style>
 
 DATE_FMT = "%d-%b-%Y"
 ISSUE_TYPES = ("Issued", "Internal Issue")
+# Dashboard "Low stock · to buy": a zero-stock item is listed only when it is really used
+LOW_ACTIVE_DAYS = 180        # look-back window for usage
+LOW_ACTIVE_MIN_ISSUES = 2    # issue lines inside the window to count as a regular item
+LOW_ACTIVE_RECENT = 60       # ... or at least one issue in the last N days
 RECEIPT_TYPES = ("Supplier. Rec", "Internal Rec", "Stock Adjustment (+)")
 ADJ_OUT = "Stock Adjustment (-)"
 # Software go-live: the first month with real data. Reports never compare with / average over months before this.
@@ -1523,7 +1527,7 @@ def ensure_req_tracker_schema():
             for col, typ in (("size", "TEXT DEFAULT ''"), ("uom", "TEXT DEFAULT ''"), ("sourcing_manager", "TEXT DEFAULT ''"),
                              ("handover_date", "TEXT"), ("handover_by", "TEXT DEFAULT ''"), ("supplier_name", "TEXT DEFAULT ''"),
                              ("order_date", "TEXT"), ("order_note", "TEXT DEFAULT ''"),
-                             ("budget_category", "TEXT DEFAULT ''")):
+                             ("budget_category", "TEXT DEFAULT ''"), ("budget_month", "TEXT DEFAULT ''")):
                 cur.execute(f"ALTER TABLE requisition_tracking ADD COLUMN IF NOT EXISTS {col} {typ}")
         conn.commit()
     except Exception:
@@ -3365,13 +3369,59 @@ def _dash_extras(period):
                         FROM inventory
                         WHERE ((COALESCE(min_stock,0)>0 AND COALESCE(current_stock,0)<=COALESCE(min_stock,0))
                                OR (COALESCE(min_stock,0)<=0 AND COALESCE(current_stock,0)<=0)){FSQL}""", FP)
+        out["low_hidden"] = 0
+        out["low_all"] = pd.DataFrame()
         if not low.empty:
             for c in ("stock", "min_stock", "moq", "price"):
                 low[c] = pd.to_numeric(low[c], errors="coerce").fillna(0.0)
-            low["buy"] = low.apply(lambda r: max(r["min_stock"] - r["stock"], r["moq"]) if r["min_stock"] > 0 else float("nan"), axis=1)
+            # ---- Usage check: an item is "regular / in use" when it was issued at least LOW_ACTIVE_MIN_ISSUES times in the
+            # ---- last LOW_ACTIVE_DAYS days (or once in the last LOW_ACTIVE_RECENT days). Zero-stock items that were never / rarely
+            # ---- used (e.g. everything copied from the office software) no longer flood the buy list. Items with a minimum set stay.
+            low["used_qty"], low["issue_n"], low["last_issue"] = 0.0, 0, ""
+            low["active"] = True
+            try:
+                tsql, tp = fw(FAC, "t.")
+                ph = ",".join(["%s"] * len(ISSUE_TYPES))
+                ac = qdf_c(f"""SELECT t.factory_name, t.sl_no, t.date, COUNT(*) AS n, COALESCE(SUM(ABS(COALESCE(t.qty,0))),0) AS q
+                               FROM transactions t WHERE t.trans_type IN ({ph}){tsql}
+                               GROUP BY t.factory_name, t.sl_no, t.date""", list(ISSUE_TYPES) + list(tp))
+                cut = datetime.combine(today_d, datetime.min.time()) - timedelta(days=LOW_ACTIVE_DAYS)
+                cut_recent = datetime.combine(today_d, datetime.min.time()) - timedelta(days=LOW_ACTIVE_RECENT)
+                stat = {}
+                if not ac.empty:
+                    _pd_cache = {}
+                    for fn_, sl_, ds_, n_, q_ in ac[["factory_name", "sl_no", "date", "n", "q"]].itertuples(index=False):
+                        if ds_ not in _pd_cache:
+                            _pd_cache[ds_] = parse_date(ds_)
+                        d_ = _pd_cache[ds_]
+                        if d_ is None or d_ < cut:
+                            continue
+                        s_ = stat.setdefault((fn_, int(sl_)), [0, 0.0, None, 0])
+                        s_[0] += int(n_)
+                        s_[1] += float(q_ or 0)
+                        s_[2] = d_ if (s_[2] is None or d_ > s_[2]) else s_[2]
+                        if d_ >= cut_recent:
+                            s_[3] += int(n_)
+                keys = list(zip(low["factory_name"], pd.to_numeric(low["sl_no"], errors="coerce").fillna(-1).astype(int)))
+                low["issue_n"] = [stat.get(k, [0])[0] for k in keys]
+                low["used_qty"] = [stat.get(k, [0, 0.0])[1] for k in keys]
+                low["last_issue"] = [(stat[k][2].strftime("%d-%b-%Y") if k in stat and stat[k][2] else "") for k in keys]
+                recent_n = [stat.get(k, [0, 0.0, None, 0])[3] for k in keys]
+                low["active"] = [(n >= LOW_ACTIVE_MIN_ISSUES) or (rn >= 1) for n, rn in zip(low["issue_n"], recent_n)]
+            except Exception:
+                low["active"] = True      # usage could not be read: behave as before instead of hiding anything
+            low["has_min"] = low["min_stock"] > 0
+            low["avg_month"] = low["used_qty"] / (LOW_ACTIVE_DAYS / 30.0)
+            low["buy"] = low.apply(
+                lambda r: max(r["min_stock"] - r["stock"], r["moq"]) if r["min_stock"] > 0
+                else (max(math.ceil(r["avg_month"]), r["moq"]) if r["active"] else float("nan")), axis=1)
             low["cost"] = low["buy"] * low["price"]
             low["out"] = low["stock"] <= 0
             low = low.sort_values(["out", "cost"], ascending=[False, False], na_position="last")
+            keep = low["has_min"] | low["active"]
+            out["low_all"] = low
+            out["low_hidden"] = int((~keep).sum())
+            low = low[keep]
         out["low"] = low
     except Exception:
         pass
@@ -3682,7 +3732,7 @@ def _tab_dashboard_body():
     st.markdown('<div class="dbx-grid">'
                 + _dbx_card("🚪", "Gate pass received", _dbx_tk(gate_val), f"{gate_n:,} gate pass · {gate_lines:,} item line(s) · {html_lib.escape(str(period))}", "teal", f"৳ {gate_val:,.2f}")
                 + _dbx_card("🗂", "Bills on hold in store", _dbx_tk(hold_val), f"{hold_n:,} bill(s)" + (f" · oldest {hold_old} day(s)" if hold_n else " · nothing on hold"), "amber" if hold_n else "green", f"৳ {hold_val:,.2f}")
-                + _dbx_card("🔻", "Low stock · to buy", f"{low_n:,} item(s)", f"{low_out:,} out / negative · est. buy {_dbx_tk(low_cost)}" + (f" · {low_nomin:,} have no minimum set" if low_nomin else ""), "red" if low_out else ("amber" if low_n else "green"), f"৳ {low_cost:,.2f}")
+                + _dbx_card("🔻", "Low stock · to buy", f"{low_n:,} item(s)", f"{low_out:,} out / negative · est. buy {_dbx_tk(low_cost)}" + (f" · {low_nomin:,} in regular use, no minimum set" if low_nomin else "") + (f" · {int(ex.get('low_hidden', 0)):,} unused zero-stock item(s) hidden" if ex.get("low_hidden") else ""), "red" if low_out else ("amber" if low_n else "green"), f"৳ {low_cost:,.2f}")
                 + _dbx_card("📦", "Stock value", _dbx_tk(ex["inv_value"]), f"{ex['inv_items']:,} inventory item(s)", "slate", f"৳ {ex['inv_value']:,.2f}")
                 + '</div>', unsafe_allow_html=True)
 
@@ -3723,15 +3773,22 @@ def _tab_dashboard_body():
         ["🔻 Low stock · buy list", "⚖️ ERP vs Physical", "🗂 Hold bills", "🚪 Gate pass", "📈 Trend & budget", "🧾 Recent activity"])
 
     with d_low:
-        if low.empty:
-            st.success("No item is at or below its minimum stock. Nothing to buy right now.")
+        _show_all_low = False
+        if int(ex.get("low_hidden", 0)):
+            _show_all_low = st.checkbox(f"Show the {int(ex['low_hidden']):,} zero-stock item(s) that were never / rarely issued too",
+                                        key="dash_low_showall")
+        _low_view = ex["low_all"] if (_show_all_low and not ex["low_all"].empty) else low
+        if _low_view.empty:
+            st.success("No regularly used item is at or below its minimum stock. Nothing to buy right now.")
         else:
-            st.caption("Items at or below the minimum stock (or at zero / negative when no minimum is set). "
-                       "Suggested buy = minimum − stock, or the MOQ if that is larger. Set a minimum in Global Inventory to get a buy quantity.")
-            lv = low.copy()
+            st.caption(f"Only items in regular use are listed: below their minimum stock, or at zero / negative and issued at least {LOW_ACTIVE_MIN_ISSUES} times "
+                       f"in the last {LOW_ACTIVE_DAYS} days (or once in the last {LOW_ACTIVE_RECENT} days). "
+                       "Suggested buy = minimum − stock (or MOQ if larger); with no minimum set it is the average monthly issue. "
+                       "Set a minimum in Global Inventory for an exact buy quantity.")
+            lv = _low_view.copy()
             lv["Status"] = lv["out"].map(lambda x: "🔴 Out / negative" if x else "🟠 Below minimum")
             show_cols = {"Status": "Status", "item_name": "Item", "size": "Size", "unit": "UOM", "stock": "Stock", "min_stock": "Minimum",
-                         "buy": "Suggested buy", "price": "Rate (৳)", "cost": "Est. cost (৳)", "supplier": "Preferred supplier"}
+                         "issue_n": "Issues (6 mo)", "last_issue": "Last issued", "buy": "Suggested buy", "price": "Rate (৳)", "cost": "Est. cost (৳)", "supplier": "Preferred supplier"}
             if ex["cons"]:
                 show_cols = {"factory_name": "Unit", **show_cols}
             lv = lv[list(show_cols)].rename(columns=show_cols)
@@ -8851,6 +8908,36 @@ def inv_budget_category(fac, sl=None, code=""):
     return _clean(r[0]["c"]) if r else ""
 
 
+def _req_bm_ddl():
+    ensure_req_tracker_schema()
+    _bump_data_version()
+
+
+def _req_bm_ensure():
+    """requisition_tracking.budget_month ('YYYY-MM') = the month whose budget this requisition is counted in (additive column)."""
+    try:
+        run_once_per_process("req_budget_month_col", _req_bm_ddl)
+    except Exception:
+        pass
+
+
+def _req_bm_date(bm, req_date):
+    """First day of the budget month of a requisition line: the chosen budget_month, else the month of the requisition date."""
+    t = str(bm or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}", t):
+        try:
+            return date(int(t[:4]), int(t[5:7]), 1)
+        except ValueError:
+            pass
+    d = _pur_date(req_date)
+    return d.replace(day=1) if d else None
+
+
+def _bm_add(d, n):
+    y, m = d.year + (d.month - 1 + n) // 12, (d.month - 1 + n) % 12 + 1
+    return date(y, m, 1)
+
+
 @tx
 def import_requisition(fac, rows, create_items):
     new_items = 0
@@ -8884,10 +8971,10 @@ def import_requisition(fac, rows, create_items):
         else:
             code = p["code"]
         run("""INSERT INTO requisition_tracking (factory_name, req_no, department, req_date, item_name, req_qty,
-               audit_approved_qty, actual_received_qty, status, po_delay_days, prod_id, size, uom, budget_category)
-               VALUES (%s,%s,%s,%s,%s,%s,0,0,'Req Created - Audit Pending',0,%s,%s,%s,%s)""",
+               audit_approved_qty, actual_received_qty, status, po_delay_days, prod_id, size, uom, budget_category, budget_month)
+               VALUES (%s,%s,%s,%s,%s,%s,0,0,'Req Created - Audit Pending',0,%s,%s,%s,%s,%s)""",
             (fac, p["req_no"], p["dept"], p["date"], p["item"], p["qty"], code,
-             (p.get("size") or "").strip(), (p.get("uom") or "").strip(), bcat))
+             (p.get("size") or "").strip(), (p.get("uom") or "").strip(), bcat, (p.get("budget_month") or "").strip()))
     audit("IMPORT_REQUISITION", f"Imported {len(rows)} line(s) into {fac}, new items {new_items}")
     return new_items
 
@@ -9311,7 +9398,31 @@ def req_import_view():
     st.caption(f"Lines to import: {len(ok_rows)} | Skipped/already: {len(parsed) - len(ok_rows)}"
                + (f" | New inventory items: {len(_new_names)}" if _new_names else ""))
     st.dataframe(pd.DataFrame(parsed).drop(columns=["cat_hint"], errors="ignore"), hide_index=True, use_container_width=True)
-    if st.button("✅ Import requisition", type="primary", disabled=not (ok_rows and sim_ack and bc_ok), key="req_import_btn"):
+    # ---- Budget month: a requisition made on 15-Nov for December must count in December's budget, not November's ----
+    bm_ok, _bm_val = True, ""
+    if ok_rows:
+        _req_bm_ensure()
+        _bm_run = local_now().date().replace(day=1)
+        _bm_choices = {"⚠ — মাস বাছাই করুন (select) —": None,
+                       f"📅 Running month · {_bm_run:%B %Y}": _bm_run.strftime("%Y-%m"),
+                       f"➡ Next month · {_bm_add(_bm_run, 1):%B %Y}": _bm_add(_bm_run, 1).strftime("%Y-%m"),
+                       f"⬅ Previous month · {_bm_add(_bm_run, -1):%B %Y}": _bm_add(_bm_run, -1).strftime("%Y-%m"),
+                       "📄 Requisition date-er nijer month (file-er date onujayi)": ""}
+        _bm_pick = st.selectbox("📆 Ei requisition kon mase-r Budget-e dhora hobe? (December-er jonno hole December bachun)",
+                                list(_bm_choices), key="req_budget_month",
+                                help="Requisition date November hole-o apni December bachle ta December-er Budget / Purchase Management-e dekhabe.")
+        _bm_val = _bm_choices[_bm_pick]
+        bm_ok = _bm_val is not None
+        if not bm_ok:
+            st.warning("Import korar age Budget month bachun - tahole requisition thik mase-r Budget-e dhora hobe.")
+        else:
+            _tm = _bm_val or None
+            _mm = sorted({(parse_date(p["date"]) or datetime.now()).strftime("%B %Y") for p in ok_rows})
+            _tgt = datetime.strptime(_bm_val, "%Y-%m").strftime("%B %Y") if _bm_val else "requisition date-er month"
+            st.info(f"Req date: {', '.join(_mm)}  →  Budget month: **{_tgt}**")
+    if st.button("✅ Import requisition", type="primary", disabled=not (ok_rows and sim_ack and bc_ok and bm_ok), key="req_import_btn"):
+        for _p in ok_rows:
+            _p["budget_month"] = _bm_val or ""
         n = import_requisition(FAC, ok_rows, create)
         if n is not None:
             _wr_after_import(FAC, ok_rows)
@@ -39092,14 +39203,15 @@ def _pur_tab_settings():
 
 # ---------------------------------------------------------------- the page
 # ---------------------------------------------------------------- Budget vs Requisition vs Purchase (read-only, monthly budget)
-def _pur_bud_data(unit, d1, d2, basis):
+def _pur_bud_data(unit, d1, d2, basis, carry_out=None):
     """(category summary, purchased lines, pending lines) for one month. basis: 'po' = PO/order amount, 'store' = store received value."""
     fac = None if unit == "All units" else unit
     w, p = (" AND factory_name=%s", (fac,)) if fac else ("", ())
     key = lambda s: " ".join(str(s or "").lower().split())
     f = lambda v: float(v or 0)
+    _req_bm_ensure()
     reqs = q_c(f"""SELECT id, factory_name, req_no, req_date, item_name, COALESCE(size,'') AS size, COALESCE(prod_id,'') AS prod_id,
-                   COALESCE(budget_category,'') AS bcat, req_qty, audit_approved_qty, actual_received_qty, received_date
+                   COALESCE(budget_category,'') AS bcat, COALESCE(budget_month,'') AS bm, req_qty, audit_approved_qty, actual_received_qty, received_date
                    FROM requisition_tracking WHERE 1=1{w}""", p)
     inv = q_c(f"SELECT factory_name, prod_id, item_name, COALESCE(size,'') AS size, category, unit_price FROM inventory WHERE 1=1{w}", p)
     by_code = {(i["factory_name"], key(i["prod_id"])): i for i in inv if not is_blank_code(i["prod_id"])}
@@ -39113,7 +39225,7 @@ def _pur_bud_data(unit, d1, d2, basis):
     tot, bought, pending = {}, [], []
     for b in q_c(f"SELECT factory_name, department_name, category_name, allocated_budget FROM category_budgets WHERE 1=1{w}", p):
         t = tot.setdefault((b["factory_name"], key(b["category_name"])), {"Unit": b["factory_name"], "Department": b["department_name"],
-                           "Category": b["category_name"], "Budget": 0.0, "Requested": 0.0, "Purchased": 0.0, "Pending": 0.0})
+                           "Category": b["category_name"], "Budget": 0.0, "Requested": 0.0, "Purchased": 0.0, "Pending": 0.0, "Carry Pending": 0.0})
         t["Budget"] += f(b["allocated_budget"])
     for r in reqs:
         it = by_code.get((r["factory_name"], key(r["prod_id"]))) or by_name.get((r["factory_name"], key(r["item_name"]), key(r["size"]))) or {}
@@ -39130,12 +39242,21 @@ def _pur_bud_data(unit, d1, d2, basis):
             done_qty = f(r["actual_received_qty"])
             buys = [(r["received_date"], done_qty, done_qty * (po_rate or rate), "Store received")] if done_qty > 0 else []
         buys = [x for x in buys if in_month(x[0])]
-        asked = in_month(r["req_date"])
-        if not buys and not asked:
+        _bmd = _req_bm_date(r["bm"], r["req_date"])          # the month this requisition is counted in (Budget month), not just its date
+        asked = _bmd is not None and d1 <= _bmd <= d2
+        carry_due = 0.0
+        if _bmd is not None and _bmd < d1 and not box.get("closed_at"):    # older requisition still not fully received -> carry-over
+            carry_due = max((f(r["audit_approved_qty"]) or f(r["req_qty"])) - done_qty, 0.0)
+        if not buys and not asked and carry_due <= 0:
             continue
         t = tot.setdefault((r["factory_name"], key(cat)), {"Unit": r["factory_name"], "Department": "-", "Category": cat,
-                           "Budget": 0.0, "Requested": 0.0, "Purchased": 0.0, "Pending": 0.0})
+                           "Budget": 0.0, "Requested": 0.0, "Purchased": 0.0, "Pending": 0.0, "Carry Pending": 0.0})
         base = {"Unit": r["factory_name"], "Category": t["Category"], "Req No": r["req_no"], "Item": r["item_name"], "Size": r["size"]}
+        if carry_due > 0:
+            t["Carry Pending"] += carry_due * rate
+            if carry_out is not None:
+                carry_out.append({**base, "ID": int(r["id"]), "Req Date": r["req_date"], "Budget Month": _bmd.strftime("%b-%Y"),
+                                  "Pending Qty": carry_due, "Rate": round(rate, 2), "Amount (৳)": round(carry_due * rate, 2)})
         for d, qty, amt, ref in buys:
             t["Purchased"] += amt
             bought.append({**base, "Date": d, "PO / Source": ref, "Qty": qty, "Amount (৳)": round(amt, 2)})
@@ -39166,7 +39287,11 @@ def _pur_budget_view(unit, full=True):
     m = c[0].selectbox("📅 Budget মাস", months, format_func=lambda x: x.strftime("%B %Y"), key=f"pbud_m_{int(full)}")
     basis = c[1].radio("Purchase হিসাব", ["po", "store"], horizontal=True, key=f"pbud_b_{int(full)}",
                        format_func=lambda x: "PO / Order amount" if x == "po" else "Store received value")
-    df, bought, pending = _pur_bud_data(unit, m.start_time.date(), m.end_time.date(), basis)
+    _carry = []
+    df, bought, pending = _pur_bud_data(unit, m.start_time.date(), m.end_time.date(), basis, carry_out=_carry)
+    if _carry:
+        st.warning(f"⏳ Ager mas-er {len(_carry):,} requisition line ekhono pending (value {_pur_money(sum(c['Amount (৳)'] for c in _carry))}). "
+                   "'🏆 Budget Control (Premium)' tab theke oigulo ei mase anun ba close korun.")
     if df.empty:
         st.info("এই unit / মাসে কোনো budget বা requisition নেই।")
         return
@@ -39205,6 +39330,196 @@ def _pur_budget_view(unit, full=True):
             st.caption("কোনো item নেই।")
         else:
             st.dataframe(part.sort_values("Amount (৳)", ascending=False), use_container_width=True, hide_index=True)
+
+
+
+# ---------------------------------------------------------------- Budget Control (Premium): budget line vs requisition -> audit -> PO -> store receive
+@tx
+def pur_bc_move_month(ids, ym):
+    if not _pur_can("po"):
+        st.error("Permission nei (Purchase Officer / Manager).")
+        return False
+    n = 0
+    for rid in ids:
+        old = q("SELECT COALESCE(budget_month,'') AS bm FROM requisition_tracking WHERE id=%s", (int(rid),))
+        run("UPDATE requisition_tracking SET budget_month=%s WHERE id=%s", (ym, int(rid)))
+        _pur_log("requisition_line", int(rid), "budget_month", old[0]["bm"] if old else "", ym)
+        n += 1
+    return n or None
+
+
+@tx
+def pur_bc_close_lines(ids, reason):
+    if not _pur_can("cancel"):
+        st.error("Line close korar permission nei (Purchase Manager / Head).")
+        return False
+    if not (reason or "").strip():
+        st.error("Karon likhun.")
+        return False
+    n = 0
+    for rid in ids:
+        run("""INSERT INTO pur_inbox (req_item_id, closed_by, closed_at, close_reason) VALUES (%s,%s,%s,%s)
+               ON CONFLICT (req_item_id) DO UPDATE SET closed_by=EXCLUDED.closed_by, closed_at=EXCLUDED.closed_at, close_reason=EXCLUDED.close_reason""",
+            (int(rid), _pur_user(), _pur_now(), reason.strip()))
+        _pur_log("requisition_line", int(rid), "closed", "", reason.strip())
+        n += 1
+    return n or None
+
+
+def _pur_bc_data(unit, d1, d2):
+    """Per Budget line for one budget month: Budget / Requisition submitted / Audit approved / Audit cut / Audit pending /
+    PO value / Store received / Pending receive / Store can still requisition. Also the line list and the older still-pending lines."""
+    _req_bm_ensure()
+    fac = None if unit == "All units" else unit
+    w, p = (" AND factory_name=%s", (fac,)) if fac else ("", ())
+    key = lambda s: " ".join(str(s or "").lower().split())
+    f = lambda v: float(v or 0)
+    reqs = q_c(f"""SELECT id, factory_name, req_no, department, req_date, item_name, COALESCE(size,'') AS size, COALESCE(prod_id,'') AS prod_id,
+                   COALESCE(budget_category,'') AS bcat, COALESCE(budget_month,'') AS bm, req_qty, audit_approved_qty, actual_received_qty
+                   FROM requisition_tracking WHERE 1=1{w}""", p)
+    inv = q_c(f"SELECT factory_name, prod_id, item_name, COALESCE(size,'') AS size, category, unit_price FROM inventory WHERE 1=1{w}", p)
+    by_code = {(i["factory_name"], key(i["prod_id"])): i for i in inv if not is_blank_code(i["prod_id"])}
+    by_name = {(i["factory_name"], key(i["item_name"]), key(i["size"])): i for i in inv}
+    ib = {x["req_item_id"]: x for x in q_c("SELECT req_item_id, est_unit_price, closed_at FROM pur_inbox")}
+    po = {}
+    for x in q_c("""SELECT l.req_item_id, l.ordered_qty, l.final_amount FROM pur_po_line l JOIN pur_po p ON p.id=l.po_id WHERE p.status<>'Cancelled'"""):
+        po.setdefault(x["req_item_id"], []).append(x)
+    num = ("Budget", "Submitted", "Audit Approved", "Audit Cut", "Audit Pending", "PO Value", "Store Received", "Pending Receive")
+    tot, lines, carry = {}, [], []
+    for b in q_c(f"SELECT factory_name, department_name, category_name, allocated_budget FROM category_budgets WHERE 1=1{w}", p):
+        t = tot.setdefault((b["factory_name"], key(b["category_name"])), {"Unit": b["factory_name"], "Department": b["department_name"],
+                           "Budget Line": b["category_name"], **{k: 0.0 for k in num}})
+        t["Budget"] += f(b["allocated_budget"])
+    no_cat = no_rate = 0
+    for r in reqs:
+        bd = _req_bm_date(r["bm"], r["req_date"])
+        if bd is None:
+            continue
+        it = by_code.get((r["factory_name"], key(r["prod_id"]))) or by_name.get((r["factory_name"], key(r["item_name"]), key(r["size"]))) or {}
+        has_cat = bool(str(r["bcat"] or it.get("category") or "").strip())
+        cat = str(r["bcat"] or it.get("category") or "").strip() or "(Budget line nei)"
+        pl, box = po.get(r["id"], []), ib.get(r["id"], {})
+        pq, pa = sum(f(x["ordered_qty"]) for x in pl), sum(f(x["final_amount"]) for x in pl)
+        po_rate = pa / pq if pq > 0 else 0.0
+        rate = f(box.get("est_unit_price")) or po_rate or f(it.get("unit_price"))
+        rq, aq, cq = f(r["req_qty"]), f(r["audit_approved_qty"]), f(r["actual_received_qty"])
+        closed = bool(box.get("closed_at"))
+        due_q = 0.0 if closed else max((aq or rq) - cq, 0.0)
+        if bd < d1 and due_q > 0:        # older requisition that is still not received
+            carry.append({"Select": False, "ID": int(r["id"]), "Unit": r["factory_name"], "Req No": r["req_no"], "Req Date": r["req_date"],
+                          "Budget Month": bd.strftime("%b-%Y"), "Item": r["item_name"], "Size": r["size"], "Approved Qty": aq, "Received Qty": cq,
+                          "Pending Qty": due_q, "Pending ৳": round(due_q * rate, 2), "Age (days)": _pur_days(r["req_date"])})
+            continue
+        if not (d1 <= bd <= d2):
+            continue
+        no_cat += 0 if has_cat else 1
+        no_rate += 0 if rate > 0 else 1
+        t = tot.setdefault((r["factory_name"], key(cat)), {"Unit": r["factory_name"], "Department": "-", "Budget Line": cat, **{k: 0.0 for k in num}})
+        req_v = rq * rate
+        t["Submitted"] += req_v
+        if aq > 0:
+            t["Audit Approved"] += aq * rate
+            t["Audit Cut"] += max(rq - aq, 0.0) * rate
+        elif not closed:
+            t["Audit Pending"] += req_v
+        t["PO Value"] += pa
+        rec_v = cq * (po_rate or rate)
+        t["Store Received"] += rec_v
+        pend_v = 0.0 if (closed or aq <= 0) else max(aq - cq, 0.0) * rate
+        t["Pending Receive"] += pend_v
+        lines.append({"Unit": r["factory_name"], "Budget Line": t["Budget Line"], "Req No": r["req_no"], "Req Date": r["req_date"], "Item": r["item_name"],
+                      "Size": r["size"], "Req Qty": rq, "Approved Qty": aq, "Ordered Qty": pq, "Received Qty": cq, "Rate": round(rate, 2),
+                      "Requisition ৳": round(req_v, 2), "Approved ৳": round(aq * rate, 2), "Received ৳": round(rec_v, 2), "Pending ৳": round(pend_v, 2)})
+    out = []
+    for t in tot.values():
+        bud = t["Budget"]
+        t["Store can requisition"] = max(bud - t["Submitted"], 0.0)
+        t["Over requisition"] = max(t["Submitted"] - bud, 0.0) if bud > 0 else 0.0
+        t["Budget left (after approved)"] = bud - t["Audit Approved"]
+        t["Used %"] = round(t["Submitted"] / bud * 100, 1) if bud > 0 else 0.0
+        t["Status"] = ("⚪ Budget nei" if bud <= 0 else
+                       "🔴 Requisition > Budget" if t["Submitted"] > bud else "🟠 Approved > Budget" if t["Audit Approved"] > bud else
+                       "🟡 80%+ requisition" if t["Submitted"] >= bud * 0.8 else "🟢 Safe")
+        out.append(t)
+    out.sort(key=lambda t: (-t["Over requisition"], -t["Used %"]))
+    return pd.DataFrame(out), pd.DataFrame(lines), pd.DataFrame(carry), no_cat, no_rate
+
+
+def _pur_budget_control(unit):
+    today = local_now().date().replace(day=1)
+    cur = pd.Timestamp(today).to_period("M")
+    months = [cur + k for k in (2, 1, 0)] + [cur - i for i in range(1, 18)]
+    st.markdown("#### 🏆 Budget Control (Premium) · Budget line vs Requisition → Audit → PO → Store receive")
+    m = st.selectbox("📅 Budget month", months, index=2, format_func=lambda x: x.strftime("%B %Y") + ("  (running)" if x == cur else ""), key="pbc_m")
+    d1, d2 = m.start_time.date(), m.end_time.date()
+    df, lines, carry, no_cat, no_rate = _pur_bc_data(unit, d1, d2)
+    if df.empty and carry.empty:
+        st.info("Ei unit / mase kono budget ba requisition nei.")
+        return
+    if not df.empty:
+        for u in [x for x in FACTORIES if x in set(df["Unit"])]:
+            d = df[df["Unit"] == u]
+            bud, sub, apr = float(d["Budget"].sum()), float(d["Submitted"].sum()), float(d["Audit Approved"].sum())
+            st.markdown(f"**🏭 {u} · {m.strftime('%B %Y')}**")
+            k = st.columns(4)
+            k[0].metric("Budget", _pur_money(bud))
+            k[1].metric("Requisition submitted", _pur_money(sub))
+            k[2].metric("Audit approved", _pur_money(apr), delta=f"cut {_pur_money(d['Audit Cut'].sum())}", delta_color="off")
+            k[3].metric("Store ar koto requisition korte parbe" if sub <= bud else "Requisition Budget-er upore", _pur_money(abs(bud - sub)))
+            k = st.columns(4)
+            k[0].metric("Audit pending", _pur_money(d["Audit Pending"].sum()))
+            k[1].metric("PO / Order value", _pur_money(d["PO Value"].sum()))
+            k[2].metric("Store received", _pur_money(d["Store Received"].sum()))
+            k[3].metric("Receive baki (approved)", _pur_money(d["Pending Receive"].sum()))
+            st.progress(min(sub / bud, 1.0) if bud > 0 else 0.0, text=f"Requisition = Budget-er {sub / bud * 100:.1f}%" if bud > 0 else "Budget set kora nei")
+        cols = ["Unit", "Department", "Budget Line", "Budget", "Submitted", "Audit Approved", "Audit Cut", "Audit Pending", "PO Value", "Store Received",
+                "Pending Receive", "Store can requisition", "Over requisition", "Used %", "Status"]
+        st.dataframe(df[cols].round(0), use_container_width=True, hide_index=True)
+        st.caption("Submitted = store-er requisition value · Audit Approved = audit je qty approve korlo × rate · Audit Cut = audit ja kete dilo · "
+                   "Store can requisition = Budget − Submitted. Rate = Purchase est. rate, na hole PO rate, na hole Inventory rate.")
+        export_buttons(df[cols].round(2), f"budget_control_{m}", f"Budget Control - {m.strftime('%B %Y')}")
+        r1, r2 = st.columns(2)
+        r1.metric("Report accuracy: Budget line chhara line", int(no_cat))
+        r2.metric("Report accuracy: Rate chhara line", int(no_rate))
+        if no_cat or no_rate:
+            st.caption("⚠ Budget line / rate na thakle oi line-er taka report-e ঠিক ashbe na - Requisition tab-e Budget category din ar Inventory / Purchase est. rate din.")
+    if not lines.empty:
+        st.markdown("#### 🔍 Budget line-wise requisition detail")
+        opts = list(df.index)
+        i = st.selectbox("Budget line", opts, key="pbc_cat",
+                         format_func=lambda i: f"{df.at[i, 'Status']} · {df.at[i, 'Budget Line']} · {df.at[i, 'Unit']}")
+        part = lines[(lines["Unit"] == df.at[i, "Unit"]) & (lines["Budget Line"] == df.at[i, "Budget Line"])]
+        if part.empty:
+            st.caption("Ei budget line-e ei mase kono requisition nei.")
+        else:
+            st.dataframe(part.sort_values("Requisition ৳", ascending=False), use_container_width=True, hide_index=True)
+
+    # ---- Older requisitions still pending: carry them into this month's budget or close them ----
+    st.markdown(f"#### 🧹 Ager mas-er Pending requisition ({m.strftime('%B %Y')}-er age theke ja receive hoyni)")
+    if carry.empty:
+        st.success("Ager mas-er kono pending requisition nei.")
+        return
+    st.caption(f"{len(carry):,} line · Pending value {_pur_money(carry['Pending ৳'].sum())}. Ager line gulo ekhane theke "
+               f"**{m.strftime('%B %Y')}-er budget-e anun** (aro kono purchase hobe) ba **Close korun** (ar dorkar nei) - tahole {m.strftime('%B %Y')} theke report sathik hobe.")
+    carry = carry.sort_values("Pending ৳", ascending=False).head(600).reset_index(drop=True)
+    sel_all = st.checkbox("Sob line select", key=f"pbc_all_{m}")
+    carry["Select"] = bool(sel_all)
+    ed = st.data_editor(carry, hide_index=True, use_container_width=True, key=f"pbc_ed_{m}_{int(sel_all)}",
+                        disabled=[c for c in carry.columns if c != "Select"],
+                        column_config={"Select": st.column_config.CheckboxColumn("✔"), "Pending ৳": st.column_config.NumberColumn(format="%.0f")},
+                        height=min(80 + 35 * len(carry), 460))
+    ids = [int(x) for x in ed.loc[ed["Select"], "ID"].tolist()]
+    st.caption(f"Select kora line: {len(ids)}")
+    b1, b2 = st.columns(2)
+    if b1.button(f"➡ {m.strftime('%B %Y')}-er budget-e anun", disabled=not ids, key="pbc_move", type="primary"):
+        n = pur_bc_move_month(ids, m.strftime("%Y-%m"))
+        if n:
+            done(f"{len(ids)} line {m.strftime('%B %Y')}-er budget month-e ana hoyeche.")
+    reason = b2.text_input("Close-er karon (jemon: purber requisition - ar dorkar nei)", key="pbc_reason")
+    if b2.button("🗑 Select kora line Close korun", disabled=not ids, key="pbc_close"):
+        n = pur_bc_close_lines(ids, reason)
+        if n:
+            done(f"{len(ids)} line close kora hoyeche.")
 
 
 # ---------------------------------------------------------------- Manager Desk: without-PO tracking, supplier bill/payment, store hold
@@ -39447,9 +39762,11 @@ def tab_purchase():
         labels = ["📊 Dashboard", "📥 Requisition Inbox", "🔎 Purchase Tracking", "🧾 Purchase Orders", "🏢 Suppliers", "⚖ Quotations", "✅ Approvals", "📦 Material Receiving"]
         if role == "Store Manager" or _pur_can("flow"):
             labels.append("⚙ Settings")
-        labels += ["💰 Budget Status", "🧭 Manager Desk"]
+        labels += ["💰 Budget Status", "🧭 Manager Desk", "🏆 Budget Control (Premium)"]
         sec = lazy_tab_select(labels, "lz_pur")
-        if labels[sec] == "🧭 Manager Desk":
+        if labels[sec] == "🏆 Budget Control (Premium)":
+            _pur_budget_control(unit)
+        elif labels[sec] == "🧭 Manager Desk":
             _pur_desk(unit)
         elif labels[sec] == "💰 Budget Status":
             _pur_budget_view(unit)
@@ -39479,7 +39796,7 @@ def tab_purchase():
 
 
 _RO_TX_ALLOW = tuple(_RO_TX_ALLOW) + _PUR_TX         # Purchase / Factory User roles may run ONLY these purchase writes (each one checks its own permission)
-_RO_TX_ALLOW += ("pur_bill_ddl", "pur_add_bill", "pur_add_payment", "pur_edit_rows", "pur_fix_order")
+_RO_TX_ALLOW += ("pur_bill_ddl", "pur_add_bill", "pur_add_payment", "pur_edit_rows", "pur_fix_order", "pur_bc_move_month", "pur_bc_close_lines")
 
 
 # ---- Sidebar navigation: expandable grouped links (active group shows its pages). UI only: every choice writes the same NAV_KEY route
