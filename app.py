@@ -4243,6 +4243,13 @@ def _receipt_core(fac, user, item, qty, ttype, day, notes, date_s, time_s, suppl
         _txid = int(_lt[0]["id"]) if _lt else None
         if req_choice == "none":                       # the officer says: no requisition for this one (set it later in Receive FIX)
             _got = []
+        elif isinstance(req_choice, dict) and _txid:   # manual split, never above the received qty
+            _got, _room = [], float(_rq)
+            for _rid, _v in req_choice.items():
+                _one = _req_alloc_to(fac, _rid, min(float(_v), _room), date_s, _txid, _clean(bcat))
+                if _one:
+                    _got.append(_one)
+                    _room -= _one[1]
         elif isinstance(req_choice, int) and _txid:     # the officer picked ONE requisition line
             _one = _req_alloc_to(fac, req_choice, _rq, date_s, _txid, _clean(bcat))
             _got = [_one] if _one else []
@@ -20111,8 +20118,30 @@ def _rr_quick_add_item(gen):
                          else f"New item added: {qa_name.strip()} [{qa_size.strip() or 'no size'}] · ERP Code {res[2]} - ekhon Quantity din.")
 
 
-@_frag
+def _req_suggest_lines(fac, sl, skip, min_score=0.5):
+    """Pending requisition lines whose name is at least 50% similar (suggestion only, never auto-received)."""
+    x = q_c("SELECT item_name, COALESCE(size,'') AS size FROM inventory WHERE factory_name=%s AND sl_no=%s", (fac, int(sl)))
+    if not x:
+        return []
+    name, size = x[0]["item_name"], _req_size_key(x[0]["size"])
+    out = []
+    for r in q_c("""SELECT id, req_no, req_date, item_name, COALESCE(size,'') AS size, COALESCE(budget_month,'') AS bm,
+                        COALESCE(NULLIF(audit_approved_qty,0), req_qty, 0) - COALESCE(actual_received_qty,0) AS pend
+                    FROM requisition_tracking WHERE factory_name=%s
+                    AND COALESCE(NULLIF(audit_approved_qty,0), req_qty, 0) > COALESCE(actual_received_qty,0)""", (fac,)):
+        rs = _req_size_key(r["size"])
+        if int(r["id"]) in skip or (size and rs and size != rs):
+            continue
+        sc = _name_match_score(name, r["item_name"])
+        if sc >= min_score:
+            bd = _req_bm_date(r["bm"], r["req_date"])
+            out.append({"id": int(r["id"]), "req_no": r["req_no"], "req_date": r["req_date"], "bm": bd.strftime("%b-%Y") if bd else "-",
+                        "pend": float(r["pend"]), "score": sc, "name": r["item_name"], "size": r["size"]})
+    out.sort(key=lambda o: (-o["score"], o["id"]))
+    return out[:8]
 
+
+@_frag
 def _rr_line_req_ui(fac, gen, ln, qty):
     """Under each received line: Budget category + the requisition this receipt goes to (with its Budget month). Returns (bcat, choice, bad)."""
     sl = int(ln["sl"])
@@ -20130,6 +20159,14 @@ def _rr_line_req_ui(fac, gen, ln, qty):
     ropts = {AUTO: "auto"}
     for o in openl:
         ropts[f"{o['req_no']} · Budget {o['bm']} · Req {o['req_date']} · pending {o['pend']:g}"] = int(o["id"])
+    sugg = _req_suggest_lines(fac, sl, {o["id"] for o in openl})
+    for o in sugg:
+        ropts[f"💡 {o['score']:.0%} · {o['req_no']} · {o['name']} {o['size']} · Budget {o['bm']} · pending {o['pend']:g}"] = o["id"]
+    if sugg and not openl:
+        st.info("💡 Mil-ala requisition paoa geche — niche list theke nije bachai korun (auto receive hobe na).")
+    SPLIT = "✂ Manual split (ekadhik requisition)"
+    if openl or sugg:
+        ropts[SPLIT] = "split"
     ropts[NONE] = "none"
     if st.session_state.get(kr) not in ropts:
         st.session_state[kr] = AUTO
@@ -20137,8 +20174,14 @@ def _rr_line_req_ui(fac, gen, ln, qty):
     bc = c1.selectbox("💰 Budget category", [PH] + cats, key=kb)
     pick = c2.selectbox("📑 Kon requisition-er under receive hocche?", list(ropts), key=kr)
     choice = ropts[pick]
-    msg = ""
-    if qty > 0:
+    msg, over = "", False
+    if choice == "split":
+        choice = {o["id"]: st.number_input(f"{o['req_no']} · Budget {o['bm']} · pending {o['pend']:g}", 0.0, float(o["pend"]),
+                                           key=f"{kr}_s{o['id']}") for o in openl + sugg}
+        got = sum(choice.values())
+        over = got > qty + 1e-9
+        msg = f"Allocated {got:g} / {qty:g}" + (" · ⚠ receive qty-r beshi!" if over else f" · {qty - got:g} qty Receive FIX-e jabe")
+    elif qty > 0:
         if choice == "none":
             msg = f"⚠ {qty:g} qty 'Receive FIX' tab-e jabe - Store officer pore requisition number set korbe."
         elif choice == "auto":
@@ -20153,7 +20196,7 @@ def _rr_line_req_ui(fac, gen, ln, qty):
             if left > 1e-9:
                 msg += (" · " if parts else "") + f"⚠ {left:g} qty-r kono open requisition nei → Receive FIX tab-e jabe"
         else:
-            o = next((x for x in openl if x["id"] == choice), None)
+            o = next((x for x in openl + sugg if x["id"] == choice), None)
             if o:
                 t = min(qty, o["pend"])
                 msg = f"✅ {o['req_no']} (Budget {o['bm']}) te +{t:g}" + (f" · ⚠ {qty - t:g} qty Receive FIX-e jabe" if qty > o["pend"] + 1e-9 else "")
@@ -20162,7 +20205,71 @@ def _rr_line_req_ui(fac, gen, ln, qty):
     bad = bool(bmap) and bc == PH
     if bad:
         st.caption("⚠ Budget category bachai korun.")
-    return ("" if bc == PH else bc), choice, bad
+    return ("" if bc == PH else bc), choice, bad or over
+
+
+@tx
+def rcv_relink(fac, tx_id, alloc, reason):
+    """Move an old receipt's requisition allocation. Stock and the transaction itself are not touched."""
+    if st.session_state.get("role") != "Store Manager" or not (reason or "").strip():
+        st.error("Store Manager login ebong karon lagbe.")
+        return False
+    t = q("SELECT * FROM transactions WHERE id=%s AND factory_name=%s AND trans_type='Supplier. Rec' FOR UPDATE", (int(tx_id), fac))
+    alloc = {int(k): float(v) for k, v in alloc.items() if float(v) > 0}
+    if not t or sum(alloc.values()) > float(t[0]["qty"] or 0) + 1e-9:
+        st.error("Receipt paoa jayni, ba allocation receipt qty-r beshi.")
+        return False
+    t = t[0]
+    old = {}
+    for l in q("SELECT req_id, qty FROM req_receipt_links WHERE tx_id=%s", (int(tx_id),)):
+        old[int(l["req_id"])] = old.get(int(l["req_id"]), 0) + float(l["qty"])
+    for rid, v in alloc.items():     # validate everything BEFORE the first write
+        r = q("""SELECT req_qty, COALESCE(audit_approved_qty,0) AS aud, COALESCE(actual_received_qty,0) AS rec
+                 FROM requisition_tracking WHERE id=%s AND factory_name=%s FOR UPDATE""", (rid, fac))
+        if not r or v > float(r[0]["aud"] or r[0]["req_qty"] or 0) - float(r[0]["rec"]) + old.get(rid, 0) + 1e-9:
+            st.error("Kono line-er pending qty-r beshi allocation.")
+            return False
+    req_undo_receipt(int(tx_id))
+    for rid, v in alloc.items():
+        _req_alloc_to(fac, rid, v, t["date"], int(tx_id))
+    run("UPDATE receipt_req_fix SET status='Reallocated' WHERE tx_id=%s AND status='Open'", (int(tx_id),))
+    left = float(t["qty"] or 0) - sum(alloc.values())
+    if left > 1e-9:
+        i = q("SELECT prod_id, item_name, size FROM inventory WHERE factory_name=%s AND sl_no=%s", (fac, t["sl_no"]))[0]
+        run("""INSERT INTO receipt_req_fix (factory_name, tx_id, sl_no, prod_id, item_name, size, rec_date, qty, remaining_qty,
+               status, reason, created_by, created_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'Open',%s,%s,%s)""",
+            (fac, int(tx_id), t["sl_no"], i["prod_id"], i["item_name"], i["size"], t["date"], left, left, reason.strip(),
+             st.session_state.get("user", ""), local_now().strftime("%d-%b-%Y %I:%M %p")))
+    audit("RCV_RELINK", f"{fac}: TX-{tx_id} old {old} -> new {alloc}; {reason.strip()}")
+    return True
+
+
+def _rcv_relink_ui(fac):
+    with st.expander("🔁 Purono receipt-er requisition thik korun (Store Manager)"):
+        tid = st.number_input("Receipt Transaction ID", min_value=0, step=1, key="rl_tx")
+        if not tid:
+            return
+        t = q("SELECT * FROM transactions WHERE id=%s AND factory_name=%s AND trans_type='Supplier. Rec'", (int(tid), fac))
+        if not t:
+            st.warning("Ei ID-r Supplier Receipt nei.")
+            return
+        t = t[0]
+        old = {}
+        for l in q("SELECT req_id, qty FROM req_receipt_links WHERE tx_id=%s", (int(tid),)):
+            old[int(l["req_id"])] = old.get(int(l["req_id"]), 0) + float(l["qty"])
+        opts = {o["id"]: o for o in _req_open_lines(fac, t["sl_no"], fresh=True)}
+        for r in q("SELECT id, req_no, COALESCE(budget_month,'') AS bm FROM requisition_tracking WHERE id = ANY(%s)", (list(old),)):
+            opts.setdefault(int(r["id"]), {"req_no": r["req_no"], "bm": r["bm"], "pend": 0})
+        st.caption(f"Date {t['date']} · Receipt qty {float(t['qty']):g}")
+        new = {}
+        for rid, o in opts.items():
+            had = old.get(rid, 0.0)
+            new[rid] = st.number_input(f"{o['req_no']} · Budget {o['bm']} · ekhon {had:g}", 0.0, float(o["pend"] + had), had, key=f"rl_{tid}_{rid}")
+        st.caption(f"Purono {sum(old.values()):g} → notun {sum(new.values()):g} (stock bodlabe na)")
+        why = st.text_input("Karon", key="rl_why")
+        if st.checkbox("Confirm", key=f"rl_ok_{tid}") and st.button("Save correction", key="rl_go"):
+            if rcv_relink(fac, tid, new, why):
+                st.success("Correction save hoyeche.")
 
 
 def _ri_receive_fix():
@@ -20170,6 +20277,7 @@ def _ri_receive_fix():
     _rcv_fix_ensure()
     fac = FAC
     st.markdown("##### 🧩 Receive FIX — Product receive hoyeche kintu requisition number nei: requisition number set korun")
+    _rcv_relink_ui(fac)
     fsql, fp = fw(fac, "f.")
     rows = q(f"""SELECT f.* FROM receipt_req_fix f WHERE f.status='Open'
                  AND (f.tx_id IS NULL OR EXISTS (SELECT 1 FROM transactions t WHERE t.id=f.tx_id)){fsql} ORDER BY f.id""", fp)
@@ -39626,6 +39734,53 @@ def _pur_budget_view(unit, full=True):
 
 
 
+def _pur_audit_trail(unit):
+    """Read-only: month x Budget category -> requisition taka / received taka -> each requisition item and its challans."""
+    st.markdown("#### 📒 Budget Trail · কোন budget-এর against-এ কোন requisition, কোন item, কত receive")
+    cur = pd.Timestamp(local_now().date()).to_period("M")
+    months = [cur + k for k in (2, 1, 0)] + [cur - i for i in range(1, 18)]
+    sel = st.multiselect("📅 Budget month", months, default=[cur], format_func=lambda x: x.strftime("%B %Y"), key="bt_m")
+    if not sel:
+        st.info("কমপক্ষে একটি month বাছুন।")
+        return
+    ch = {}
+    for r in q_c("""SELECT r.factory_name, r.req_no, r.item_name, COALESCE(r.size,'') AS size, t.id, COALESCE(t.challan_no,'') AS challan, t.date, l.qty
+                    FROM req_receipt_links l JOIN requisition_tracking r ON r.id=l.req_id JOIN transactions t ON t.id=l.tx_id ORDER BY t.id"""):
+        ch.setdefault((r["factory_name"], r["req_no"], r["item_name"], r["size"]), []).append(f"{r['challan'] or '-'} · {r['date']} · {float(r['qty']):g} (TX-{r['id']})")
+    sums, dets = [], []
+    for m in sorted(sel):
+        df, lines, _, _, _ = _pur_bc_data(unit, m.start_time.date(), m.end_time.date())
+        ml = m.strftime("%b-%Y")
+        for t in df.to_dict("records"):
+            if t["Budget"] or t["Submitted"] or t["Store Received"]:
+                sums.append({"Month": ml, "Unit": t["Unit"], "Budget Category": t["Budget Line"], "Budget ৳": t["Budget"], "Requisition ৳": t["Submitted"],
+                             "Audit Approved ৳": t["Audit Approved"], "Received ৳": t["Store Received"], "Pending Receive ৳": t["Pending Receive"]})
+        for x in lines.to_dict("records"):
+            need, got = x["Approved Qty"] or x["Req Qty"], x["Received Qty"]
+            status = ("❌ Not received" if got <= 0 else "🟡 Partial" if got < need - 1e-9 else "🟣 Excess" if got > need + 1e-9 else "✅ Received")
+            dets.append({"Month": ml, "Unit": x["Unit"], "Budget Category": x["Budget Line"], "Req No": x["Req No"], "Req Date": x["Req Date"],
+                         "Item": x["Item"], "Size": x["Size"], "Req Qty": x["Req Qty"], "Approved Qty": x["Approved Qty"], "Received Qty": got,
+                         "Requisition ৳": x["Requisition ৳"], "Received ৳": x["Received ৳"], "Status": status,
+                         "Challan / Receipt": " | ".join(ch.get((x["Unit"], x["Req No"], x["Item"], x["Size"]), []))})
+    if not sums and not dets:
+        st.info("এই month-এ কোনো budget বা requisition নেই।")
+        return
+    sdf, ddf = pd.DataFrame(sums), pd.DataFrame(dets)
+    cats = sorted({str(x["Budget Category"]) for x in sums + dets})
+    cat = st.selectbox("💰 Budget category", ["All categories"] + cats, key="bt_c")
+    if cat != "All categories":
+        sdf = sdf[sdf["Budget Category"] == cat] if sums else sdf
+        ddf = ddf[ddf["Budget Category"] == cat] if dets else ddf
+    k = st.columns(3)
+    for col, label in zip(k, ("Budget ৳", "Requisition ৳", "Received ৳")):
+        col.metric(label, _pur_money(sdf[label].sum() if sums else 0))
+    for title, data, fn in (("Month ও Category অনুযায়ী", sdf, "budget_summary.csv"), ("Requisition ও item অনুযায়ী", ddf, "budget_items.csv")):
+        st.markdown(f"**{title}**")
+        st.dataframe(data, hide_index=True, use_container_width=True)
+        st.download_button(f"⬇ {fn}", data.to_csv(index=False).encode("utf-8-sig"), fn, "text/csv", key=f"bt_{fn}")
+    st.caption("৳ হিসাব estimated / PO rate দিয়ে (না থাকলে inventory price)। Received ধরা হয়েছে requisition-এর budget month-এ, delivery যে মাসেই হোক।")
+
+
 # ---------------------------------------------------------------- Budget Control (Premium): budget line vs requisition -> audit -> PO -> store receive
 @tx
 def pur_bc_move_month(ids, ym):
@@ -40058,9 +40213,11 @@ def tab_purchase():
         labels = ["📊 Dashboard", "📥 Requisition Inbox", "🔎 Purchase Tracking", "🧾 Purchase Orders", "🏢 Suppliers", "⚖ Quotations", "✅ Approvals", "📦 Material Receiving"]
         if role == "Store Manager" or _pur_can("flow"):
             labels.append("⚙ Settings")
-        labels += ["💰 Budget Status", "🧭 Manager Desk", "🏆 Budget Control (Premium)"]
+        labels += ["💰 Budget Status", "🧭 Manager Desk", "🏆 Budget Control (Premium)", "📒 Budget Trail (Audit)"]
         sec = lazy_tab_select(labels, "lz_pur")
-        if labels[sec] == "🏆 Budget Control (Premium)":
+        if labels[sec] == "📒 Budget Trail (Audit)":
+            _pur_audit_trail(unit)
+        elif labels[sec] == "🏆 Budget Control (Premium)":
             _pur_budget_control(unit)
         elif labels[sec] == "🧭 Manager Desk":
             _pur_desk(unit)
