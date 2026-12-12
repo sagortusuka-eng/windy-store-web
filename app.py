@@ -1975,6 +1975,8 @@ def acl_base_level(route, role):
     """What the app has always allowed (no rule saved)."""
     if route in (ACL_SETTINGS_ROUTE, ACL_EDIT_CENTER_ROUTE):
         return "edit" if role == "Store Manager" else "none"
+    if route == globals().get("NAV_AUDIT_MGMT"):
+        return "view" if role in ("Auditor", "Executive") else "none"      # Audit Management: Audit dept (levels checked inside the module) + Executive view; Store Manager is always full
     if role in ("Purchase", "Factory User"):
         return "view" if route == globals().get("NAV_PUR") else "none"      # their writes are checked inside the Purchase module itself
     if role == "Accounts" and route == globals().get("NAV_SUBCON"):
@@ -32187,6 +32189,9 @@ if NAV_CRM not in TAB_NAMES:             # same rule: registered before the guar
 NAV_PUR = "🛒 Purchase Management"
 if NAV_PUR not in TAB_NAMES:
     TAB_NAMES.append(NAV_PUR)
+NAV_AUDIT_MGMT = "🛡 Audit Management"        # Audit Management System: registered BEFORE the main_nav guard below, else a click is reset to Dashboard
+if NAV_AUDIT_MGMT not in TAB_NAMES:
+    TAB_NAMES.append(NAV_AUDIT_MGMT)
 if st.session_state.get(NAV_KEY) not in TAB_NAMES:
     st.session_state[NAV_KEY] = TAB_NAMES[0]  # Dashboard is the first page for new sessions.
 
@@ -40252,6 +40257,2423 @@ _RO_TX_ALLOW = tuple(_RO_TX_ALLOW) + _PUR_TX         # Purchase / Factory User r
 _RO_TX_ALLOW += ("pur_bill_ddl", "pur_add_bill", "pur_add_payment", "pur_edit_rows", "pur_fix_order", "pur_bc_move_month", "pur_bc_close_lines")
 
 
+# ============================================================
+#  AUDIT MANAGEMENT SYSTEM  (NEW MODULE - ADDITIVE ONLY)
+#  WINDY GROUP / KC & Windy Smart Inventory Management System
+#  Full-scope audit for ALL departments + Store + Purchase, with a controlled correction workflow.
+#  * Existing pages, tables, stock / receipt / issue / budget / requisition logic are NOT changed.
+#  * New tables only (CREATE ... IF NOT EXISTS, once per server process): audit_activity_log (append-only, hash-chained),
+#    audit_profile, audit_counter, audit_evidence, audit_schedule, audit_stock_verify, audit_findings, audit_capa,
+#    audit_correction_requests.  Physical verification NEVER changes inventory stock.
+#  * Corrections run only after Review -> Approval and re-use the app's own functions (pc_edit_tx, pc_adjust_to_count,
+#    _tx_fields_core, _req_alloc_to) inside ONE database transaction (rollback on any failure).
+#  * Roles: existing login / role system. Store Manager = Audit Head (+ the only role that can authorise stock changes);
+#    users with role "Auditor" get a level (Auditor / Audit Manager / Audit Head) from audit_profile (Store Manager sets it).
+# ============================================================
+import uuid
+
+# NAV_AUDIT_MGMT (route name) is registered in TAB_NAMES right after NAV_PUR, BEFORE the main_nav guard (see below), so clicking it is not reset to Dashboard.
+
+AM_LEVELS = ("Auditor", "Audit Manager", "Audit Head")
+AM_SEVERITY = ("Critical", "High", "Medium", "Low")
+AM_SEV_ICON = {"Critical": "🔴", "High": "🟠", "Medium": "🟡", "Low": "🟢"}
+AM_FIND_STATUS = ("Open", "Under Review", "Action Required", "In Progress", "Resolved", "Verified", "Closed")
+AM_UNRESOLVED = ("Open", "Under Review", "Action Required", "In Progress")
+AM_CAPA_STATUS = ("Action Assigned", "In Progress", "Submitted for Verification", "Verified", "Closed")
+AM_CAPA_PENDING = ("Action Assigned", "In Progress", "Submitted for Verification")
+AM_AUDIT_TYPES = ("Physical Stock Audit", "Purchase & Receipt Audit", "Requisition & Issue Audit", "Budget Audit", "ERP Audit",
+                  "Process / Compliance Audit", "Surprise Audit")
+AM_SCHED_STATUS = ("Planned", "In Progress", "Completed", "Cancelled")
+AM_MODULES = ("Stock / Inventory", "Purchase", "Supplier Receipt", "Requisition", "Department Issue", "Budget", "ERP Audit", "User Activity", "Other")
+AM_FIND_CATS = ("Stock variance", "Receipt discrepancy", "Purchase / PO discrepancy", "Issue discrepancy", "Requisition discrepancy",
+                "Budget deviation", "Mapping / data error", "ERP status", "Documentation / evidence missing", "Process / control weakness", "Other")
+AM_ATT_MAX = 5 * 1024 * 1024
+AM_EPS = 1e-6
+AM_PAGE = 50
+_AM_RUN = {}                                    # per-run cache (the script re-runs on every click)
+# correction type -> exactly which existing table / column it may touch (whitelist: no free-text column names ever reach SQL)
+AM_CORR = {
+    "Incorrect product mapping (requisition line)": {"table": "requisition_tracking", "field": "prod_id", "kind": "req", "stock": False},
+    "Wrong ERP Code (receipt / issue transaction)": {"table": "transactions", "field": "erp_code", "kind": "tx", "stock": False},
+    "Wrong ERP SL reference (receipt / issue transaction)": {"table": "transactions", "field": "erp_sl_ref", "kind": "tx", "stock": False},
+    "Incorrect supplier (supplier receipt)": {"table": "transactions", "field": "supplier_name", "kind": "tx", "stock": False},
+    "Incorrect challan no (supplier receipt)": {"table": "transactions", "field": "challan_no", "kind": "tx", "stock": False},
+    "Wrong requisition allocation (receipt link)": {"table": "req_receipt_links", "field": "req_id", "kind": "link", "stock": False},
+    "Incorrect budget month (requisition line)": {"table": "requisition_tracking", "field": "budget_month", "kind": "req", "stock": False},
+    "Incorrect department (requisition line)": {"table": "requisition_tracking", "field": "department", "kind": "req", "stock": False},
+    "Wrong transaction quantity": {"table": "transactions", "field": "qty", "kind": "tx", "stock": True},
+    "Stock variance correction": {"table": "inventory", "field": "current_stock", "kind": "inv", "stock": True},
+    "Incorrect ERP status (inventory item)": {"table": "inventory", "field": "erp_status", "kind": "inv", "stock": False},
+}
+AM_CR_FLOW = ("Requested", "Reviewed", "Approved", "Executed")
+
+
+# ---------------------------------------------------------------- schema (additive, once per server process)
+def _am_ddl():
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            for sql in (
+                """CREATE TABLE IF NOT EXISTS audit_activity_log (id BIGSERIAL PRIMARY KEY, event_id TEXT UNIQUE NOT NULL, event_ts TEXT NOT NULL,
+                   username TEXT, user_role TEXT, action_type TEXT, module TEXT, record_id TEXT DEFAULT '', prev_value TEXT, new_value TEXT,
+                   reason TEXT DEFAULT '', approval_ref TEXT DEFAULT '', prev_hash TEXT DEFAULT '', row_hash TEXT DEFAULT '')""",
+                "CREATE TABLE IF NOT EXISTS audit_profile (username TEXT PRIMARY KEY, level TEXT DEFAULT 'Auditor', updated_by TEXT, updated_at TEXT)",
+                "CREATE TABLE IF NOT EXISTS audit_counter (key TEXT PRIMARY KEY, last INTEGER DEFAULT 0)",
+                """CREATE TABLE IF NOT EXISTS audit_evidence (id SERIAL PRIMARY KEY, ref_type TEXT, ref_id TEXT, file_name TEXT, file_data BYTEA,
+                   uploaded_by TEXT, uploaded_at TEXT)""",
+                """CREATE TABLE IF NOT EXISTS audit_schedule (id SERIAL PRIMARY KEY, plan_no TEXT UNIQUE, factory_name TEXT DEFAULT '',
+                   department TEXT DEFAULT '', audit_type TEXT, auditor TEXT, start_date DATE, target_date DATE, status TEXT DEFAULT 'Planned',
+                   remarks TEXT DEFAULT '', created_by TEXT, created_at TEXT, completed_at TEXT)""",
+                """CREATE TABLE IF NOT EXISTS audit_stock_verify (id SERIAL PRIMARY KEY, audit_ref TEXT, audit_date DATE, factory_name TEXT,
+                   department TEXT DEFAULT '', sl_no INTEGER, prod_id TEXT DEFAULT '', item_name TEXT, size TEXT DEFAULT '', erp_code TEXT DEFAULT '',
+                   unit_name TEXT DEFAULT '', unit_price REAL DEFAULT 0, system_stock REAL, physical_count REAL, variance REAL, variance_type TEXT,
+                   auditor TEXT, remarks TEXT DEFAULT '', status TEXT DEFAULT 'Completed', created_at TEXT, correction_ref TEXT DEFAULT '')""",
+                """CREATE TABLE IF NOT EXISTS audit_findings (id SERIAL PRIMARY KEY, finding_no TEXT UNIQUE, audit_ref TEXT DEFAULT '', finding_date DATE,
+                   factory_name TEXT DEFAULT '', department TEXT DEFAULT '', module TEXT DEFAULT '', category TEXT DEFAULT '', description TEXT,
+                   severity TEXT, financial_impact REAL DEFAULT 0, responsible_person TEXT DEFAULT '', recommendation TEXT DEFAULT '',
+                   target_date DATE, status TEXT DEFAULT 'Open', source_ref TEXT DEFAULT '', created_by TEXT, created_at TEXT, updated_by TEXT, updated_at TEXT)""",
+                """CREATE TABLE IF NOT EXISTS audit_capa (id SERIAL PRIMARY KEY, capa_no TEXT UNIQUE, finding_id INTEGER, responsible_person TEXT,
+                   department TEXT DEFAULT '', root_cause TEXT DEFAULT '', corrective_action TEXT DEFAULT '', preventive_action TEXT DEFAULT '',
+                   target_date DATE, remarks TEXT DEFAULT '', progress INTEGER DEFAULT 0, status TEXT DEFAULT 'Action Assigned', submitted_by TEXT,
+                   submitted_at TEXT, verified_by TEXT, verified_at TEXT, verify_remarks TEXT DEFAULT '', closed_by TEXT, closed_at TEXT,
+                   created_by TEXT, created_at TEXT, updated_at TEXT)""",
+                """CREATE TABLE IF NOT EXISTS audit_correction_requests (id SERIAL PRIMARY KEY, cr_no TEXT UNIQUE, corr_type TEXT, factory_name TEXT DEFAULT '',
+                   target_table TEXT, target_id INTEGER, target_ref TEXT DEFAULT '', field_name TEXT, original_value TEXT, proposed_value TEXT,
+                   reason TEXT, finding_id INTEGER, status TEXT DEFAULT 'Requested', requested_by TEXT, requested_role TEXT, requested_at TEXT,
+                   reviewed_by TEXT, reviewed_at TEXT, review_note TEXT DEFAULT '', approved_by TEXT, approved_role TEXT, approved_at TEXT,
+                   approval_note TEXT DEFAULT '', approval_ref TEXT DEFAULT '', executed_by TEXT, executed_at TEXT, exec_result TEXT DEFAULT '',
+                   rejected_by TEXT, rejected_at TEXT, reject_note TEXT DEFAULT '')""",
+                "CREATE INDEX IF NOT EXISTS idx_aal_ts ON audit_activity_log (event_ts)",
+                "CREATE INDEX IF NOT EXISTS idx_aal_mod ON audit_activity_log (module, record_id)",
+                "CREATE INDEX IF NOT EXISTS idx_aal_user ON audit_activity_log (username)",
+                "CREATE INDEX IF NOT EXISTS idx_aal_act ON audit_activity_log (action_type)",
+                "CREATE INDEX IF NOT EXISTS idx_aev_ref ON audit_evidence (ref_type, ref_id)",
+                "CREATE INDEX IF NOT EXISTS idx_asch_status ON audit_schedule (status, start_date)",
+                "CREATE INDEX IF NOT EXISTS idx_asv_main ON audit_stock_verify (factory_name, audit_date, sl_no)",
+                "CREATE INDEX IF NOT EXISTS idx_asv_type ON audit_stock_verify (variance_type)",
+                "CREATE INDEX IF NOT EXISTS idx_afi_status ON audit_findings (status, severity)",
+                "CREATE INDEX IF NOT EXISTS idx_afi_dept ON audit_findings (department, finding_date)",
+                "CREATE INDEX IF NOT EXISTS idx_afi_target ON audit_findings (target_date)",
+                "CREATE INDEX IF NOT EXISTS idx_acapa_find ON audit_capa (finding_id, status)",
+                "CREATE INDEX IF NOT EXISTS idx_acapa_target ON audit_capa (target_date)",
+                "CREATE INDEX IF NOT EXISTS idx_acr_status ON audit_correction_requests (status, requested_by)",
+            ):
+                cur.execute(sql)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    # extra indexes on existing tables (index only - no data / column change; failure is harmless) and the tamper-protection trigger
+    for sql in ("CREATE INDEX IF NOT EXISTS idx_req_receipt_links_req ON req_receipt_links (req_id)",):
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""CREATE OR REPLACE FUNCTION am_log_append_only() RETURNS trigger AS $f$
+                           BEGIN RAISE EXCEPTION 'audit_activity_log is append-only: rows cannot be changed or deleted'; END; $f$ LANGUAGE plpgsql""")
+            cur.execute("""DO $d$ BEGIN
+                           IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'am_log_no_change') THEN
+                             CREATE TRIGGER am_log_no_change BEFORE UPDATE OR DELETE ON audit_activity_log FOR EACH ROW EXECUTE PROCEDURE am_log_append_only();
+                           END IF;
+                           IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'am_log_no_truncate') THEN
+                             CREATE TRIGGER am_log_no_truncate BEFORE TRUNCATE ON audit_activity_log FOR EACH STATEMENT EXECUTE PROCEDURE am_log_append_only();
+                           END IF; END $d$""")
+        conn.commit()
+    except Exception:
+        conn.rollback()                       # no permission to create triggers: the log is still append-only through the application
+
+
+def _am_ensure():
+    run_once_per_process("am_schema_v1", _am_ddl)
+    try:
+        _pur_ensure()                      # the Purchase module's own idempotent tables (PO / receiving) are read by the purchase audit
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- permissions (existing login / roles; levels in audit_profile)
+def _am_user():
+    return st.session_state.get("user")
+
+
+def _am_role():
+    return st.session_state.get("role") or "Guest"
+
+
+def _am_level():
+    """Audit level of the signed-in user: Auditor / Audit Manager / Audit Head (Store Manager) / Viewer (Executive) / None."""
+    if not _am_user():
+        return None
+    if "level" in _AM_RUN:
+        return _AM_RUN["level"]
+    r, lv = _am_role(), None
+    if r == "Store Manager":
+        lv = "Audit Head"
+    elif r == "Auditor":
+        lv = "Auditor"
+        try:
+            p = q("SELECT level FROM audit_profile WHERE username=%s", (_am_user(),))
+            if p and p[0]["level"] in AM_LEVELS:
+                lv = p[0]["level"]
+        except Exception:
+            pass
+    elif r == "Executive":
+        lv = "Viewer"
+    _AM_RUN["level"] = lv
+    return lv
+
+
+_AM_PERMS = {
+    "Viewer": {"view"},
+    "Auditor": {"view", "work", "capa_update", "capa_verify"},
+    "Audit Manager": {"view", "work", "capa_update", "capa_verify", "review", "schedule", "capa_close", "finding_status", "log_verify"},
+    "Audit Head": {"view", "work", "capa_update", "capa_verify", "review", "schedule", "capa_close", "finding_status", "log_verify", "approve"},
+}
+
+
+def _am_can(action):
+    lv = _am_level()
+    if not lv:
+        return False
+    if action in ("manage_access", "authorise_stock"):
+        return _am_role() == "Store Manager"          # only the Store Manager may change levels / authorise a stock change
+    return action in _AM_PERMS.get(lv, set())
+
+
+def _am_guard(action, msg=None):
+    if not _am_user():
+        st.warning("🔑 Sidebar theke login korun.")
+        return False
+    if not _am_can(action):
+        st.error(msg or f"Apnar level ({_am_level() or 'none'}) ei kaj-er permission dey na.")
+        return False
+    return True
+
+
+def _am_who():
+    if "who" not in _AM_RUN:
+        u = _am_user() or ""
+        try:
+            r = q("SELECT COALESCE(full_name,'') AS n FROM users WHERE username=%s", (u,))
+            n = (r[0]["n"] if r else "").strip()
+        except Exception:
+            n = ""
+        _AM_RUN["who"] = f"{n} ({u})" if n else u
+    return _AM_RUN["who"]
+
+
+def _am_now():
+    return local_now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ---------------------------------------------------------------- append-only, hash-chained activity log
+def _am_ser(v):
+    if v is None:
+        return None
+    if isinstance(v, str):
+        return v
+    return json.dumps(v, default=str, ensure_ascii=False, sort_keys=True)
+
+
+def _am_hash(parts):
+    return hashlib.sha256("|".join("" if p is None else str(p) for p in parts).encode("utf-8")).hexdigest()
+
+
+def _am_log(action, module, record_id="", prev=None, new=None, reason="", approval_ref=""):
+    """One row in audit_activity_log. Call it INSIDE the same @tx function as the business change, so a rollback removes both."""
+    run("SELECT pg_advisory_xact_lock(%s)", (7340211,))                 # one writer at a time keeps the hash chain in order
+    last = run("SELECT row_hash FROM audit_activity_log ORDER BY id DESC LIMIT 1")
+    prev_hash = (last[0][0] if last else "") or ""
+    now = local_now()
+    ev, ts = f"EV-{now:%Y%m%d}-{uuid.uuid4().hex[:8].upper()}", now.strftime("%Y-%m-%d %H:%M:%S")
+    pv, nv = _am_ser(prev), _am_ser(new)
+    user, role = _am_user() or "SYSTEM", _am_role()
+    h = _am_hash([ev, ts, user, role, action, module, record_id, pv, nv, reason, approval_ref, prev_hash])
+    run("""INSERT INTO audit_activity_log (event_id, event_ts, username, user_role, action_type, module, record_id, prev_value, new_value,
+           reason, approval_ref, prev_hash, row_hash) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (ev, ts, user, role, action, module, str(record_id or ""), pv, nv, reason or "", approval_ref or "", prev_hash, h))
+    return ev
+
+
+def _am_next(prefix):
+    """Next reference number, e.g. AF-2026-0007 (inside the caller's transaction)."""
+    yr = local_now().year
+    key = f"{prefix}-{yr}"
+    r = run("INSERT INTO audit_counter (key, last) VALUES (%s, 1) ON CONFLICT (key) DO UPDATE SET last = audit_counter.last + 1 RETURNING last", (key,))
+    return f"{key}-{int(r[0][0]):04d}"
+
+
+def _am_att(f):
+    """uploaded file -> (name, bytes); raises ValueError when it is too big."""
+    if f is None:
+        return "", None
+    data = f.getvalue()
+    if len(data) > AM_ATT_MAX:
+        raise ValueError(f"'{f.name}' 5 MB-er beshi - choto file din.")
+    return f.name, data
+
+
+def _am_save_evidence(ref_type, ref_id, files):
+    """Stores uploaded evidence files (inside the caller's transaction). files = list of (name, bytes)."""
+    n = 0
+    for name, data in files or []:
+        if data:
+            run("INSERT INTO audit_evidence (ref_type, ref_id, file_name, file_data, uploaded_by, uploaded_at) VALUES (%s,%s,%s,%s,%s,%s)",
+                (ref_type, str(ref_id), name, psycopg2.Binary(data), _am_user(), _am_now()))
+            n += 1
+    return n
+
+
+@tx
+def am_add_evidence(ref_type, ref_id, files):
+    if not _am_guard("work"):
+        return False
+    n = _am_save_evidence(ref_type, ref_id, files)
+    if n:
+        _am_log("EVIDENCE_ADDED", ref_type, ref_id, None, {"files": [f[0] for f in files]}, "Evidence uploaded")
+    return n or None
+
+
+# ---------------------------------------------------------------- level assignment (Store Manager only)
+@tx
+def am_save_level(username, level):
+    if not _am_guard("manage_access", "Shudhu Store Manager Audit level set korte pare."):
+        return False
+    if level not in AM_LEVELS:
+        raise ValueError("Level thik nei.")
+    u = q("SELECT role FROM users WHERE username=%s", (username,))
+    if not u or u[0]["role"] != "Auditor":
+        raise ValueError("Shudhu 'Auditor' role-er user-ke Audit level deya jay.")
+    old = q("SELECT level FROM audit_profile WHERE username=%s", (username,))
+    run("""INSERT INTO audit_profile (username, level, updated_by, updated_at) VALUES (%s,%s,%s,%s)
+           ON CONFLICT (username) DO UPDATE SET level=EXCLUDED.level, updated_by=EXCLUDED.updated_by, updated_at=EXCLUDED.updated_at""",
+        (username, level, _am_user(), _am_now()))
+    _am_log("USER_PERMISSION_CHANGE", "User & Permission", username, {"audit_level": old[0]["level"] if old else "Auditor (default)"}, {"audit_level": level},
+            "Audit level changed")
+    audit("AUDIT_LEVEL", f"{username}: audit level -> {level} by {_am_user()}")
+    return True
+
+
+# ---------------------------------------------------------------- small query helpers (all filtering / aggregation is done in the database)
+_AM_BM_RE = "'^[0-9]{4}-[0-9]{2}$'"
+_AM_ISSUE_T = "('Issued','Internal Issue')"
+
+
+def _am_fsql(fac, a="t"):
+    """(' AND a.factory_name=%s', [fac]) for one unit, or ('', []) for all units."""
+    return (f" AND {a}.factory_name=%s", [fac]) if fac else ("", [])
+
+
+def _am_clean_df(df):
+    if df is None or df.empty:
+        return df
+    import decimal
+    for c in df.columns:
+        if df[c].dtype == object:
+            df[c] = df[c].map(lambda v: float(v) if isinstance(v, decimal.Decimal) else v)
+    return df
+
+
+def _am_df(sql, params=None):
+    df = _am_clean_df(qdf_c(sql, tuple(params) if params else None))
+    if df is not None and not df.empty:
+        df.columns = [str(c).replace("(pct)", "%") for c in df.columns]      # '%' cannot be written inside a parameterised SQL alias
+    return df
+
+
+def _am_depts():
+    """Every department / section name used anywhere in the app (cached until those tables are written)."""
+    rows = q_c("""SELECT d FROM (SELECT DISTINCT TRIM(department) AS d FROM inventory UNION SELECT DISTINCT TRIM(department) FROM requisition_tracking
+                  UNION SELECT DISTINCT TRIM(department_name) FROM category_budgets) x WHERE COALESCE(d,'')<>'' ORDER BY 1""")
+    return [r["d"] for r in rows]
+
+
+def _am_unit_pick(key, label="🏭 Unit", allow_all=True):
+    opts = (["All units"] if allow_all else []) + list(FACTORIES)
+    v = st.selectbox(label, opts, key=key)
+    return None if v == "All units" else v
+
+
+def _am_pager(key, total, size=AM_PAGE):
+    """Returns (offset, limit). A small page picker keeps big lists fast (only one page is read from the database)."""
+    pages = max((int(total) + size - 1) // size, 1)
+    if pages > 1:
+        pg = st.number_input(f"Page (1-{pages}) · {int(total):,} record", min_value=1, max_value=pages, value=1, step=1, key=f"{key}_pg")
+    else:
+        pg = 1
+    return (int(pg) - 1) * size, size
+
+
+def _am_flag_str(row_flags):
+    return " | ".join(f for f in row_flags if f)
+
+
+# ---------------------------------------------------------------- PURCHASE / SUPPLIER RECEIPT audit queries
+def _am_po_compare(fac, d1, d2):
+    """PO line by PO line: PO qty / approved qty / purchase-receiving qty / store received qty / requisition received qty / GRN-done qty."""
+    f, fp = _am_fsql(fac, "r")
+    d, dp = period_sql("p.po_date", d1, d2)
+    df = _am_df(f"""SELECT p.po_no AS "PO No", p.po_date AS "PO Date", COALESCE(s.name,'') AS "Supplier", r.factory_name AS "Unit", r.req_no AS "Req No",
+            r.item_name AS "Item", COALESCE(r.size,'') AS "Size", COALESCE(l.ordered_qty,0) AS "PO Qty",
+            COALESCE(NULLIF(r.audit_approved_qty,0), r.req_qty, 0) AS "Approved Qty", COALESCE(pr.q,0) AS "Purchase Receiving Qty",
+            COALESCE(lk.q,0) AS "Store Received Qty", COALESCE(r.actual_received_qty,0) AS "Requisition Received Qty", COALESCE(lk.g,0) AS "GRN Done Qty",
+            p.status AS "PO Status"
+        FROM pur_po_line l JOIN pur_po p ON p.id=l.po_id AND p.status<>'Cancelled'
+        JOIN requisition_tracking r ON r.id=l.req_item_id
+        LEFT JOIN pur_supplier s ON s.id=p.supplier_id
+        LEFT JOIN (SELECT po_line_id, SUM(received_qty) AS q FROM pur_receiving WHERE NOT COALESCE(cancelled,FALSE) GROUP BY po_line_id) pr ON pr.po_line_id=l.id
+        LEFT JOIN LATERAL (SELECT SUM(k.qty) AS q, SUM(CASE WHEN t.erp_grn_status='Done' THEN k.qty ELSE 0 END) AS g
+                           FROM req_receipt_links k JOIN transactions t ON t.id=k.tx_id WHERE k.req_id=r.id) lk ON TRUE
+        WHERE 1=1{f}{d} ORDER BY p.id DESC, l.id LIMIT 1500""", fp + dp)
+    if df.empty:
+        return df
+    fl = []
+    for r in df.to_dict("records"):
+        po, ap, pr_, st_, rq, grn = (float(r[k] or 0) for k in ("PO Qty", "Approved Qty", "Purchase Receiving Qty", "Store Received Qty", "Requisition Received Qty", "GRN Done Qty"))
+        x = []
+        if st_ > po + AM_EPS:
+            x.append("Excess receipt")
+        if AM_EPS < st_ < po - AM_EPS:
+            x.append("Short receipt")
+        if st_ <= AM_EPS:
+            x.append("Pending PO (nothing received)")
+        if po > ap + AM_EPS:
+            x.append("PO qty above approved qty")
+        if pr_ > AM_EPS and st_ > AM_EPS and abs(pr_ - st_) > AM_EPS:
+            x.append("Challan/receiving qty differs from store receipt")
+        if st_ > grn + AM_EPS:
+            x.append("GRN pending for part of receipt")
+        if abs(rq - st_) > AM_EPS and (st_ > AM_EPS or rq > AM_EPS):
+            x.append("Requisition received qty differs from linked receipts")
+        fl.append(_am_flag_str(x))
+    df["Flags"] = fl
+    return df
+
+
+def _am_chk_dup_receipt(fac, d1, d2):
+    f, fp = _am_fsql(fac)
+    d, dp = period_sql("t.date", d1, d2)
+    return _am_df(f"""SELECT t.factory_name AS "Unit", t.date AS "Date", COALESCE(t.supplier_name,'') AS "Supplier", t.challan_no AS "Challan", t.item_name AS "Item",
+            t.qty AS "Qty", COUNT(*) AS "Entries", STRING_AGG('TX-' || t.id, ', ' ORDER BY t.id) AS "Transactions"
+        FROM transactions t WHERE t.trans_type='Supplier. Rec' AND COALESCE(TRIM(t.challan_no),'')<>''{f}{d}
+        GROUP BY t.factory_name, t.date, t.supplier_name, t.challan_no, t.sl_no, t.item_name, t.qty HAVING COUNT(*)>1 ORDER BY t.date DESC LIMIT 500""", fp + dp)
+
+
+def _am_chk_missing_grn(fac, d1, d2):
+    f, fp = _am_fsql(fac)
+    d, dp = period_sql("t.date", d1, d2)
+    return _am_df(f"""SELECT t.id AS "TX", t.factory_name AS "Unit", t.date AS "Date", COALESCE(t.supplier_name,'') AS "Supplier", COALESCE(t.challan_no,'') AS "Challan",
+            t.item_name AS "Item", t.qty AS "Qty", COALESCE(t.erp_grn_status,'') AS "GRN Status"
+        FROM transactions t WHERE t.trans_type='Supplier. Rec' AND COALESCE(t.erp_grn_status,'Pending') IN ('Pending',''){f}{d} ORDER BY t.id DESC LIMIT 500""", fp + dp)
+
+
+def _am_chk_supplier_mismatch(fac, d1, d2):
+    f, fp = _am_fsql(fac)
+    d, dp = period_sql("t.date", d1, d2)
+    return _am_df(f"""SELECT t.id AS "TX", t.factory_name AS "Unit", t.date AS "Date", t.supplier_name AS "Receipt Supplier", COALESCE(t.challan_no,'') AS "Challan",
+            t.item_name AS "Item", k.qty AS "Linked Qty",
+            (SELECT STRING_AGG(DISTINCT p3.po_no || ' / ' || COALESCE(s3.name,''), '; ') FROM pur_po_line l3 JOIN pur_po p3 ON p3.id=l3.po_id AND p3.status<>'Cancelled'
+               LEFT JOIN pur_supplier s3 ON s3.id=p3.supplier_id WHERE l3.req_item_id=k.req_id) AS "PO / PO Supplier"
+        FROM transactions t JOIN req_receipt_links k ON k.tx_id=t.id
+        WHERE t.trans_type='Supplier. Rec' AND COALESCE(TRIM(t.supplier_name),'')<>''{f}{d}
+          AND EXISTS (SELECT 1 FROM pur_po_line l3 JOIN pur_po p3 ON p3.id=l3.po_id AND p3.status<>'Cancelled' WHERE l3.req_item_id=k.req_id)
+          AND NOT EXISTS (SELECT 1 FROM pur_po_line l2 JOIN pur_po p2 ON p2.id=l2.po_id AND p2.status<>'Cancelled' JOIN pur_supplier s2 ON s2.id=p2.supplier_id
+               WHERE l2.req_item_id=k.req_id AND COALESCE(TRIM(s2.name),'')<>''
+                 AND (POSITION(LOWER(TRIM(t.supplier_name)) IN LOWER(s2.name))>0 OR POSITION(LOWER(TRIM(s2.name)) IN LOWER(TRIM(t.supplier_name)))>0))
+        ORDER BY t.id DESC LIMIT 500""", fp + dp)
+
+
+def _am_chk_challan_mismatch(fac, d1, d2):
+    f, fp = _am_fsql(fac)
+    d, dp = period_sql("t.date", d1, d2)
+    return _am_df(f"""SELECT t.id AS "TX", t.factory_name AS "Unit", t.date AS "Date", COALESCE(t.supplier_name,'') AS "Supplier", t.challan_no AS "Store Receipt Challan",
+            (SELECT STRING_AGG(DISTINCT pr.challan_no, ', ') FROM pur_receiving pr JOIN pur_po_line pl ON pl.id=pr.po_line_id
+               WHERE pl.req_item_id=k.req_id AND NOT COALESCE(pr.cancelled,FALSE) AND COALESCE(TRIM(pr.challan_no),'')<>'') AS "Purchase Receiving Challan",
+            t.item_name AS "Item", k.qty AS "Linked Qty"
+        FROM transactions t JOIN req_receipt_links k ON k.tx_id=t.id
+        WHERE t.trans_type='Supplier. Rec' AND COALESCE(TRIM(t.challan_no),'')<>''{f}{d}
+          AND EXISTS (SELECT 1 FROM pur_receiving pr JOIN pur_po_line pl ON pl.id=pr.po_line_id
+               WHERE pl.req_item_id=k.req_id AND NOT COALESCE(pr.cancelled,FALSE) AND COALESCE(TRIM(pr.challan_no),'')<>'')
+          AND NOT EXISTS (SELECT 1 FROM pur_receiving pr JOIN pur_po_line pl ON pl.id=pr.po_line_id
+               WHERE pl.req_item_id=k.req_id AND NOT COALESCE(pr.cancelled,FALSE) AND LOWER(TRIM(pr.challan_no))=LOWER(TRIM(t.challan_no)))
+        ORDER BY t.id DESC LIMIT 500""", fp + dp)
+
+
+def _am_chk_map_mismatch(fac, d1, d2):
+    f, fp = _am_fsql(fac)
+    d, dp = period_sql("t.date", d1, d2)
+    return _am_df(f"""SELECT t.id AS "TX", t.factory_name AS "Unit", t.date AS "Date", t.item_name AS "Receipt Item", t.prod_id AS "Receipt Code", r.req_no AS "Req No",
+            r.item_name AS "Requisition Item", r.prod_id AS "Requisition Code", k.qty AS "Linked Qty", k.id AS "Link ID"
+        FROM transactions t JOIN req_receipt_links k ON k.tx_id=t.id JOIN requisition_tracking r ON r.id=k.req_id
+        WHERE t.trans_type='Supplier. Rec' AND COALESCE(TRIM(t.prod_id),'')<>'' AND COALESCE(TRIM(r.prod_id),'')<>''
+          AND LOWER(TRIM(t.prod_id))<>LOWER(TRIM(r.prod_id)){f}{d} ORDER BY t.id DESC LIMIT 500""", fp + dp)
+
+
+def _am_chk_unlinked(fac, d1, d2):
+    f, fp = _am_fsql(fac)
+    d, dp = period_sql("t.date", d1, d2)
+    return _am_df(f"""SELECT t.id AS "TX", t.factory_name AS "Unit", t.date AS "Date", COALESCE(t.supplier_name,'') AS "Supplier", COALESCE(t.challan_no,'') AS "Challan",
+            t.item_name AS "Item", t.qty AS "Qty", COALESCE(t.officer_name,'') AS "Entered By"
+        FROM transactions t WHERE t.trans_type='Supplier. Rec' AND NOT EXISTS (SELECT 1 FROM req_receipt_links k WHERE k.tx_id=t.id){f}{d}
+        ORDER BY t.id DESC LIMIT 500""", fp + dp)
+
+
+def _am_chk_overalloc(fac, d1, d2):
+    f, fp = _am_fsql(fac)
+    d, dp = period_sql("t.date", d1, d2)
+    return _am_df(f"""SELECT t.id AS "TX", t.factory_name AS "Unit", t.date AS "Date", t.item_name AS "Item", t.qty AS "Receipt Qty", SUM(k.qty) AS "Allocated to Requisitions",
+            SUM(k.qty) - t.qty AS "Over-allocated"
+        FROM transactions t JOIN req_receipt_links k ON k.tx_id=t.id WHERE t.trans_type='Supplier. Rec'{f}{d}
+        GROUP BY t.id, t.factory_name, t.date, t.item_name, t.qty HAVING SUM(k.qty) > t.qty + 0.000001 ORDER BY t.id DESC LIMIT 500""", fp + dp)
+
+
+def _am_chk_po_flag(flag):
+    def fn(fac, d1, d2):
+        df = _am_po_compare(fac, d1, d2)
+        return df[df["Flags"].str.contains(flag, regex=False)].drop(columns=["Flags"]) if not df.empty else df
+    return fn
+
+
+# (label, function, default severity, module, category, what-it-means)
+AM_PURCHASE_CHECKS = [
+    ("Excess receipt vs PO", _am_chk_po_flag("Excess receipt"), "High", "Supplier Receipt", "Receipt discrepancy",
+     "Store received (linked to the requisition line) is MORE than the PO quantity."),
+    ("Short receipt vs PO", _am_chk_po_flag("Short receipt"), "Medium", "Supplier Receipt", "Receipt discrepancy",
+     "Some quantity was received but less than the PO quantity."),
+    ("Pending PO (nothing received)", _am_chk_po_flag("Pending PO"), "Medium", "Purchase", "Purchase / PO discrepancy",
+     "PO exists but no store receipt is linked to its requisition line."),
+    ("PO qty above approved qty", _am_chk_po_flag("PO qty above approved"), "High", "Purchase", "Purchase / PO discrepancy",
+     "Ordered quantity is more than the audit-approved (or requested) requisition quantity."),
+    ("Challan / receiving qty differs", _am_chk_po_flag("Challan/receiving qty"), "Medium", "Supplier Receipt", "Receipt discrepancy",
+     "Quantity entered at Purchase Material Receiving differs from the store receipt quantity."),
+    ("Duplicate receipt", _am_chk_dup_receipt, "High", "Supplier Receipt", "Receipt discrepancy",
+     "Same date, supplier, challan, item and quantity entered more than once."),
+    ("Missing GRN (ERP GRN pending)", _am_chk_missing_grn, "Medium", "ERP Audit", "ERP status", "Supplier receipt whose ERP GRN is still Pending."),
+    ("Supplier mismatch (receipt vs PO)", _am_chk_supplier_mismatch, "Medium", "Supplier Receipt", "Receipt discrepancy",
+     "Supplier written on the receipt does not match the supplier of any PO on that requisition line."),
+    ("Challan mismatch (store vs purchase receiving)", _am_chk_challan_mismatch, "Medium", "Supplier Receipt", "Documentation / evidence missing",
+     "Store receipt challan no. is not among the challan numbers entered at Purchase Material Receiving."),
+    ("Product mapping mismatch (receipt vs requisition)", _am_chk_map_mismatch, "High", "Supplier Receipt", "Mapping / data error",
+     "ERP code of the receipt differs from the ERP code of the requisition line it was allocated to."),
+    ("Unlinked receipt (no requisition allocation)", _am_chk_unlinked, "Low", "Supplier Receipt", "Receipt discrepancy",
+     "Supplier receipt that is not allocated to any requisition line (may be a direct purchase)."),
+    ("Over-allocated receipt (links > receipt qty)", _am_chk_overalloc, "High", "Requisition", "Requisition discrepancy",
+     "More quantity is allocated to requisitions than the receipt itself contains (incorrect requisition allocation)."),
+]
+
+
+# ---------------------------------------------------------------- REQUISITION / DEPARTMENT ISSUE audit queries
+def _am_req_vs_issue(fac, d1, d2, req_no=None):
+    """One row per requisition line: Requested / Approved / Received / Remaining and the quantity issued against the same Req/SR No."""
+    f, fp = _am_fsql(fac, "r")
+    d, dp = period_sql("r.req_date", d1, d2)
+    rn, rp = ((" AND r.req_no=%s", [req_no]) if req_no else ("", []))
+    ft, ftp = _am_fsql(fac, "t")
+    df = _am_df(f"""WITH iss AS (
+            SELECT t.factory_name, t.req_no, LOWER(TRIM(t.item_name)) AS iname, LOWER(TRIM(COALESCE(t.prod_id,''))) AS pid, SUM(t.qty) AS q,
+                   STRING_AGG(DISTINCT NULLIF(TRIM(t.section),''), ', ') AS secs
+            FROM transactions t WHERE t.trans_type IN ('Issued','Internal Issue') AND COALESCE(TRIM(t.req_no),'')<>''{ft}
+              AND t.req_no IN (SELECT r.req_no FROM requisition_tracking r WHERE 1=1{f}{d}{rn})
+            GROUP BY t.factory_name, t.req_no, LOWER(TRIM(t.item_name)), LOWER(TRIM(COALESCE(t.prod_id,''))))
+        SELECT r.id AS "_rid", r.factory_name AS "Unit", r.req_no AS "Req No", COALESCE(r.department,'') AS "Department", r.req_date AS "Req Date",
+            r.item_name AS "Item", COALESCE(r.size,'') AS "Size", COALESCE(r.prod_id,'') AS "ERP Code", COALESCE(r.req_qty,0) AS "Requested Qty",
+            COALESCE(r.audit_approved_qty,0) AS "Approved Qty", COALESCE(r.actual_received_qty,0) AS "Received Qty",
+            GREATEST(COALESCE(NULLIF(r.audit_approved_qty,0), r.req_qty, 0) - COALESCE(r.actual_received_qty,0), 0) AS "Remaining Qty",
+            COALESCE(lk.q,0) AS "Linked Receipts Qty", COALESCE(r.status,'') AS "Status", COALESCE(r.budget_month,'') AS "Budget Month",
+            COALESCE(x.q,0) AS "Issued Qty (same Req/SR No)", COALESCE(x.secs,'') AS "Issue Section(s)"
+        FROM requisition_tracking r
+        LEFT JOIN (SELECT req_id, SUM(qty) AS q FROM req_receipt_links GROUP BY req_id) lk ON lk.req_id=r.id
+        LEFT JOIN (SELECT i.factory_name, i.req_no, i.iname, i.pid, i.q, i.secs FROM iss i) x
+          ON x.factory_name=r.factory_name AND x.req_no=r.req_no
+         AND (x.iname=LOWER(TRIM(r.item_name)) OR (x.pid<>'' AND x.pid=LOWER(TRIM(COALESCE(r.prod_id,'')))))
+        WHERE 1=1{f}{d}{rn} ORDER BY r.id DESC LIMIT 1500""", ftp + fp + dp + rp + fp + dp + rp)
+    if df.empty:
+        return df
+    fl = []
+    for r in df.to_dict("records"):
+        req, ap, rc, lk_, iq = (float(r[k] or 0) for k in ("Requested Qty", "Approved Qty", "Received Qty", "Linked Receipts Qty", "Issued Qty (same Req/SR No)"))
+        cap = ap if ap > 0 else req
+        x = []
+        if iq > cap + AM_EPS:
+            x.append("Excess issue (more than approved/requested)")
+        if iq > AM_EPS and ap <= AM_EPS:
+            x.append("Unapproved issue (not audit-approved)")
+        if rc > cap + AM_EPS:
+            x.append("Requisition over-received")
+        if abs(rc - lk_) > AM_EPS and (lk_ > AM_EPS or rc > AM_EPS):
+            x.append("Received qty differs from linked receipts")
+        dp_, sc = str(r["Department"]).strip().lower(), str(r["Issue Section(s)"]).strip().lower()
+        if dp_ and sc and dp_ not in sc and not any(s.strip() and (s.strip() in dp_ or dp_ in s.strip()) for s in sc.split(",")):
+            x.append("Issue section differs from requisition department")
+        fl.append(_am_flag_str(x))
+    df["Flags"] = fl
+    return df
+
+
+def _am_chk_no_sr(fac, d1, d2):
+    f, fp = _am_fsql(fac)
+    d, dp = period_sql("t.date", d1, d2)
+    return _am_df(f"""SELECT t.id AS "TX", t.factory_name AS "Unit", t.date AS "Date", t.item_name AS "Item", t.qty AS "Qty", COALESCE(t.section,'') AS "Section",
+            COALESCE(t.officer_name,'') AS "Entered By", t.trans_type AS "Type"
+        FROM transactions t WHERE t.trans_type IN ('Issued','Internal Issue') AND COALESCE(TRIM(t.req_no),'')=''{f}{d} ORDER BY t.id DESC LIMIT 500""", fp + dp)
+
+
+def _am_chk_dup_issue(fac, d1, d2):
+    f, fp = _am_fsql(fac)
+    d, dp = period_sql("t.date", d1, d2)
+    return _am_df(f"""SELECT t.factory_name AS "Unit", t.date AS "Date", t.time AS "Time", t.item_name AS "Item", t.qty AS "Qty", COALESCE(t.req_no,'') AS "Req/SR No",
+            COALESCE(t.section,'') AS "Section", COUNT(*) AS "Entries", STRING_AGG('TX-' || t.id, ', ' ORDER BY t.id) AS "Transactions",
+            ((COUNT(*)-1) * t.qty * COALESCE(MAX(i.unit_price),0))::float8 AS "Possible double-count ৳"
+        FROM transactions t LEFT JOIN inventory i ON i.sl_no=t.sl_no AND i.factory_name=t.factory_name
+        WHERE t.trans_type IN ('Issued','Internal Issue'){f}{d}
+        GROUP BY t.factory_name, t.date, t.time, t.sl_no, t.item_name, t.qty, COALESCE(t.req_no,''), COALESCE(t.section,'') HAVING COUNT(*)>1
+        ORDER BY t.date DESC LIMIT 500""", fp + dp)
+
+
+def _am_chk_issue_map(fac, d1, d2):
+    f, fp = _am_fsql(fac)
+    d, dp = period_sql("t.date", d1, d2)
+    return _am_df(f"""SELECT t.id AS "TX", t.factory_name AS "Unit", t.date AS "Date", t.req_no AS "Req/SR No", t.item_name AS "Issued Item", t.prod_id AS "Issued Code",
+            r.item_name AS "Requisition Item", r.prod_id AS "Requisition Code", t.qty AS "Issued Qty"
+        FROM transactions t JOIN requisition_tracking r ON r.factory_name=t.factory_name AND r.req_no=t.req_no AND LOWER(TRIM(r.item_name))=LOWER(TRIM(t.item_name))
+        WHERE t.trans_type IN ('Issued','Internal Issue') AND COALESCE(TRIM(t.req_no),'')<>'' AND COALESCE(TRIM(t.prod_id),'')<>'' AND COALESCE(TRIM(r.prod_id),'')<>''
+          AND LOWER(TRIM(t.prod_id))<>LOWER(TRIM(r.prod_id)){f}{d} ORDER BY t.id DESC LIMIT 500""", fp + dp)
+
+
+def _am_chk_sr_missing(fac, d1, d2):
+    f, fp = _am_fsql(fac)
+    d, dp = period_sql("t.date", d1, d2)
+    return _am_df(f"""SELECT t.factory_name AS "Unit", t.req_no AS "Req/SR No", MIN(t.date) AS "First Issue Date", COUNT(*) AS "Issue Lines", SUM(t.qty) AS "Total Qty"
+        FROM transactions t WHERE t.trans_type IN ('Issued','Internal Issue') AND COALESCE(TRIM(t.req_no),'')<>''{f}{d}
+          AND NOT EXISTS (SELECT 1 FROM requisition_tracking r WHERE r.factory_name=t.factory_name AND r.req_no=t.req_no)
+        GROUP BY t.factory_name, t.req_no ORDER BY MIN(t.id) DESC LIMIT 500""", fp + dp)
+
+
+def _am_chk_ri_flag(flag):
+    def fn(fac, d1, d2):
+        df = _am_req_vs_issue(fac, d1, d2)
+        return df[df["Flags"].str.contains(flag, regex=False)].drop(columns=["Flags", "_rid"]) if not df.empty else df
+    return fn
+
+
+AM_REQ_CHECKS = [
+    ("Issue without Req/SR No", _am_chk_no_sr, "Medium", "Department Issue", "Issue discrepancy",
+     "Issue / internal-issue transactions that have no Requisition (SR) number."),
+    ("Excess issue (more than approved/requested)", _am_chk_ri_flag("Excess issue"), "High", "Department Issue", "Issue discrepancy",
+     "Quantity issued against a Req/SR No is more than the requisition's approved (or requested) quantity for the same item."),
+    ("Unapproved issue (requisition not audit-approved)", _am_chk_ri_flag("Unapproved issue"), "High", "Department Issue", "Issue discrepancy",
+     "Issued against a requisition line whose audit-approved quantity is still zero."),
+    ("Duplicate issue", _am_chk_dup_issue, "High", "Department Issue", "Issue discrepancy",
+     "Identical issue entries (same date, time, item, quantity, SR no and section)."),
+    ("Wrong department (issue section vs requisition dept)", _am_chk_ri_flag("Issue section differs"), "Low", "Department Issue", "Issue discrepancy",
+     "Section written on the issue differs from the department of the requisition line (names are compared loosely)."),
+    ("Wrong product mapping (issue vs requisition code)", _am_chk_issue_map, "High", "Department Issue", "Mapping / data error",
+     "Same item name but different ERP code on the issue and on the requisition line."),
+    ("Requisition received qty mismatch", _am_chk_ri_flag("Received qty differs"), "Medium", "Requisition", "Requisition discrepancy",
+     "Received quantity on the requisition line differs from the sum of receipts linked to it (old lines from before linking may appear)."),
+    ("Incorrect requisition allocation (over-received line)", _am_chk_ri_flag("Requisition over-received"), "High", "Requisition", "Requisition discrepancy",
+     "Requisition line has received more than approved/requested."),
+    ("Req/SR No not found in requisition list", _am_chk_sr_missing, "Low", "Department Issue", "Requisition discrepancy",
+     "Issue slips whose Req/SR No does not exist in the requisition tracker (may be a stock-only slip)."),
+]
+
+
+# ---------------------------------------------------------------- BUDGET audit queries (same formula as the Budget tab: issued qty x inventory unit price, by inventory category)
+def _am_months_between(d1, d2):
+    out, y, m = [], d1.year, d1.month
+    while (y, m) <= (d2.year, d2.month) and len(out) < 36:
+        out.append(f"{y}-{m:02d}")
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
+
+
+def _am_budget_table(fac, d1, d2):
+    """Department / Budget line x month: Allocated, Spent, Remaining, Utilisation %, Over-budget amount. Each issue transaction is counted ONCE."""
+    f, fp = _am_fsql(fac)
+    d, dp = period_sql("t.date", d1, d2)
+    spent = _am_df(f"""SELECT t.factory_name, i.category AS category_name, TO_CHAR({_sql_date('t.date')}, 'YYYY-MM') AS ym, SUM(t.qty*COALESCE(i.unit_price,0))::float8 AS spent
+        FROM transactions t JOIN inventory i ON t.sl_no=i.sl_no AND t.factory_name=i.factory_name
+        WHERE t.trans_type IN ('Issued','Internal Issue'){f}{d} GROUP BY 1,2,3""", fp + dp)
+    fb, fbp = _am_fsql(fac, "b")
+    bud = _am_df(f"SELECT factory_name, COALESCE(department_name,'') AS department_name, category_name, COALESCE(allocated_budget,0) AS allocated_budget "
+                 f"FROM category_budgets b WHERE 1=1{fb}", fbp)
+    months = _am_months_between(d1, d2) if d1 else sorted({m for m in spent["ym"].dropna()}) if not spent.empty else []
+    rows, seen = [], set()
+    for b in bud.to_dict("records"):
+        for m in months:
+            s = 0.0
+            if not spent.empty:
+                s = float(spent.loc[(spent["factory_name"] == b["factory_name"]) & (spent["category_name"] == b["category_name"]) & (spent["ym"] == m), "spent"].sum())
+            seen.add((b["factory_name"], b["category_name"], m))
+            rows.append((b["factory_name"], b["department_name"], b["category_name"], m, float(b["allocated_budget"]), s))
+    if not spent.empty:
+        for r in spent.to_dict("records"):
+            if r["ym"] and (r["factory_name"], r["category_name"], r["ym"]) not in seen and float(r["spent"] or 0) > 0:
+                rows.append((r["factory_name"], "(no budget line)", r["category_name"], r["ym"], 0.0, float(r["spent"])))
+    out = pd.DataFrame(rows, columns=["Unit", "Department", "Budget Line", "Budget Month", "Allocated Budget", "Spent Amount"])
+    if out.empty:
+        return out
+    out["Remaining Budget"] = out["Allocated Budget"] - out["Spent Amount"]
+    out["Utilization %"] = [round(s / a * 100, 1) if a > 0 else (100.0 if s > 0 else 0.0) for a, s in zip(out["Allocated Budget"], out["Spent Amount"])]
+    out["Over-budget Amount"] = [max(s - a, 0.0) for a, s in zip(out["Allocated Budget"], out["Spent Amount"])]
+    out["Status"] = ["⚪ No budget line" if (a <= 0 and s > 0) else "🔴 Over budget" if s > a + 0.5 else "🟡 80%+ used" if (a > 0 and s >= a * 0.8) else "🟢 Within budget"
+                     for a, s in zip(out["Allocated Budget"], out["Spent Amount"])]
+    return out[(out["Allocated Budget"] > 0) | (out["Spent Amount"] > 0)].sort_values(["Budget Month", "Over-budget Amount"], ascending=[False, False]).reset_index(drop=True)
+
+
+def _am_chk_over_budget(fac, d1, d2):
+    t = _am_budget_table(fac, d1, d2)
+    return t[t["Over-budget Amount"] > 0.5].drop(columns=["Status"]) if not t.empty else t
+
+
+def _am_chk_wrong_bm(fac, d1, d2):
+    f, fp = _am_fsql(fac, "r")
+    d, dp = period_sql("r.req_date", d1, d2)
+    rd = _sql_date("r.req_date")
+    return _am_df("SELECT r.id AS \"_rid\", r.factory_name AS \"Unit\", r.req_no AS \"Req No\", COALESCE(r.department,'') AS \"Department\", r.req_date AS \"Req Date\", "
+                  "r.budget_month AS \"Budget Month\", r.item_name AS \"Item\", COALESCE(r.req_qty,0) AS \"Req Qty\" FROM requisition_tracking r "
+                  f"WHERE COALESCE(r.budget_month,'') ~ {_AM_BM_RE} AND {rd} IS NOT NULL "
+                  f"AND (TO_DATE(r.budget_month || '-01', 'YYYY-MM-DD') < DATE_TRUNC('month', {rd}) "
+                  f"OR TO_DATE(r.budget_month || '-01', 'YYYY-MM-DD') > DATE_TRUNC('month', {rd}) + INTERVAL '2 months'){f}{d} ORDER BY r.id DESC LIMIT 500", fp + dp)
+
+
+def _am_chk_wrong_dept(fac, d1, d2):
+    f, fp = _am_fsql(fac, "r")
+    d, dp = period_sql("r.req_date", d1, d2)
+    return _am_df(f"""SELECT DISTINCT r.id AS "_rid", r.factory_name AS "Unit", r.req_no AS "Req No", r.req_date AS "Req Date", r.department AS "Requisition Dept",
+            r.budget_category AS "Budget Category", b.department_name AS "Budget Dept", r.item_name AS "Item", COALESCE(r.req_qty,0) AS "Req Qty"
+        FROM requisition_tracking r JOIN category_budgets b ON b.factory_name=r.factory_name AND LOWER(TRIM(b.category_name))=LOWER(TRIM(r.budget_category))
+        WHERE COALESCE(TRIM(r.budget_category),'')<>'' AND COALESCE(TRIM(r.department),'')<>'' AND COALESCE(TRIM(b.department_name),'')<>''
+          AND POSITION(LOWER(TRIM(r.department)) IN LOWER(b.department_name))=0 AND POSITION(LOWER(TRIM(b.department_name)) IN LOWER(TRIM(r.department)))=0{f}{d}
+        ORDER BY r.id DESC LIMIT 500""", fp + dp)
+
+
+def _am_chk_wrong_amount(fac, d1, d2):
+    f, fp = _am_fsql(fac)
+    d, dp = period_sql("t.date", d1, d2)
+    return _am_df(f"""SELECT t.id AS "TX", t.factory_name AS "Unit", t.date AS "Date", t.item_name AS "Item", t.qty AS "Qty", t.unit_price_at_tx AS "Rate at Transaction",
+            i.unit_price AS "Current Inventory Rate", ROUND(((i.unit_price - t.unit_price_at_tx) * t.qty)::numeric, 2)::float8 AS "Amount Difference ৳"
+        FROM transactions t JOIN inventory i ON i.sl_no=t.sl_no AND i.factory_name=t.factory_name
+        WHERE t.trans_type IN ('Issued','Internal Issue') AND t.unit_price_at_tx IS NOT NULL AND t.unit_price_at_tx>0 AND i.unit_price>0
+          AND ABS(i.unit_price - t.unit_price_at_tx) > 0.01 * t.unit_price_at_tx{f}{d} ORDER BY ABS((i.unit_price - t.unit_price_at_tx) * t.qty) DESC LIMIT 500""", fp + dp)
+
+
+def _am_chk_req_issue_budget(fac, d1, d2):
+    df = _am_req_vs_issue(fac, d1, d2)
+    if df.empty:
+        return df
+    df = df[df["Flags"].str.contains("Excess issue", regex=False)].copy()
+    if df.empty:
+        return df.drop(columns=["Flags", "_rid"])
+    f, fp = _am_fsql(fac, "i")
+    inv = q_c(f"SELECT i.factory_name, LOWER(TRIM(COALESCE(i.prod_id,''))) AS pid, LOWER(TRIM(i.item_name)) AS nm, COALESCE(i.unit_price,0) AS p FROM inventory i WHERE 1=1{f}", tuple(fp))
+    by_code = {(x["factory_name"], x["pid"]): float(x["p"]) for x in inv if x["pid"]}
+    by_name = {(x["factory_name"], x["nm"]): float(x["p"]) for x in inv}
+    vals = []
+    for r in df.to_dict("records"):
+        p = by_code.get((r["Unit"], str(r["ERP Code"]).strip().lower())) or by_name.get((r["Unit"], str(r["Item"]).strip().lower())) or 0.0
+        cap = float(r["Approved Qty"]) if float(r["Approved Qty"]) > 0 else float(r["Requested Qty"])
+        vals.append(round(max(float(r["Issued Qty (same Req/SR No)"]) - cap, 0.0) * p, 2))
+    df["Excess Issue Value ৳"] = vals
+    return df[["Unit", "Req No", "Department", "Item", "Requested Qty", "Approved Qty", "Issued Qty (same Req/SR No)", "Excess Issue Value ৳"]].sort_values("Excess Issue Value ৳", ascending=False)
+
+
+AM_BUDGET_CHECKS = [
+    ("Over-budget spending", _am_chk_over_budget, "High", "Budget", "Budget deviation", "Spent amount of a budget line in a month is above its allocated budget (spent = issued qty x inventory price, as in the Budget tab)."),
+    ("Wrong budget month (requisition line)", _am_chk_wrong_bm, "Medium", "Budget", "Budget deviation", "Budget month of the requisition line is earlier than the requisition date's month, or more than 2 months after it."),
+    ("Wrong department allocation (requisition vs budget line)", _am_chk_wrong_dept, "Low", "Budget", "Budget deviation", "Requisition department differs from the department that owns the budget line it is charged to (names compared loosely)."),
+    ("Duplicate budget deduction (duplicate issue)", _am_chk_dup_issue, "High", "Budget", "Budget deviation", "Identical issue entries each deduct budget - the extra amount is the possible double count."),
+    ("Incorrect transaction amount (rate differs)", _am_chk_wrong_amount, "Medium", "Budget", "Budget deviation", "Issue rate saved at transaction time differs from the inventory rate used by the Budget tab by more than 1%."),
+    ("Requisition / issue budget mismatch (excess issue value)", _am_chk_req_issue_budget, "High", "Budget", "Budget deviation", "Value of quantity issued above the approved/requested requisition quantity."),
+]
+
+
+# ---------------------------------------------------------------- generic exception panel (table + export + 'create finding')
+def _am_exception_panel(key, checks, fac, d1, d2, can_work):
+    labels = [c[0] for c in checks]
+    st.markdown("**🔎 Audit checks**")
+    c1, c2 = st.columns([3, 1])
+    pick = c1.selectbox("Check", labels, key=f"{key}_pick", label_visibility="collapsed")
+    if c2.button("📋 Run all checks (counts)", key=f"{key}_all", use_container_width=True):
+        with st.spinner("Checking..."):
+            st.session_state[f"{key}_counts"] = pd.DataFrame(
+                [{"Check": c[0], "Exceptions": (0 if (r := c[1](fac, d1, d2)) is None else len(r)), "Default severity": c[2]} for c in checks])
+    cnt = st.session_state.get(f"{key}_counts")
+    if cnt is not None:
+        st.dataframe(cnt, hide_index=True, use_container_width=True)
+    chk = checks[labels.index(pick)]
+    df = chk[1](fac, d1, d2)
+    st.caption(f"ℹ {chk[5]}")
+    if df is None or df.empty:
+        st.success("✅ Ei check-e kono exception paoa jayni (selected unit / period-e).")
+        return
+    show = df.drop(columns=[c for c in df.columns if str(c).startswith("_")])
+    st.markdown(f"**{len(show):,} exception**" + (" (first 500 / 1,500 shown - narrow the period)" if len(show) >= 500 else ""))
+    st.dataframe(show, hide_index=True, use_container_width=True, height=min(90 + 35 * len(show), 520))
+    export_buttons(show, re.sub(r"[^a-z0-9]+", "_", pick.lower()).strip("_")[:40], pick)
+    if can_work:
+        with st.expander("➕ Ei exception theke Audit Finding toiri korun"):
+            idx = st.selectbox("Row", list(range(len(show))), key=f"{key}_row",
+                               format_func=lambda i: f"#{i + 1} · " + " · ".join(str(v) for v in list(show.iloc[i].values)[:4]))
+            row = show.iloc[int(idx)]
+            desc = f"{pick}: " + "; ".join(f"{k}={v}" for k, v in list(row.items())[:8])
+            _am_finding_form(f"{key}_nf", prefill={"module": chk[3], "category": chk[4], "severity": chk[2], "description": desc,
+                                                   "factory_name": str(row.get("Unit", fac or "") or ""), "source_ref": f"{key}:{pick}"})
+
+
+# ---------------------------------------------------------------- WRITERS (each one = one database transaction: business row + activity-log row, rollback together)
+def _am_var(system, physical):
+    v = round(float(physical) - float(system), 6)
+    return v, ("Matched" if abs(v) <= AM_EPS else "Shortage" if v < 0 else "Excess")
+
+
+@tx
+def am_save_verification(rows, audit_date, auditor, plan_no, files):
+    """rows = [{fac, sl_no, physical, remarks}]. System stock is read from inventory here (never from the screen). Inventory is NOT changed."""
+    if not _am_guard("work"):
+        return False
+    if not rows:
+        raise ValueError("Kono physical count deya nei.")
+    ref = plan_no or _am_next("PSV")
+    n = nv = 0
+    for r in rows:
+        inv = q("""SELECT sl_no, COALESCE(prod_id,'') AS prod_id, item_name, COALESCE(size,'') AS size, COALESCE(department,'') AS department,
+                   COALESCE(current_stock,0) AS stock, COALESCE(unit_name,'') AS unit_name, COALESCE(unit_price,0) AS price
+                   FROM inventory WHERE sl_no=%s AND factory_name=%s""", (int(r["sl_no"]), r["fac"]))
+        if not inv:
+            raise ValueError(f"SL {r['sl_no']} inventory-te paoa jayni.")
+        i = inv[0]
+        phys = float(r["physical"])
+        if phys < 0:
+            raise ValueError("Physical count negative hote pare na.")
+        var, vt = _am_var(i["stock"], phys)
+        run("""INSERT INTO audit_stock_verify (audit_ref, audit_date, factory_name, department, sl_no, prod_id, item_name, size, erp_code, unit_name, unit_price,
+               system_stock, physical_count, variance, variance_type, auditor, remarks, status, created_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'Completed',%s)""",
+            (ref, audit_date, r["fac"], i["department"], i["sl_no"], i["prod_id"], i["item_name"], i["size"], i["prod_id"], i["unit_name"], i["price"],
+             float(i["stock"]), phys, var, vt, auditor, (r.get("remarks") or "").strip(), _am_now()))
+        n += 1
+        if vt != "Matched":
+            nv += 1
+            _am_log("STOCK_VERIFIED_VARIANCE", "Physical Stock", f"{r['fac']}/SL{i['sl_no']}", {"system_stock": float(i["stock"])},
+                    {"physical_count": phys, "variance": var, "type": vt}, f"{ref} {r.get('remarks') or ''}".strip())
+    _am_save_evidence("stock_verify", ref, files)
+    _am_log("STOCK_VERIFICATION_SAVED", "Physical Stock", ref, None, {"items": n, "with_variance": nv, "audit_date": str(audit_date)}, "Physical verification (inventory NOT changed)")
+    return ref
+
+
+@tx
+def am_create_finding(d):
+    if not _am_guard("work"):
+        return False
+    if not (d.get("description") or "").strip():
+        raise ValueError("Finding description likhun.")
+    no = _am_next("AF")
+    run("""INSERT INTO audit_findings (finding_no, audit_ref, finding_date, factory_name, department, module, category, description, severity, financial_impact,
+           responsible_person, recommendation, target_date, status, source_ref, created_by, created_at, updated_by, updated_at)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'Open',%s,%s,%s,%s,%s)""",
+        (no, d.get("audit_ref", ""), d["finding_date"], d.get("factory_name", ""), d.get("department", ""), d.get("module", ""), d.get("category", ""),
+         d["description"].strip(), d["severity"], float(d.get("financial_impact") or 0), (d.get("responsible_person") or "").strip(),
+         (d.get("recommendation") or "").strip(), d.get("target_date"), d.get("source_ref", ""), _am_user(), _am_now(), _am_user(), _am_now()))
+    fid = run("SELECT id FROM audit_findings WHERE finding_no=%s", (no,))[0][0]
+    _am_save_evidence("finding", no, d.get("files"))
+    _am_log("FINDING_CREATED", "Findings", no, None, {k: d.get(k) for k in ("severity", "department", "module", "category", "status")} | {"status": "Open"},
+            d["description"].strip()[:300])
+    return no if fid else None
+
+
+@tx
+def am_set_finding_status(fid, new_status, note):
+    if not _am_guard("finding_status"):
+        return False
+    f = q("SELECT finding_no, status, responsible_person FROM audit_findings WHERE id=%s FOR UPDATE", (int(fid),))
+    if not f:
+        raise ValueError("Finding paoa jayni.")
+    f = f[0]
+    if new_status in ("Verified", "Closed"):
+        if (f["responsible_person"] or "").strip().lower() in (_am_user() or "").lower() and f["responsible_person"]:
+            raise ValueError("Responsible person nijer finding Verify / Close korte parbe na - onno auditor lagbe.")
+        open_capa = q("SELECT 1 FROM audit_capa WHERE finding_id=%s AND status NOT IN ('Verified','Closed') LIMIT 1", (int(fid),))
+        if open_capa:
+            raise ValueError("Ei finding-er CAPA ekhono Verified / Closed hoyni - CAPA workflow-te verify korun.")
+    if f["status"] == new_status:
+        return True
+    run("UPDATE audit_findings SET status=%s, updated_by=%s, updated_at=%s WHERE id=%s", (new_status, _am_user(), _am_now(), int(fid)))
+    _am_log("FINDING_STATUS", "Findings", f["finding_no"], {"status": f["status"]}, {"status": new_status}, note or "")
+    return True
+
+
+@tx
+def am_create_capa(fid, d):
+    if not _am_guard("work"):
+        return False
+    f = q("SELECT finding_no, status, department FROM audit_findings WHERE id=%s FOR UPDATE", (int(fid),))
+    if not f:
+        raise ValueError("Finding paoa jayni.")
+    if not (d.get("responsible_person") or "").strip():
+        raise ValueError("Responsible person din.")
+    no = _am_next("CAPA")
+    run("""INSERT INTO audit_capa (capa_no, finding_id, responsible_person, department, root_cause, corrective_action, preventive_action, target_date, remarks, progress,
+           status, created_by, created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,'Action Assigned',%s,%s,%s)""",
+        (no, int(fid), d["responsible_person"].strip(), d.get("department") or f[0]["department"], d.get("root_cause", ""), d.get("corrective_action", ""),
+         d.get("preventive_action", ""), d["target_date"], d.get("remarks", ""), _am_user(), _am_now(), _am_now()))
+    if f[0]["status"] in ("Open", "Under Review"):
+        run("UPDATE audit_findings SET status='Action Required', updated_by=%s, updated_at=%s WHERE id=%s", (_am_user(), _am_now(), int(fid)))
+    _am_save_evidence("capa", no, d.get("files"))
+    _am_log("CAPA_ASSIGNED", "CAPA", no, None, {"finding": f[0]["finding_no"], "responsible": d["responsible_person"], "target_date": str(d["target_date"])})
+    return no
+
+
+@tx
+def am_update_capa(cid, progress, remarks, files):
+    if not _am_guard("capa_update"):
+        return False
+    c = q("SELECT capa_no, finding_id, status, progress FROM audit_capa WHERE id=%s FOR UPDATE", (int(cid),))
+    if not c or c[0]["status"] in ("Verified", "Closed"):
+        raise ValueError("Ei CAPA ar update kora jabe na.")
+    c = c[0]
+    st_new = "In Progress" if c["status"] == "Action Assigned" else c["status"]
+    run("UPDATE audit_capa SET progress=%s, remarks=%s, status=%s, updated_at=%s WHERE id=%s", (int(progress), remarks or "", st_new, _am_now(), int(cid)))
+    if st_new == "In Progress":
+        run("UPDATE audit_findings SET status='In Progress', updated_by=%s, updated_at=%s WHERE id=%s AND status IN ('Open','Under Review','Action Required')",
+            (_am_user(), _am_now(), c["finding_id"]))
+    _am_save_evidence("capa", c["capa_no"], files)
+    _am_log("CAPA_PROGRESS", "CAPA", c["capa_no"], {"progress": c["progress"], "status": c["status"]}, {"progress": int(progress), "status": st_new}, remarks or "")
+    return True
+
+
+@tx
+def am_submit_capa(cid, remarks):
+    if not _am_guard("capa_update"):
+        return False
+    c = q("SELECT capa_no, finding_id, status FROM audit_capa WHERE id=%s FOR UPDATE", (int(cid),))
+    if not c or c[0]["status"] not in ("Action Assigned", "In Progress"):
+        raise ValueError("Ei CAPA submit kora jabe na.")
+    if not q("SELECT 1 FROM audit_evidence WHERE ref_type='capa' AND ref_id=%s LIMIT 1", (c[0]["capa_no"],)):
+        raise ValueError("Submit-er age komopokkhe ekta evidence upload korun.")
+    run("UPDATE audit_capa SET status='Submitted for Verification', progress=100, submitted_by=%s, submitted_at=%s, updated_at=%s WHERE id=%s",
+        (_am_user(), _am_now(), _am_now(), int(cid)))
+    run("UPDATE audit_findings SET status='Resolved', updated_by=%s, updated_at=%s WHERE id=%s", (_am_user(), _am_now(), c[0]["finding_id"]))
+    _am_log("CAPA_SUBMITTED", "CAPA", c[0]["capa_no"], {"status": c[0]["status"]}, {"status": "Submitted for Verification"}, remarks or "")
+    return True
+
+
+@tx
+def am_verify_capa(cid, accept, remarks):
+    if not _am_guard("capa_verify"):
+        return False
+    c = q("SELECT capa_no, finding_id, status, responsible_person, submitted_by FROM audit_capa WHERE id=%s FOR UPDATE", (int(cid),))
+    if not c or c[0]["status"] != "Submitted for Verification":
+        raise ValueError("Ei CAPA ekhon verification-er jonno submit kora nei.")
+    c, me = c[0], (_am_user() or "")
+    if me == (c["submitted_by"] or "") or (c["responsible_person"] or "").strip().lower() in (me.lower(), _am_who().lower()):
+        raise ValueError("Je submit koreche / je responsible, se nijei verify korte parbe na - onno auditor lagbe.")
+    if not (remarks or "").strip():
+        raise ValueError("Verification remarks likhun.")
+    if accept:
+        run("UPDATE audit_capa SET status='Verified', verified_by=%s, verified_at=%s, verify_remarks=%s, updated_at=%s WHERE id=%s", (me, _am_now(), remarks, _am_now(), int(cid)))
+        run("UPDATE audit_findings SET status='Verified', updated_by=%s, updated_at=%s WHERE id=%s", (me, _am_now(), c["finding_id"]))
+    else:
+        run("UPDATE audit_capa SET status='In Progress', progress=70, verify_remarks=%s, updated_at=%s WHERE id=%s", (remarks, _am_now(), int(cid)))
+        run("UPDATE audit_findings SET status='In Progress', updated_by=%s, updated_at=%s WHERE id=%s", (me, _am_now(), c["finding_id"]))
+    _am_log("CAPA_VERIFIED" if accept else "CAPA_REJECTED", "CAPA", c["capa_no"], {"status": c["status"]},
+            {"status": "Verified" if accept else "In Progress (rework)"}, remarks)
+    return True
+
+
+@tx
+def am_close_capa(cid, remarks):
+    if not _am_guard("capa_close"):
+        return False
+    c = q("SELECT capa_no, finding_id, status, responsible_person FROM audit_capa WHERE id=%s FOR UPDATE", (int(cid),))
+    if not c or c[0]["status"] != "Verified":
+        raise ValueError("Verified na hole Close kora jay na.")
+    run("UPDATE audit_capa SET status='Closed', closed_by=%s, closed_at=%s, updated_at=%s WHERE id=%s", (_am_user(), _am_now(), _am_now(), int(cid)))
+    run("UPDATE audit_findings SET status='Closed', updated_by=%s, updated_at=%s WHERE id=%s", (_am_user(), _am_now(), c[0]["finding_id"]))
+    _am_log("CAPA_CLOSED", "CAPA", c[0]["capa_no"], {"status": "Verified"}, {"status": "Closed"}, remarks or "")
+    return True
+
+
+@tx
+def am_save_schedule(d):
+    if not _am_guard("schedule"):
+        return False
+    if d["target_date"] < d["start_date"]:
+        raise ValueError("Target date start date-er age hote pare na.")
+    no = _am_next("AP")
+    run("""INSERT INTO audit_schedule (plan_no, factory_name, department, audit_type, auditor, start_date, target_date, status, remarks, created_by, created_at)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,'Planned',%s,%s,%s)""",
+        (no, d.get("factory_name", ""), d.get("department", ""), d["audit_type"], d["auditor"], d["start_date"], d["target_date"], d.get("remarks", ""), _am_user(), _am_now()))
+    _am_log("AUDIT_PLAN_CREATED", "Audit Schedule", no, None, {k: str(d.get(k)) for k in ("audit_type", "department", "auditor", "start_date", "target_date")})
+    return no
+
+
+@tx
+def am_set_schedule_status(pid, status):
+    if not _am_guard("work"):
+        return False
+    p = q("SELECT plan_no, status FROM audit_schedule WHERE id=%s FOR UPDATE", (int(pid),))
+    if not p:
+        raise ValueError("Plan paoa jayni.")
+    run("UPDATE audit_schedule SET status=%s, completed_at=%s WHERE id=%s", (status, _am_now() if status == "Completed" else None, int(pid)))
+    _am_log("AUDIT_PLAN_STATUS", "Audit Schedule", p[0]["plan_no"], {"status": p[0]["status"]}, {"status": status})
+    return True
+
+
+# ---------------------------------------------------------------- CORRECTION WORKFLOW: Request -> Review -> Approval -> Controlled correction -> Log
+def _am_cur_value(corr_type, target_id, fac):
+    """Current value of the field a correction would change (None if the target does not exist)."""
+    m = AM_CORR[corr_type]
+    t, f, k = m["table"], m["field"], m["kind"]
+    if k == "inv":
+        r = q(f"SELECT {f} AS v, item_name FROM inventory WHERE sl_no=%s AND factory_name=%s", (int(target_id), fac))
+    elif k == "link":
+        r = q("SELECT k.req_id AS v, t.item_name FROM req_receipt_links k JOIN transactions t ON t.id=k.tx_id WHERE k.id=%s", (int(target_id),))
+    else:
+        r = q(f"SELECT {f} AS v, item_name FROM {t} WHERE id=%s", (int(target_id),))
+    return (r[0]["v"], r[0]["item_name"]) if r else (None, None)
+
+
+@tx
+def am_request_correction(corr_type, fac, target_id, proposed, reason, finding_id, files):
+    if not _am_guard("work"):
+        return False
+    if corr_type not in AM_CORR:
+        raise ValueError("Correction type thik nei.")
+    if not (reason or "").strip():
+        raise ValueError("Correction-er karon likhun (must).")
+    cur, item = _am_cur_value(corr_type, target_id, fac)
+    if item is None:
+        raise ValueError("Target record paoa jayni.")
+    if str(cur if cur is not None else "").strip() == str(proposed).strip():
+        raise ValueError("Proposed value ager value-r moto - kono poriborton nei.")
+    m = AM_CORR[corr_type]
+    no = _am_next("CR")
+    ref = {"inv": f"{fac} SL {target_id} {item}", "link": f"Receipt link {target_id} {item}"}.get(m["kind"], f"{m['table']} #{target_id} {item}")
+    run("""INSERT INTO audit_correction_requests (cr_no, corr_type, factory_name, target_table, target_id, target_ref, field_name, original_value, proposed_value, reason,
+           finding_id, status, requested_by, requested_role, requested_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'Requested',%s,%s,%s)""",
+        (no, corr_type, fac or "", m["table"], int(target_id), ref, m["field"], "" if cur is None else str(cur), str(proposed).strip(), reason.strip(),
+         finding_id, _am_user(), _am_role(), _am_now()))
+    _am_save_evidence("correction", no, files)
+    _am_log("CORRECTION_REQUESTED", "Correction Center", no, {m["field"]: cur}, {m["field"]: str(proposed).strip()}, reason.strip())
+    return no
+
+
+@tx
+def am_review_correction(crid, accept, note):
+    if not _am_guard("review"):
+        return False
+    c = q("SELECT cr_no, status, requested_by FROM audit_correction_requests WHERE id=%s FOR UPDATE", (int(crid),))
+    if not c or c[0]["status"] != "Requested":
+        raise ValueError("Ei request ekhon review-er jonno nei.")
+    if c[0]["requested_by"] == _am_user():
+        raise ValueError("Nijer request nijei review / approve kora jabe na (self-approval blocked).")
+    if not accept:
+        if not (note or "").strip():
+            raise ValueError("Reject-er karon likhun.")
+        run("UPDATE audit_correction_requests SET status='Rejected', rejected_by=%s, rejected_at=%s, reject_note=%s WHERE id=%s", (_am_user(), _am_now(), note, int(crid)))
+        _am_log("CORRECTION_REJECTED", "Correction Center", c[0]["cr_no"], {"status": "Requested"}, {"status": "Rejected"}, note)
+        return True
+    run("UPDATE audit_correction_requests SET status='Reviewed', reviewed_by=%s, reviewed_at=%s, review_note=%s WHERE id=%s", (_am_user(), _am_now(), note or "", int(crid)))
+    _am_log("CORRECTION_REVIEWED", "Correction Center", c[0]["cr_no"], {"status": "Requested"}, {"status": "Reviewed"}, note or "")
+    return True
+
+
+@tx
+def am_approve_correction(crid, accept, note):
+    if not _am_guard("approve"):
+        return False
+    c = q("SELECT cr_no, corr_type, status, requested_by, reviewed_by FROM audit_correction_requests WHERE id=%s FOR UPDATE", (int(crid),))
+    if not c or c[0]["status"] != "Reviewed":
+        raise ValueError("Review hoyni - age Audit Manager review korbe.")
+    c = c[0]
+    me = _am_user()
+    if c["requested_by"] == me:
+        raise ValueError("Nijer request nijei approve kora jabe na (self-approval blocked).")
+    if AM_CORR[c["corr_type"]]["stock"] and not _am_can("authorise_stock"):
+        raise ValueError("Stock / quantity correction shudhu Store Manager authorise korte pare (existing stock-adjustment authority).")
+    if not accept:
+        if not (note or "").strip():
+            raise ValueError("Reject-er karon likhun.")
+        run("UPDATE audit_correction_requests SET status='Rejected', rejected_by=%s, rejected_at=%s, reject_note=%s WHERE id=%s", (me, _am_now(), note, int(crid)))
+        _am_log("CORRECTION_REJECTED", "Correction Center", c["cr_no"], {"status": "Reviewed"}, {"status": "Rejected"}, note)
+        return True
+    ref = _am_next("APR")
+    run("""UPDATE audit_correction_requests SET status='Approved', approved_by=%s, approved_role=%s, approved_at=%s, approval_note=%s, approval_ref=%s WHERE id=%s""",
+        (me, _am_role(), _am_now(), note or "", ref, int(crid)))
+    _am_log("AUDIT_APPROVAL", "Correction Center", c["cr_no"], {"status": "Reviewed"}, {"status": "Approved"}, note or "", ref)
+    return ref
+
+
+def _am_norm(v):
+    return str(v if v is not None else "").strip()
+
+
+def _am_apply_correction(c):
+    """Runs INSIDE the execute transaction. Re-uses the app's own functions; raises ValueError when anything is not safe."""
+    m = AM_CORR[c["corr_type"]]
+    t, f, k, new = m["table"], m["field"], m["kind"], _am_norm(c["proposed_value"])
+    tid, fac, orig = int(c["target_id"]), c["factory_name"], _am_norm(c["original_value"])
+    note = f"{c['cr_no']} / {c.get('approval_ref', '')}"
+    if k == "req":
+        r = q(f"SELECT id, req_no, item_name, COALESCE({f},'') AS v FROM requisition_tracking WHERE id=%s FOR UPDATE", (tid,))
+        if not r:
+            raise ValueError("Requisition line paoa jayni.")
+        if _am_norm(r[0]["v"]) != orig:
+            raise ValueError("Request-er por value bodle geche - notun request din.")
+        if f == "budget_month" and not re.fullmatch(r"\d{4}-\d{2}", new):
+            raise ValueError("Budget month format YYYY-MM hote hobe.")
+        run(f"UPDATE requisition_tracking SET {f}=%s WHERE id=%s", (new, tid))
+        audit("AUDIT_CORRECTION", f"Req {r[0]['req_no']} / {r[0]['item_name']}: {f} '{orig}' -> '{new}' ({note})")
+    elif k == "tx":
+        r = q("SELECT * FROM transactions WHERE id=%s FOR UPDATE", (tid,))
+        if not r:
+            raise ValueError("Transaction paoa jayni.")
+        tr = r[0]
+        if _am_norm(tr.get(f)) != orig:
+            raise ValueError("Request-er por value bodle geche - notun request din.")
+        if f in ("supplier_name", "challan_no"):
+            if tr["trans_type"] != "Supplier. Rec":
+                raise ValueError("Supplier / challan shudhu Supplier Receipt-e bodlano jay.")
+            _tx_fields_core(tr, tr["date"], tr["notes"], challan=new if f == "challan_no" else None, supplier=new if f == "supplier_name" else None)
+        elif f in ("erp_code", "erp_sl_ref"):
+            run(f"UPDATE transactions SET {f}=%s WHERE id=%s", (new, tid))
+        elif f == "qty":
+            nq = float(new)
+            if nq <= 0:
+                raise ValueError("Quantity 0-er beshi hote hobe.")
+            pc_edit_tx.__wrapped__(tid, nq, tr["date"], tr["notes"])          # existing stock-aware edit (checks negative stock, re-allocates requisition receipts)
+        audit("AUDIT_CORRECTION", f"TX-{tid} {tr['trans_type']} {tr['item_name']}: {f} '{orig}' -> '{new}' ({note})")
+    elif k == "link":
+        lk = q("SELECT k.id, k.tx_id, k.req_id, k.qty, t.factory_name, t.date, t.prod_id FROM req_receipt_links k JOIN transactions t ON t.id=k.tx_id WHERE k.id=%s FOR UPDATE", (tid,))
+        if not lk:
+            raise ValueError("Receipt link paoa jayni.")
+        lk = lk[0]
+        if _am_norm(lk["req_id"]) != orig:
+            raise ValueError("Request-er por allocation bodle geche - notun request din.")
+        nr = q("SELECT id, factory_name, COALESCE(budget_category,'') AS bc FROM requisition_tracking WHERE id=%s FOR UPDATE", (int(new),))
+        if not nr or nr[0]["factory_name"] != lk["factory_name"]:
+            raise ValueError("Notun requisition line oi unit-er hote hobe.")
+        q_old = float(lk["qty"])
+        run("UPDATE requisition_tracking SET actual_received_qty=GREATEST(COALESCE(actual_received_qty,0)-%s,0) WHERE id=%s", (q_old, int(lk["req_id"])))
+        run("DELETE FROM req_receipt_links WHERE id=%s", (tid,))
+        res = _req_alloc_to(lk["factory_name"], int(new), q_old, lk["date"], int(lk["tx_id"]), nr[0]["bc"])
+        if not res or abs(res[1] - q_old) > AM_EPS:
+            raise ValueError("Notun requisition line-e ei pura quantity nite parche na (pending qty kom) - rollback.")
+        audit("AUDIT_CORRECTION", f"Receipt link {tid} (TX-{lk['tx_id']}): requisition line {orig} -> {new}, qty {q_old:g} ({note})")
+    elif k == "inv":
+        r = q("SELECT sl_no, prod_id, item_name, COALESCE(current_stock,0) AS stock, COALESCE(erp_status,'') AS es FROM inventory WHERE sl_no=%s AND factory_name=%s FOR UPDATE", (tid, fac))
+        if not r:
+            raise ValueError("Inventory item paoa jayni.")
+        if f == "current_stock":
+            if abs(float(r[0]["stock"]) - float(orig)) > AM_EPS:
+                raise ValueError("Stock request-er por bodle geche - notun verification / request din.")
+            nq = float(new)
+            if nq < 0:
+                raise ValueError("Stock negative hote pare na.")
+            pc_adjust_to_count(fac, tid, nq, f"AUDIT-{c['cr_no']}", f"Audit correction {note}")      # existing authorised stock-adjustment (writes the Stock Adjustment transaction)
+        else:
+            ok = {x["v"] for x in q("SELECT DISTINCT COALESCE(erp_status,'') AS v FROM inventory")} | {"ERP Pending", "ERP GRN Done"}
+            if new not in ok:
+                raise ValueError("ERP status-er value valid noy.")
+            if r[0]["es"] != orig:
+                raise ValueError("ERP status request-er por bodle geche.")
+            run("UPDATE inventory SET erp_status=%s WHERE sl_no=%s AND factory_name=%s", (new, tid, fac))
+            audit("AUDIT_CORRECTION", f"{fac} SL {tid} {r[0]['item_name']}: erp_status '{orig}' -> '{new}' ({note})")
+    else:
+        raise ValueError("Unsupported correction.")
+    return f"{f}: '{orig}' -> '{new}'"
+
+
+@tx
+def _am_execute_tx(crid):
+    if not _am_guard("approve"):
+        return False
+    c = q("SELECT * FROM audit_correction_requests WHERE id=%s FOR UPDATE", (int(crid),))
+    if not c or c[0]["status"] != "Approved":
+        raise ValueError("Approved na hole execute kora jay na.")
+    c = c[0]
+    me = _am_user()
+    if c["requested_by"] == me:
+        raise ValueError("Nijer request nijei execute kora jabe na (self-approval blocked).")
+    if AM_CORR[c["corr_type"]]["stock"] and not _am_can("authorise_stock"):
+        raise ValueError("Stock / quantity correction shudhu Store Manager execute korte pare.")
+    try:
+        result = _am_apply_correction(c)
+    except Exception as ex:
+        st.session_state["_am_last_err"] = str(ex)
+        raise
+    run("UPDATE audit_correction_requests SET status='Executed', executed_by=%s, executed_at=%s, exec_result=%s WHERE id=%s", (me, _am_now(), result, int(crid)))
+    _am_log("CORRECTION_EXECUTED", f"Correction Center", c["cr_no"], {c["field_name"]: c["original_value"]}, {c["field_name"]: c["proposed_value"]},
+            c["reason"], c["approval_ref"])
+    return result
+
+
+@tx
+def _am_mark_failed(crid, msg):
+    c = q("SELECT cr_no FROM audit_correction_requests WHERE id=%s", (int(crid),))
+    if c:
+        run("UPDATE audit_correction_requests SET exec_result=%s WHERE id=%s AND status='Approved'", (f"Execution failed (rolled back): {msg}"[:400], int(crid)))
+        _am_log("CORRECTION_EXECUTION_FAILED", "Correction Center", c[0]["cr_no"], None, {"error": msg[:300]}, "Rolled back - business data unchanged")
+    return True
+
+
+def am_execute_correction(crid):
+    """Controlled correction: everything (business change + request status + activity log) commits together, or nothing does."""
+    try:
+        _req_bm_ensure()
+    except Exception:
+        pass
+    st.session_state.pop("_am_last_err", None)
+    res = _am_execute_tx(crid)
+    if res is None:
+        _am_mark_failed(crid, st.session_state.get("_am_last_err", "see error above"))
+    return res
+
+
+# ---------------------------------------------------------------- shared UI pieces
+_AM_CSS = """<style>
+.am-hero{display:flex;align-items:center;gap:16px;padding:16px 22px;border-radius:18px;margin:2px 0 12px;color:#fff;
+ background:linear-gradient(120deg,#07142F,#13367F 62%,#0F766E);border:1px solid #C9A24B}
+.am-hero .ic{width:50px;height:50px;border-radius:14px;display:flex;align-items:center;justify-content:center;font-size:24px;background:rgba(255,255,255,.14)}
+.am-hero .t{font-size:20px;font-weight:800;letter-spacing:.3px}.am-hero .s{font-size:12.5px;opacity:.85;margin-top:2px}
+.am-sev{display:inline-block;padding:1px 9px;border-radius:99px;font-size:12px;font-weight:700}
+.am-ba td,.am-ba th{padding:4px 8px;border:1px solid #CBD5E1;font-size:13px;vertical-align:top}.am-ba th{background:#EEF2F7}
+.am-ba .chg td.b{background:#FEE2E2}.am-ba .chg td.a{background:#DCFCE7}
+</style>"""
+
+
+def _am_val_str(v):
+    return "" if v is None else str(v)
+
+
+def _am_ba_html(prev, new):
+    """Before / After table for one log row (JSON dicts); plain text shown as is. Legacy rows pass prev=new=None -> 'not recorded'."""
+    def load(x):
+        if x is None or x == "":
+            return None
+        try:
+            v = json.loads(x)
+            return v if isinstance(v, dict) else {"value": v}
+        except Exception:
+            return {"value": x}
+    a, b = load(prev), load(new)
+    if a is None and b is None:
+        return "<i>Before / After value not recorded for this event (legacy activity - history is not available).</i>"
+    keys = list((a or {}).keys()) + [k for k in (b or {}) if k not in (a or {})]
+    e = html_lib.escape
+    rows = "".join(f"<tr class='{'chg' if _am_val_str((a or {}).get(k)) != _am_val_str((b or {}).get(k)) else ''}'><td>{e(str(k))}</td>"
+                   f"<td class='b'>{e(_am_val_str((a or {}).get(k)))}</td><td class='a'>{e(_am_val_str((b or {}).get(k)))}</td></tr>" for k in keys)
+    return f"<table class='am-ba'><tr><th>Field</th><th>Before</th><th>After</th></tr>{rows}</table>"
+
+
+def _am_evidence_ui(ref_type, ref_id, key, can_add=True):
+    ev = q("SELECT id, file_name, uploaded_by, uploaded_at FROM audit_evidence WHERE ref_type=%s AND ref_id=%s ORDER BY id", (ref_type, str(ref_id)))
+    if ev:
+        pick = st.selectbox("📎 Evidence files", [e["id"] for e in ev], key=f"{key}_evp",
+                            format_func=lambda i: next(f"{e['file_name']} · {e['uploaded_by']} · {e['uploaded_at']}" for e in ev if e["id"] == i))
+        row = q("SELECT file_name, file_data FROM audit_evidence WHERE id=%s", (int(pick),))
+        if row and row[0]["file_data"] is not None:
+            st.download_button("⬇ Download evidence", bytes(row[0]["file_data"]), row[0]["file_name"], key=f"{key}_evd")
+    else:
+        st.caption("Kono evidence upload kora nei.")
+    if can_add:
+        up = st.file_uploader("Evidence add korun (max 5 MB each)", accept_multiple_files=True, key=f"{key}_evu")
+        if up and st.button("📎 Upload", key=f"{key}_evb"):
+            try:
+                files = [_am_att(f) for f in up]
+            except ValueError as ex:
+                st.error(str(ex))
+                return
+            if am_add_evidence(ref_type, ref_id, files):
+                done("Evidence upload hoyeche.")
+
+
+def _am_finding_form(key, prefill=None):
+    p = prefill or {}
+    c = st.columns(3)
+    fac = c[0].selectbox("Unit", [""] + list(FACTORIES), index=([""] + list(FACTORIES)).index(p.get("factory_name", "")) if p.get("factory_name", "") in ([""] + list(FACTORIES)) else 0, key=f"{key}_fac")
+    depts = [""] + _am_depts()
+    dept = c[1].selectbox("Department", depts, key=f"{key}_dep")
+    fdate = c[2].date_input("Finding date", value=local_now().date(), key=f"{key}_fd")
+    c = st.columns(3)
+    mod = c[0].selectbox("Module", AM_MODULES, index=AM_MODULES.index(p["module"]) if p.get("module") in AM_MODULES else 0, key=f"{key}_mod")
+    cat = c[1].selectbox("Category", AM_FIND_CATS, index=AM_FIND_CATS.index(p["category"]) if p.get("category") in AM_FIND_CATS else 0, key=f"{key}_cat")
+    sev = c[2].selectbox("Severity", AM_SEVERITY, index=AM_SEVERITY.index(p.get("severity", "Medium")), key=f"{key}_sev")
+    desc = st.text_area("Finding description *", value=p.get("description", ""), key=f"{key}_desc")
+    c = st.columns(3)
+    imp = c[0].number_input("Financial impact (৳, if known)", min_value=0.0, step=100.0, key=f"{key}_imp")
+    resp = c[1].text_input("Responsible person", key=f"{key}_resp")
+    tgt = c[2].date_input("Target resolution date", value=local_now().date() + timedelta(days=14), key=f"{key}_tgt")
+    rec = st.text_area("Recommendation", key=f"{key}_rec")
+    aref = st.text_input("Audit reference (optional, e.g. plan no.)", key=f"{key}_aref")
+    up = st.file_uploader("Supporting evidence", accept_multiple_files=True, key=f"{key}_up")
+    ok = st.checkbox("Ami confirm korchi - ei finding save hobe", key=f"{key}_ok")
+    if st.button("💾 Save Finding", key=f"{key}_save", type="primary", disabled=not ok):
+        try:
+            files = [_am_att(f) for f in (up or [])]
+        except ValueError as ex:
+            st.error(str(ex))
+            return
+        no = am_create_finding({"finding_date": fdate, "factory_name": fac, "department": dept, "module": mod, "category": cat, "description": desc,
+                                "severity": sev, "financial_impact": imp, "responsible_person": resp, "recommendation": rec, "target_date": tgt,
+                                "audit_ref": aref, "source_ref": p.get("source_ref", ""), "files": files})
+        if no and no is not True:
+            done(f"✅ Finding {no} save hoyeche.")
+
+
+def _am_kpi(items):
+    st.markdown(_DBX_CSS + '<div class="dbx-grid">' + "".join(_dbx_card(i[0], i[1], i[2], html_lib.escape(i[3]), i[4]) for i in items) + "</div>", unsafe_allow_html=True)
+
+
+def _am_dwhere(col, d1, d2):
+    return (f" AND {col} BETWEEN %s AND %s", [d1, d2]) if d1 else ("", [])
+
+
+# ---------------------------------------------------------------- 1. DASHBOARD (all figures come from the database)
+def _am_dashboard():
+    st.markdown("#### 📊 Audit Dashboard")
+    c = st.columns([1.2, 1.2, 1.2])
+    fac = _am_unit_pick("amd_fac")
+    dept = c[1].selectbox("Department", ["All departments"] + _am_depts(), key="amd_dept")
+    stat = c[2].selectbox("Finding status", ["All"] + list(AM_FIND_STATUS), key="amd_stat")
+    d1, d2, label = report_period("amd", default="সব সময়", label="📅 Period (month / year / date)")
+    fw_, fwp = (" AND f.factory_name=%s", [fac]) if fac else ("", [])
+    dw_, dwp = (" AND f.department=%s", [dept]) if dept != "All departments" else ("", [])
+    sw_, swp = (" AND f.status=%s", [stat]) if stat != "All" else ("", [])
+    fd, fdp = _am_dwhere("f.finding_date", d1, d2)
+    fnd = _am_df(f"SELECT f.severity, f.status, f.department, f.finding_date, COUNT(*) AS n FROM audit_findings f WHERE 1=1{fw_}{dw_}{sw_}{fd} GROUP BY 1,2,3,4",
+                 fwp + dwp + swp + fdp)
+    cap = _am_df(f"""SELECT c.status, c.target_date, c.department FROM audit_capa c JOIN audit_findings f ON f.id=c.finding_id WHERE 1=1{fw_}{dw_}{fd}""", fwp + dwp + fdp)
+    sw2, sw2p = (" AND factory_name=%s", [fac]) if fac else ("", [])
+    sd, sdp = (" AND department=%s", [dept]) if dept != "All departments" else ("", [])
+    sdd, sddp = _am_dwhere("start_date", d1, d2)
+    sch = _am_df(f"SELECT status, department, start_date, target_date, COUNT(*) AS n FROM audit_schedule WHERE 1=1{sw2}{sd}{sdd} GROUP BY 1,2,3,4", sw2p + sdp + sddp)
+    today = local_now().date()
+
+    def cnt(df, cond=None):
+        if df is None or df.empty:
+            return 0
+        return int((df[cond]["n"] if cond is not None else df["n"]).sum())
+    tot_a = cnt(sch, sch["status"] != "Cancelled") if not sch.empty else 0
+    pend_a = cnt(sch, sch["status"].isin(["Planned", "In Progress"])) if not sch.empty else 0
+    comp_a = cnt(sch, sch["status"] == "Completed") if not sch.empty else 0
+
+    def sev(s):
+        return cnt(fnd, fnd["severity"] == s) if not fnd.empty else 0
+
+    def sev_open(s):
+        return cnt(fnd, (fnd["severity"] == s) & fnd["status"].isin(AM_UNRESOLVED)) if not fnd.empty else 0
+    unres = cnt(fnd, fnd["status"].isin(AM_UNRESOLVED)) if not fnd.empty else 0
+    awaiting = cnt(fnd, fnd["status"] == "Resolved") if not fnd.empty else 0
+    cpend = int(cap["status"].isin(AM_CAPA_PENDING).sum()) if not cap.empty else 0
+    cover = int(((cap["status"].isin(AM_CAPA_PENDING)) & (pd.to_datetime(cap["target_date"]).dt.date < today)).sum()) if not cap.empty else 0
+    _am_kpi([("🗓", "Total Audits", f"{tot_a:,}", "Audit plans (excl. cancelled)", "blue"), ("⏳", "Pending Audits", f"{pend_a:,}", "Planned + In progress", "amber"),
+             ("✅", "Completed Audits", f"{comp_a:,}", "Status Completed", "green"), ("🔴", "Critical Findings", f"{sev('Critical'):,}", f"{sev_open('Critical')} unresolved", "red"),
+             ("🟠", "High Priority", f"{sev('High'):,}", f"{sev_open('High')} unresolved", "amber"), ("🟡", "Medium Priority", f"{sev('Medium'):,}", f"{sev_open('Medium')} unresolved", "violet"),
+             ("🟢", "Low Priority", f"{sev('Low'):,}", f"{sev_open('Low')} unresolved", "teal"),
+             ("❗", "Unresolved Findings", f"{unres:,}", f"+ {awaiting} awaiting verification", "red"),
+             ("🛠", "Corrective Actions Pending", f"{cpend:,}", "Assigned / in progress / submitted", "amber"),
+             ("⏰", "Overdue Corrective Actions", f"{cover:,}", "Target date passed, not verified", "red")])
+    if cover:
+        st.error(f"⏰ {cover} ti corrective action overdue - CAPA section dekhun.")
+    cr = q("SELECT COUNT(*) FILTER (WHERE status IN ('Requested','Reviewed')) AS pend, COUNT(*) FILTER (WHERE status='Approved') AS appr FROM audit_correction_requests")[0]
+    st.caption(f"Correction requests: {cr['pend']} review/approval-er opekkhay · {cr['appr']} approved (execute baki). Period: {label}. Unresolved = Open / Under Review / Action Required / In Progress.")
+    st.markdown("**🏢 Department-wise Audit Summary**")
+    depts = {}
+    if not fnd.empty:
+        for r in fnd.to_dict("records"):
+            d_ = depts.setdefault(r["department"] or "(none)", {"Department": r["department"] or "(none)", "Findings": 0, "Unresolved": 0, "Critical/High": 0, "Audits": 0, "Pending CAPA": 0, "Overdue CAPA": 0})
+            d_["Findings"] += int(r["n"])
+            d_["Unresolved"] += int(r["n"]) if r["status"] in AM_UNRESOLVED else 0
+            d_["Critical/High"] += int(r["n"]) if r["severity"] in ("Critical", "High") else 0
+    if not sch.empty:
+        for r in sch.to_dict("records"):
+            depts.setdefault(r["department"] or "(none)", {"Department": r["department"] or "(none)", "Findings": 0, "Unresolved": 0, "Critical/High": 0, "Audits": 0, "Pending CAPA": 0, "Overdue CAPA": 0})["Audits"] += int(r["n"])
+    if not cap.empty:
+        for r in cap.to_dict("records"):
+            d_ = depts.setdefault(r["department"] or "(none)", {"Department": r["department"] or "(none)", "Findings": 0, "Unresolved": 0, "Critical/High": 0, "Audits": 0, "Pending CAPA": 0, "Overdue CAPA": 0})
+            if r["status"] in AM_CAPA_PENDING:
+                d_["Pending CAPA"] += 1
+                if pd.to_datetime(r["target_date"]).date() < today:
+                    d_["Overdue CAPA"] += 1
+    if depts:
+        st.dataframe(pd.DataFrame(list(depts.values())).sort_values("Unresolved", ascending=False), hide_index=True, use_container_width=True)
+    else:
+        st.info("Ei filter-e kono audit / finding record nei.")
+    st.markdown("**📆 Monthly Audit Summary**")
+    mrows = {}
+    for r in (fnd.to_dict("records") if not fnd.empty else []):
+        if r["finding_date"] is not None:
+            m = str(r["finding_date"])[:7]
+            x = mrows.setdefault(m, {"Month": m, "Audits planned": 0, "Findings": 0, "Findings closed": 0, "Stock verifications": 0, "Stock variances": 0})
+            x["Findings"] += int(r["n"])
+            x["Findings closed"] += int(r["n"]) if r["status"] in ("Verified", "Closed") else 0
+    for r in (sch.to_dict("records") if not sch.empty else []):
+        m = str(r["start_date"])[:7]
+        mrows.setdefault(m, {"Month": m, "Audits planned": 0, "Findings": 0, "Findings closed": 0, "Stock verifications": 0, "Stock variances": 0})["Audits planned"] += int(r["n"])
+    vw, vwp = (" AND factory_name=%s", [fac]) if fac else ("", [])
+    vd, vdp = (" AND department=%s", [dept]) if dept != "All departments" else ("", [])
+    vdd, vddp = _am_dwhere("audit_date", d1, d2)
+    for r in q_c(f"SELECT TO_CHAR(audit_date,'YYYY-MM') AS m, COUNT(*) AS n, COUNT(*) FILTER (WHERE variance_type<>'Matched') AS v FROM audit_stock_verify WHERE 1=1{vw}{vd}{vdd} GROUP BY 1",
+                 tuple(vwp + vdp + vddp)):
+        x = mrows.setdefault(r["m"], {"Month": r["m"], "Audits planned": 0, "Findings": 0, "Findings closed": 0, "Stock verifications": 0, "Stock variances": 0})
+        x["Stock verifications"], x["Stock variances"] = int(r["n"]), int(r["v"])
+    if mrows:
+        mdf = pd.DataFrame(list(mrows.values())).sort_values("Month", ascending=False)
+        st.dataframe(mdf, hide_index=True, use_container_width=True)
+        st.bar_chart(mdf.set_index("Month")[["Findings", "Findings closed"]])
+    else:
+        st.caption("Monthly data nei.")
+
+
+# ---------------------------------------------------------------- 2. PHYSICAL STOCK VERIFICATION (never changes inventory)
+def _am_inv_page(fac, dept, search, offset, limit, pending_from=None, pending_to=None):
+    w, p = " WHERE i.factory_name=%s", [fac]
+    if dept:
+        w += " AND i.department=%s"
+        p.append(dept)
+    if search:
+        w += " AND (i.item_name ILIKE %s OR i.prod_id ILIKE %s OR CAST(i.sl_no AS TEXT)=%s)"
+        p += [f"%{search}%", f"%{search}%", search.strip()]
+    if pending_from:
+        w += " AND NOT EXISTS (SELECT 1 FROM audit_stock_verify v WHERE v.factory_name=i.factory_name AND v.sl_no=i.sl_no AND v.audit_date BETWEEN %s AND %s)"
+        p += [pending_from, pending_to]
+    tot = q(f"SELECT COUNT(*) AS n FROM inventory i{w}", tuple(p))[0]["n"]
+    df = _am_df(f"""SELECT i.sl_no AS "SL No", COALESCE(i.prod_id,'') AS "ERP Code", i.item_name AS "Item", COALESCE(i.size,'') AS "Size", COALESCE(i.department,'') AS "Department",
+                    COALESCE(i.unit_name,'') AS "UOM", COALESCE(i.current_stock,0) AS "System Stock", COALESCE(i.unit_price,0) AS "Rate"
+                    FROM inventory i{w} ORDER BY i.item_name, i.sl_no LIMIT %s OFFSET %s""", p + [limit, offset])
+    return int(tot), df
+
+
+def _am_stock_section():
+    st.markdown("#### 📦 Physical Stock Verification")
+    st.info("Physical verification shudhu record rakhe - **inventory stock automatic bodlay na**. Stock bodlate hole 'Correction Center'-e request din.", icon="🛡")
+    sub = lazy_tab_select(["📝 Item-wise", "📋 Bulk", "⏳ Pending", "✅ Completed", "📉 Variance Summary"], "lz_am_sv")
+    c = st.columns([1.3, 1.3, 1.3, 1.5])
+    fac = c[0].selectbox("🏭 Factory / Location", list(FACTORIES), key="amsv_fac")
+    depts = [""] + [r["d"] for r in q_c("SELECT DISTINCT COALESCE(department,'') AS d FROM inventory WHERE factory_name=%s AND COALESCE(department,'')<>'' ORDER BY 1", (fac,))]
+    dept = c[1].selectbox("Department / Store", depts, key="amsv_dept", format_func=lambda x: x or "All")
+    adate = c[2].date_input("Audit date", value=local_now().date(), key="amsv_date")
+    plans = q("SELECT plan_no, audit_type FROM audit_schedule WHERE status IN ('Planned','In Progress') AND audit_type='Physical Stock Audit' ORDER BY id DESC LIMIT 30")
+    plan = c[3].selectbox("Audit plan (optional)", [""] + [p["plan_no"] for p in plans], key="amsv_plan", format_func=lambda x: x or "— new reference —")
+    p1, p2 = adate.replace(day=1), adate
+    can = _am_can("work")
+    if sub == 0:
+        s = st.text_input("🔎 Search item (name / ERP code / SL no)", key="amsv_s")
+        tot, df = _am_inv_page(fac, dept, s, 0, 40)
+        if df.empty:
+            st.info("Kono item paoa jayni.")
+            return
+        st.caption(f"{tot:,} item match - prothom 40 ti dekhano hocche, search diye chhoto korun.")
+        sl = st.selectbox("Item", list(df["SL No"]), key="amsv_item", format_func=lambda x: f"SL {x} · " + " · ".join(str(v) for v in df[df["SL No"] == x][["ERP Code", "Item", "Size"]].iloc[0].values))
+        it = df[df["SL No"] == sl].iloc[0]
+        k = st.columns(3)
+        k[0].metric("System stock", f"{float(it['System Stock']):g} {it['UOM']}")
+        try:
+            phys = k[1].number_input("Physical count *", min_value=0.0, value=None, step=1.0, format="%g", key=f"amsv_ph_{sl}")
+        except TypeError:
+            phys = k[1].number_input("Physical count *", min_value=0.0, step=1.0, format="%g", key=f"amsv_ph_{sl}")
+        if phys is not None:
+            v, vt = _am_var(it["System Stock"], phys)
+            k[2].metric(f"Variance · {vt}", f"{v:+g}")
+        rem = st.text_input("Remarks", key=f"amsv_rm_{sl}")
+        up = st.file_uploader("Supporting evidence", accept_multiple_files=True, key="amsv_up1")
+        ok = st.checkbox("Ami confirm korchi - ei physical count save hobe (stock bodlabe na)", key="amsv_ok1")
+        if st.button("💾 Save verification", key="amsv_save1", type="primary", disabled=not (can and ok and phys is not None)):
+            try:
+                files = [_am_att(f) for f in (up or [])]
+            except ValueError as ex:
+                st.error(str(ex))
+                return
+            ref = am_save_verification([{"fac": fac, "sl_no": int(sl), "physical": float(phys), "remarks": rem}], adate, _am_who(), plan, files)
+            if ref and ref is not True:
+                done(f"✅ Verification {ref} save hoyeche.")
+        if not can:
+            st.caption("🔒 Apnar level-e shudhu dekha jay.")
+    elif sub == 1:
+        s = st.text_input("🔎 Search item", key="amsv_sb")
+        only_p = st.checkbox("Shudhu ei mase ekhono verify hoyni emon item", value=True, key="amsv_op")
+        tot0 = q("SELECT COUNT(*) AS n FROM inventory WHERE factory_name=%s", (fac,))[0]["n"]
+        off, lim = _am_pager("amsv_b", tot0 if not s else tot0, 40)
+        tot, df = _am_inv_page(fac, dept, s, off, lim, p1 if only_p else None, p2 if only_p else None)
+        if df.empty:
+            st.success("Ei filter-e verify korar moto item nei.")
+            return
+        ed_df = df[["SL No", "ERP Code", "Item", "Size", "UOM", "System Stock"]].copy()
+        ed_df["Physical Count"] = None
+        ed_df["Remarks"] = ""
+        ed = st.data_editor(ed_df, hide_index=True, use_container_width=True, key=f"amsv_ed_{fac}_{dept}_{s}_{off}_{int(only_p)}",
+                            disabled=["SL No", "ERP Code", "Item", "Size", "UOM", "System Stock"],
+                            column_config={"Physical Count": st.column_config.NumberColumn(min_value=0.0, format="%g")})
+        filled = ed[ed["Physical Count"].notna()]
+        if not filled.empty:
+            pv = filled.copy()
+            pv["Variance"] = pv["Physical Count"].astype(float) - pv["System Stock"].astype(float)
+            pv["Status"] = ["Matched" if abs(x) <= AM_EPS else "Shortage" if x < 0 else "Excess" for x in pv["Variance"]]
+            st.dataframe(pv[["SL No", "Item", "System Stock", "Physical Count", "Variance", "Status"]], hide_index=True, use_container_width=True)
+        up = st.file_uploader("Supporting evidence (whole batch)", accept_multiple_files=True, key="amsv_upb")
+        ok = st.checkbox(f"Ami confirm korchi - {len(filled)} ti item-er count save hobe (stock bodlabe na)", key="amsv_okb")
+        if st.button("💾 Save bulk verification", key="amsv_saveb", type="primary", disabled=not (can and ok and not filled.empty)):
+            try:
+                files = [_am_att(f) for f in (up or [])]
+            except ValueError as ex:
+                st.error(str(ex))
+                return
+            rows = [{"fac": fac, "sl_no": int(r["SL No"]), "physical": float(r["Physical Count"]), "remarks": r["Remarks"]} for r in filled.to_dict("records")]
+            ref = am_save_verification(rows, adate, _am_who(), plan, files)
+            if ref and ref is not True:
+                done(f"✅ {len(rows)} item verified - ref {ref}.")
+    elif sub == 2:
+        s = st.text_input("🔎 Search", key="amsv_sp")
+        d1_, d2_, lab = report_period("amsv_pp", default="এই মাস", label="📅 Verification period")
+        d1_, d2_ = d1_ or p1, d2_ or p2
+        tot, _ = _am_inv_page(fac, dept, s, 0, 1, d1_, d2_)
+        off, lim = _am_pager("amsv_p", tot)
+        _, df = _am_inv_page(fac, dept, s, off, lim, d1_, d2_)
+        all_n = q("SELECT COUNT(*) AS n FROM inventory WHERE factory_name=%s", (fac,))[0]["n"]
+        st.metric("Pending verification", f"{tot:,} / {all_n:,} item", f"{lab}")
+        st.dataframe(df, hide_index=True, use_container_width=True)
+        export_buttons(df, "pending_stock_verification", "Pending Stock Verification")
+    elif sub == 3:
+        d1_, d2_, lab = report_period("amsv_cp", default="এই মাস", label="📅 Verification period")
+        c2 = st.columns(3)
+        vt = c2[0].selectbox("Variance type", ["All", "Matched", "Shortage", "Excess"], key="amsv_vt")
+        s = c2[1].text_input("🔎 Search", key="amsv_sc")
+        w, p = " WHERE factory_name=%s", [fac]
+        for cond, val in ((" AND department=%s", dept), (" AND variance_type=%s", vt if vt != "All" else None)):
+            if val:
+                w += cond
+                p.append(val)
+        if s:
+            w += " AND (item_name ILIKE %s OR prod_id ILIKE %s OR audit_ref ILIKE %s)"
+            p += [f"%{s}%"] * 3
+        if d1_:
+            w += " AND audit_date BETWEEN %s AND %s"
+            p += [d1_, d2_]
+        tot = q(f"SELECT COUNT(*) AS n FROM audit_stock_verify{w}", tuple(p))[0]["n"]
+        off, lim = _am_pager("amsv_c", tot)
+        df = _am_df(f"""SELECT id AS "ID", audit_ref AS "Audit Ref", audit_date AS "Audit Date", factory_name AS "Factory", department AS "Department", sl_no AS "SL No",
+                        erp_code AS "ERP Code", item_name AS "Product", system_stock AS "System Stock", physical_count AS "Physical Count", variance AS "Variance",
+                        variance_type AS "Variance Type", auditor AS "Auditor", remarks AS "Remarks", correction_ref AS "Correction Ref"
+                        FROM audit_stock_verify{w} ORDER BY id DESC LIMIT %s OFFSET %s""", p + [lim, off])
+        st.dataframe(df, hide_index=True, use_container_width=True)
+        export_buttons(df, "stock_verification", "Physical Stock Verification")
+        vrow = df[df["Variance Type"] != "Matched"] if not df.empty else df
+        if not vrow.empty:
+            with st.expander("📎 Evidence / 🛠 Stock correction request"):
+                vid = st.selectbox("Verification record", list(vrow["ID"]), key="amsv_cv",
+                                   format_func=lambda i: f"#{i} · " + " · ".join(str(x) for x in vrow[vrow["ID"] == i][["Product", "Variance Type", "Variance"]].iloc[0].values))
+                rec = vrow[vrow["ID"] == vid].iloc[0]
+                _am_evidence_ui("stock_verify", rec["Audit Ref"], "amsv_ev", can)
+                reason = st.text_input("Correction reason", value=f"Physical verification {rec['Audit Ref']}: system {rec['System Stock']:g}, counted {rec['Physical Count']:g}", key="amsv_cr")
+                if st.button("🛠 Stock correction request pathan", key="amsv_crb", disabled=not can):
+                    cr = am_request_correction("Stock variance correction", rec["Factory"], int(rec["SL No"]), f"{float(rec['Physical Count']):g}", reason, None, [])
+                    if cr and cr is not True:
+                        run_ = am_set_corr_ref(int(vid), cr)
+                        done(f"✅ Correction request {cr} toiri hoyeche - Correction Center-e review hobe.")
+    else:
+        d1_, d2_, lab = report_period("amsv_vp", default="এই মাস", label="📅 Period")
+        w, p = " WHERE factory_name=%s", [fac]
+        if d1_:
+            w += " AND audit_date BETWEEN %s AND %s"
+            p += [d1_, d2_]
+        df = _am_df(f"""SELECT COALESCE(department,'') AS "Department", COUNT(*) AS "Items Verified", COUNT(*) FILTER (WHERE variance_type='Matched') AS "Matched",
+                        COUNT(*) FILTER (WHERE variance_type='Shortage') AS "Shortage Items", COUNT(*) FILTER (WHERE variance_type='Excess') AS "Excess Items",
+                        COALESCE(SUM(CASE WHEN variance<0 THEN variance*unit_price END),0)::float8 AS "Shortage Value ৳",
+                        COALESCE(SUM(CASE WHEN variance>0 THEN variance*unit_price END),0)::float8 AS "Excess Value ৳"
+                        FROM audit_stock_verify{w} GROUP BY 1 ORDER BY 4 DESC""", p)
+        if df.empty:
+            st.info("Ei period-e kono verification nei.")
+            return
+        _am_kpi([("📦", "Items verified", f"{int(df['Items Verified'].sum()):,}", lab, "blue"), ("🟢", "Matched", f"{int(df['Matched'].sum()):,}", "", "green"),
+                 ("🔻", "Shortage", f"{int(df['Shortage Items'].sum()):,}", _pur_money(df['Shortage Value ৳'].sum()), "red"),
+                 ("🔺", "Excess", f"{int(df['Excess Items'].sum()):,}", _pur_money(df['Excess Value ৳'].sum()), "amber")])
+        st.dataframe(df, hide_index=True, use_container_width=True)
+        export_buttons(df, "stock_variance_summary", "Stock Variance Summary")
+
+
+@tx
+def am_set_corr_ref(vid, cr_no):
+    run("UPDATE audit_stock_verify SET correction_ref=%s WHERE id=%s AND COALESCE(correction_ref,'')=''", (cr_no, int(vid)))
+    return True
+
+
+# ---------------------------------------------------------------- 3-5. PURCHASE / REQUISITION / BUDGET audit sections
+def _am_purchase_section():
+    st.markdown("#### 🛒 Purchase & Supplier Receipt Audit")
+    try:
+        _pur_ensure()
+    except Exception as ex:
+        st.error(f"Purchase tables ready kora jayni: {ex}")
+        return
+    fac = _am_unit_pick("amp_fac")
+    d1, d2, lab = report_period("amp", default="এই মাস", label="📅 Period (PO date / receipt date)")
+    sub = lazy_tab_select(["🔎 Exceptions", "⚖ PO vs Receipt", "🏢 Supplier-wise", "🧾 Challan-wise", "📅 Date-wise"], "lz_am_pu")
+    if sub == 0:
+        _am_exception_panel("amp_x", AM_PURCHASE_CHECKS, fac, d1, d2, _am_can("work"))
+    elif sub == 1:
+        df = _am_po_compare(fac, d1, d2)
+        if df.empty:
+            st.info("Ei period-e kono PO nei.")
+            return
+        only = st.checkbox("Shudhu flagged line", value=True, key="amp_only")
+        v = df[df["Flags"] != ""] if only else df
+        st.caption(f"{len(v):,} line · Challan qty = Purchase Material Receiving-e deya qty; Store Received = linked supplier receipts; ERP/GRN = GRN Done qty.")
+        st.dataframe(v, hide_index=True, use_container_width=True, height=min(90 + 35 * len(v), 520))
+        export_buttons(v, "po_vs_receipt", "PO vs Receipt Audit")
+    else:
+        f, fp = _am_fsql(fac)
+        d, dp = period_sql("t.date", d1, d2)
+        if sub == 2:
+            df = _am_df(f"""SELECT COALESCE(NULLIF(TRIM(t.supplier_name),''),'(no supplier)') AS "Supplier", COUNT(*) AS "Receipt Lines", COUNT(DISTINCT t.challan_no) AS "Challans",
+                            SUM(t.qty) AS "Total Qty", COUNT(*) FILTER (WHERE COALESCE(t.erp_grn_status,'')='Pending') AS "GRN Pending",
+                            COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM req_receipt_links k WHERE k.tx_id=t.id)) AS "Unlinked"
+                            FROM transactions t WHERE t.trans_type='Supplier. Rec'{f}{d} GROUP BY 1 ORDER BY 2 DESC LIMIT 500""", fp + dp)
+        elif sub == 3:
+            df = _am_df(f"""SELECT t.factory_name AS "Unit", COALESCE(t.supplier_name,'') AS "Supplier", COALESCE(NULLIF(TRIM(t.challan_no),''),'(no challan)') AS "Challan", MIN(t.date) AS "Date",
+                            COUNT(*) AS "Lines", SUM(t.qty) AS "Total Qty", STRING_AGG(DISTINCT t.erp_grn_status, ', ') AS "GRN Status"
+                            FROM transactions t WHERE t.trans_type='Supplier. Rec'{f}{d} GROUP BY 1,2,3 ORDER BY MIN(t.id) DESC LIMIT 500""", fp + dp)
+        else:
+            df = _am_df(f"""SELECT t.date AS "Date", COUNT(*) AS "Receipt Lines", COUNT(DISTINCT t.supplier_name) AS "Suppliers", SUM(t.qty) AS "Total Qty",
+                            COUNT(*) FILTER (WHERE COALESCE(t.erp_grn_status,'')='Pending') AS "GRN Pending"
+                            FROM transactions t WHERE t.trans_type='Supplier. Rec'{f}{d} GROUP BY 1 ORDER BY MIN(t.id) DESC LIMIT 500""", fp + dp)
+        st.dataframe(df, hide_index=True, use_container_width=True)
+        export_buttons(df, "receipt_audit_" + ["supplier", "challan", "date"][sub - 2], "Supplier Receipt Audit")
+
+
+def _am_requisition_section():
+    st.markdown("#### 📑 Requisition & Department Issue Audit")
+    fac = _am_unit_pick("amr_fac")
+    d1, d2, lab = report_period("amr", default="এই মাস", label="📅 Period (requisition date / issue date)")
+    sub = lazy_tab_select(["🔎 Exceptions", "📋 Requisition vs Issue", "🧬 Req → Issue history"], "lz_am_ri")
+    if sub == 0:
+        _am_exception_panel("amr_x", AM_REQ_CHECKS, fac, d1, d2, _am_can("work"))
+    elif sub == 1:
+        df = _am_req_vs_issue(fac, d1, d2)
+        if df.empty:
+            st.info("Ei period-e requisition nei.")
+            return
+        only = st.checkbox("Shudhu flagged line", value=False, key="amr_only")
+        v = (df[df["Flags"] != ""] if only else df).drop(columns=["_rid"])
+        st.caption("Issued Qty = oi Req/SR No-te same item-er issue transaction-er joma. Remaining = Approved (na thakle Requested) − Received.")
+        st.dataframe(v, hide_index=True, use_container_width=True, height=min(90 + 35 * len(v), 520))
+        export_buttons(v, "requisition_vs_issue", "Requisition vs Issue Audit")
+    else:
+        c = st.columns(2)
+        f2 = c[0].selectbox("Unit", list(FACTORIES), key="amr_hf")
+        reqs = [r["req_no"] for r in q_c("SELECT DISTINCT req_no FROM requisition_tracking WHERE factory_name=%s AND COALESCE(req_no,'')<>'' ORDER BY 1 DESC LIMIT 400", (f2,))]
+        rn = c[1].selectbox("Requisition no", reqs, key="amr_hr") if reqs else None
+        if not rn:
+            st.info("Requisition nei.")
+            return
+        lines = _am_req_vs_issue(f2, None, None, rn)
+        st.markdown("**1) Requisition lines**")
+        st.dataframe(lines.drop(columns=["_rid", "Flags"]) if not lines.empty else lines, hide_index=True, use_container_width=True)
+        st.markdown("**2) Receipts linked to this requisition (Supplier Receipt)**")
+        st.dataframe(_am_df("""SELECT t.id AS "TX", t.date AS "Date", t.supplier_name AS "Supplier", t.challan_no AS "Challan", t.item_name AS "Item", k.qty AS "Linked Qty", t.erp_grn_status AS "GRN"
+                               FROM req_receipt_links k JOIN transactions t ON t.id=k.tx_id JOIN requisition_tracking r ON r.id=k.req_id
+                               WHERE r.factory_name=%s AND r.req_no=%s ORDER BY t.id""", (f2, rn)), hide_index=True, use_container_width=True)
+        st.markdown("**3) Issues with this Req/SR No**")
+        st.dataframe(_am_df("""SELECT t.id AS "TX", t.date AS "Issue Date", t.time AS "Time", t.item_name AS "Item", t.qty AS "Issued Qty", t.section AS "Section", t.officer_name AS "By", t.trans_type AS "Type"
+                               FROM transactions t WHERE t.factory_name=%s AND t.req_no=%s AND t.trans_type IN ('Issued','Internal Issue') ORDER BY t.id""", (f2, rn)),
+                     hide_index=True, use_container_width=True)
+
+
+def _am_budget_section():
+    st.markdown("#### 💰 Department Budget Audit")
+    fac = _am_unit_pick("amb_fac")
+    d1, d2, lab = report_period("amb", default="এই মাস", label="📅 Budget month / period")
+    sub = lazy_tab_select(["📊 Budget table", "🔎 Exceptions"], "lz_am_bu")
+    if sub == 0:
+        df = _am_budget_table(fac, d1, d2)
+        if df.empty:
+            st.info("Ei period-e budget / spending nei.")
+            return
+        _am_kpi([("💰", "Allocated", _pur_money(df["Allocated Budget"].sum()), lab, "blue"), ("🧾", "Spent", _pur_money(df["Spent Amount"].sum()), "Issued qty × inventory rate", "amber"),
+                 ("📉", "Remaining", _pur_money(df["Remaining Budget"].sum()), "", "green"), ("🔴", "Over-budget", _pur_money(df["Over-budget Amount"].sum()), f"{int((df['Over-budget Amount'] > 0.5).sum())} line", "red")])
+        st.dataframe(df, hide_index=True, use_container_width=True, height=min(90 + 35 * len(df), 520))
+        export_buttons(df, "budget_audit", "Department Budget Audit")
+        dep = df.groupby(["Unit", "Department"], as_index=False)[["Allocated Budget", "Spent Amount", "Remaining Budget", "Over-budget Amount"]].sum()
+        dep["Utilization %"] = [round(s / a * 100, 1) if a > 0 else 0.0 for a, s in zip(dep["Allocated Budget"], dep["Spent Amount"])]
+        st.markdown("**Department-wise total**")
+        st.dataframe(dep, hide_index=True, use_container_width=True)
+        st.caption("Hishab Budget tab-er moto: Issued + Internal Issue qty × inventory unit price, inventory category = budget line. Prottek transaction ekbar-i gona hoy.")
+    else:
+        _am_exception_panel("amb_x", AM_BUDGET_CHECKS, fac, d1, d2, _am_can("work"))
+
+
+def _am_budget_trail_section():
+    """The Purchase Management '📒 Budget Trail (Audit)' view, shown here too (same read-only function, nothing duplicated)."""
+    try:
+        _pur_ensure()
+    except Exception as ex:
+        st.error(f"Purchase tables ready kora jayni: {ex}")
+        return
+    unit = st.selectbox("🏭 Unit", ["All units"] + list(FACTORIES), key="am_bt_unit")
+    _pur_audit_trail(unit)
+
+
+# ---------------------------------------------------------------- 6. USER ACTIVITY LOG (structured log + existing legacy audit_logs, read-only)
+AM_LEGACY_GROUPS = {"Login / Logout": ("LOGIN", "LOGOUT"), "Transaction": ("%TRANS%", "%TX%"), "Receipt": ("%RECEIV%", "%RECEIPT%", "%GRN%"), "Issue": ("%ISSUE%",),
+                    "Requisition": ("%REQ%",), "Budget": ("%BUDGET%",), "ERP status": ("%ERP%",), "Stock adjustment": ("%ADJUST%", "%PC_%", "%STOCK%"),
+                    "User / Permission": ("%USER%", "%ROLE%", "%ACL%", "%PASSWORD%", "%ACCESS%")}
+
+
+def _am_log_module(action):
+    a = str(action or "").upper()
+    for mod, pats in AM_LEGACY_GROUPS.items():
+        if any((p.strip("%") in a) if "%" in p else p == a for p in pats):
+            return mod
+    return "Other (legacy)"
+
+
+def _am_activity_section():
+    st.markdown("#### 🕵 User Activity Log (append-only)")
+    st.caption("Structured events (before / after, approval ref, tamper-hash) Audit module theke; sathe app-er puran activity log (read-only). Puran event-e Before/After thake na - 'not recorded' dekhano hoy, kono data toiri kora hoy na. Logout app-e log hoy na.")
+    c = st.columns(4)
+    d1, d2, lab = report_period("amal", default="এই মাস", label="📅 Period")
+    who = c[0].text_input("User", key="amal_u")
+    grp = c[1].selectbox("Activity group", ["All"] + list(AM_LEGACY_GROUPS) + ["Audit module events"], key="amal_g")
+    txt = c[2].text_input("Search record / text", key="amal_t")
+    src = c[3].selectbox("Source", ["Both", "Structured only", "Legacy only"], key="amal_s")
+    page = int(st.number_input("Page", min_value=1, value=1, step=1, key="amal_pg"))
+    need = page * AM_PAGE
+    ts1, ts2 = (f"{d1} 00:00:00", f"{d2} 23:59:59") if d1 else (None, None)
+    rows = []
+    if src != "Legacy only" and grp in ("All", "Audit module events"):
+        w, p = " WHERE 1=1", []
+        if ts1:
+            w += " AND event_ts BETWEEN %s AND %s"
+            p += [ts1, ts2]
+        if who:
+            w += " AND username ILIKE %s"
+            p.append(f"%{who}%")
+        if txt:
+            w += " AND (record_id ILIKE %s OR reason ILIKE %s OR action_type ILIKE %s OR module ILIKE %s)"
+            p += [f"%{txt}%"] * 4
+        for r in q(f"SELECT event_id, event_ts, username, user_role, action_type, module, record_id, prev_value, new_value, reason, approval_ref FROM audit_activity_log{w} ORDER BY id DESC LIMIT %s",
+                   tuple(p + [need])):
+            rows.append({"Event ID": r["event_id"], "Time": r["event_ts"], "User": r["username"], "Role": r["user_role"], "Action": r["action_type"], "Module": r["module"],
+                         "Record": r["record_id"], "Reason / Remarks": r["reason"], "Approval Ref": r["approval_ref"], "_p": r["prev_value"], "_n": r["new_value"], "Source": "Structured"})
+    if src != "Structured only" and grp != "Audit module events":
+        w, p = " WHERE 1=1", []
+        if ts1:
+            w += " AND l.timestamp BETWEEN %s AND %s"
+            p += [ts1, ts2]
+        if who:
+            w += " AND l.username ILIKE %s"
+            p.append(f"%{who}%")
+        if txt:
+            w += " AND (l.details ILIKE %s OR l.action_type ILIKE %s)"
+            p += [f"%{txt}%"] * 2
+        if grp != "All":
+            pats = AM_LEGACY_GROUPS[grp]
+            w += " AND (" + " OR ".join("l.action_type ILIKE %s" if "%" in x else "l.action_type = %s" for x in pats) + ")"
+            p += list(pats)
+        for r in q(f"SELECT l.id, l.timestamp, l.username, COALESCE(u.role,'') AS role, l.action_type, l.details FROM audit_logs l LEFT JOIN users u ON u.username=l.username{w} ORDER BY l.id DESC LIMIT %s",
+                   tuple(p + [need])):
+            rows.append({"Event ID": f"L-{r['id']}", "Time": r["timestamp"], "User": r["username"], "Role": (r["role"] + " (current)") if r["role"] else "", "Action": r["action_type"],
+                         "Module": _am_log_module(r["action_type"]), "Record": "", "Reason / Remarks": r["details"], "Approval Ref": "", "_p": None, "_n": None, "Source": "Legacy"})
+    rows.sort(key=lambda x: str(x["Time"]), reverse=True)
+    pg = rows[(page - 1) * AM_PAGE: page * AM_PAGE]
+    if not pg:
+        st.info("Ei filter-e kono activity nei.")
+        return
+    st.dataframe(pd.DataFrame(pg).drop(columns=["_p", "_n"]), hide_index=True, use_container_width=True, height=min(90 + 35 * len(pg), 520))
+    export_buttons(pd.DataFrame(pg).drop(columns=["_p", "_n"]), "user_activity_log", "User Activity Log")
+    ev = st.selectbox("Before / After dekhun", [r["Event ID"] for r in pg], key="amal_ev")
+    sel = next(r for r in pg if r["Event ID"] == ev)
+    st.markdown(_AM_CSS + _am_ba_html(sel["_p"], sel["_n"]), unsafe_allow_html=True)
+    if _am_can("log_verify") and st.button("🔐 Verify log integrity (hash chain)", key="amal_vf"):
+        prev, bad, n = "", None, 0
+        for r in run("SELECT event_id, event_ts, username, user_role, action_type, module, record_id, prev_value, new_value, reason, approval_ref, prev_hash, row_hash "
+                     "FROM audit_activity_log ORDER BY id LIMIT 50000"):
+            h = _am_hash([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]])
+            if r[11] != prev or h != r[12]:
+                bad = r[0]
+                break
+            prev, n = r[12], n + 1
+        st.error(f"❌ Chain broken at {bad}") if bad else st.success(f"✅ {n:,} event-er hash chain thik ache - kono event bodlano / mocha hoyni.")
+
+
+# ---------------------------------------------------------------- 7. FINDINGS
+def _am_findings_section():
+    st.markdown("#### 📝 Audit Findings")
+    sub = lazy_tab_select(["📋 List", "➕ New finding"], "lz_am_fi")
+    if sub == 1:
+        if _am_can("work"):
+            _am_finding_form("amfn")
+        else:
+            st.info("Apnar level-e finding toiri kora jay na.")
+        return
+    c = st.columns(4)
+    fac = _am_unit_pick("amf_fac")
+    sev = c[1].selectbox("Severity", ["All"] + list(AM_SEVERITY), key="amf_sev")
+    stt = c[2].selectbox("Status", ["All"] + list(AM_FIND_STATUS), key="amf_st")
+    dep = c[3].selectbox("Department", ["All"] + _am_depts(), key="amf_dep")
+    c = st.columns([2, 1, 1])
+    s = c[0].text_input("🔎 Search (no / description / person)", key="amf_s")
+    sort = c[1].selectbox("Sort", ["Newest", "Severity", "Target date", "Financial impact"], key="amf_sort")
+    d1, d2, lab = report_period("amf", default="সব সময়", label="📅 Finding date")
+    w, p = " WHERE 1=1", []
+    for cond, val in ((" AND factory_name=%s", fac), (" AND severity=%s", sev if sev != "All" else None), (" AND status=%s", stt if stt != "All" else None),
+                      (" AND department=%s", dep if dep != "All" else None)):
+        if val:
+            w += cond
+            p.append(val)
+    if s:
+        w += " AND (finding_no ILIKE %s OR description ILIKE %s OR responsible_person ILIKE %s)"
+        p += [f"%{s}%"] * 3
+    if d1:
+        w += " AND finding_date BETWEEN %s AND %s"
+        p += [d1, d2]
+    order = {"Newest": "id DESC", "Severity": "CASE severity WHEN 'Critical' THEN 1 WHEN 'High' THEN 2 WHEN 'Medium' THEN 3 ELSE 4 END, id DESC",
+             "Target date": "target_date NULLS LAST", "Financial impact": "financial_impact DESC"}[sort]
+    tot = q(f"SELECT COUNT(*) AS n FROM audit_findings{w}", tuple(p))[0]["n"]
+    off, lim = _am_pager("amf", tot)
+    df = _am_df(f"""SELECT id AS "_id", finding_no AS "Finding ID", audit_ref AS "Audit Ref", finding_date AS "Date", factory_name AS "Unit", department AS "Department", module AS "Module",
+                    category AS "Category", severity AS "Severity", status AS "Status", financial_impact AS "Financial Impact ৳", responsible_person AS "Responsible",
+                    target_date AS "Target Date", description AS "Description", recommendation AS "Recommendation" FROM audit_findings{w} ORDER BY {order} LIMIT %s OFFSET %s""", p + [lim, off])
+    if df.empty:
+        st.info("Kono finding nei.")
+        return
+    show = df.drop(columns=["_id"]).copy()
+    show["Severity"] = [f"{AM_SEV_ICON.get(x, '')} {x}" for x in show["Severity"]]
+    st.dataframe(show, hide_index=True, use_container_width=True, height=min(90 + 35 * len(show), 520))
+    export_buttons(df.drop(columns=["_id"]), "audit_findings", "Audit Findings")
+    fid = st.selectbox("Finding kholen", list(df["_id"]), key="amf_pick", format_func=lambda i: " · ".join(str(x) for x in df[df["_id"] == i][["Finding ID", "Severity", "Status"]].iloc[0].values))
+    f = df[df["_id"] == fid].iloc[0]
+    st.markdown(f"**{f['Finding ID']}** · {AM_SEV_ICON.get(f['Severity'], '')} {f['Severity']} · {f['Status']}")
+    st.write(f["Description"])
+    if _am_can("finding_status"):
+        c = st.columns([1.3, 2, 1])
+        ns = c[0].selectbox("Status bodlan", AM_FIND_STATUS, index=AM_FIND_STATUS.index(f["Status"]), key="amf_ns")
+        note = c[1].text_input("Remarks", key="amf_nn")
+        if c[2].button("Update", key="amf_nb", disabled=ns == f["Status"]):
+            if am_set_finding_status(int(fid), ns, note) is True:
+                done(f"Status {ns} kora hoyeche.")
+    _am_evidence_ui("finding", f["Finding ID"], "amf_ev", _am_can("work"))
+    st.markdown("**🕘 Finding history**")
+    hist = q("SELECT event_ts, username, action_type, prev_value, new_value, reason FROM audit_activity_log WHERE module IN ('Findings','CAPA','Correction Center') AND record_id=%s ORDER BY id", (f["Finding ID"],))
+    for h in hist:
+        st.caption(f"{h['event_ts']} · {h['username']} · {h['action_type']} · {h['reason'] or ''}")
+        st.markdown(_am_ba_html(h["prev_value"], h["new_value"]), unsafe_allow_html=True)
+    if not hist:
+        st.caption("Ekhono kono status poriborton nei.")
+
+
+# ---------------------------------------------------------------- 8. CAPA
+def _am_capa_section():
+    st.markdown("#### 🛠 Corrective & Preventive Action (CAPA)")
+    st.caption("Open Finding → Action Assigned → In Progress → Submitted for Verification → Verified → Closed. Je submit koreche / responsible, se nijer action verify korte pare na.")
+    today = local_now().date()
+    over = q("SELECT c.capa_no, c.responsible_person, c.target_date, f.finding_no FROM audit_capa c JOIN audit_findings f ON f.id=c.finding_id "
+             "WHERE c.status IN ('Action Assigned','In Progress','Submitted for Verification') AND c.target_date < %s ORDER BY c.target_date LIMIT 30", (today,))
+    if over:
+        st.error(f"⏰ {len(over)} ti CAPA overdue: " + ", ".join(f"{o['capa_no']} ({o['responsible_person']}, {o['target_date']})" for o in over[:8]))
+    sub = lazy_tab_select(["📋 CAPA list", "➕ Assign action"], "lz_am_capa")
+    if sub == 1:
+        if not _am_can("work"):
+            st.info("Apnar level-e action assign kora jay na.")
+            return
+        fl = q("SELECT f.id, f.finding_no, f.severity, f.status, f.department FROM audit_findings f WHERE f.status NOT IN ('Verified','Closed') "
+               "AND NOT EXISTS (SELECT 1 FROM audit_capa c WHERE c.finding_id=f.id AND c.status NOT IN ('Closed')) ORDER BY f.id DESC LIMIT 200")
+        if not fl:
+            st.info("CAPA dorkar emon open finding nei.")
+            return
+        fid = st.selectbox("Finding", [x["id"] for x in fl], key="amc_f", format_func=lambda i: next(f"{x['finding_no']} · {x['severity']} · {x['status']} · {x['department']}" for x in fl if x["id"] == i))
+        c = st.columns(3)
+        resp = c[0].text_input("Responsible person *", key="amc_r")
+        dep = c[1].selectbox("Department", [""] + _am_depts(), key="amc_d")
+        tgt = c[2].date_input("Target date", value=today + timedelta(days=14), key="amc_t")
+        rc = st.text_area("Root cause", key="amc_rc")
+        ca = st.text_area("Corrective action", key="amc_ca")
+        pa = st.text_area("Preventive action", key="amc_pa")
+        rm = st.text_input("Remarks", key="amc_rm")
+        up = st.file_uploader("Evidence", accept_multiple_files=True, key="amc_up")
+        ok = st.checkbox("Ami confirm korchi", key="amc_ok")
+        if st.button("💾 Assign action", key="amc_save", type="primary", disabled=not ok):
+            try:
+                files = [_am_att(f) for f in (up or [])]
+            except ValueError as ex:
+                st.error(str(ex))
+                return
+            no = am_create_capa(int(fid), {"responsible_person": resp, "department": dep, "root_cause": rc, "corrective_action": ca, "preventive_action": pa,
+                                           "target_date": tgt, "remarks": rm, "files": files})
+            if no and no is not True:
+                done(f"✅ {no} assign hoyeche.")
+        return
+    stt = st.selectbox("Status", ["All"] + list(AM_CAPA_STATUS) + ["Overdue"], key="amc_st")
+    w, p = " WHERE 1=1", []
+    if stt == "Overdue":
+        w += " AND c.status IN ('Action Assigned','In Progress','Submitted for Verification') AND c.target_date < %s"
+        p.append(today)
+    elif stt != "All":
+        w += " AND c.status=%s"
+        p.append(stt)
+    df = _am_df(f"""SELECT c.id AS "_id", c.capa_no AS "CAPA No", f.finding_no AS "Finding", f.severity AS "Severity", c.responsible_person AS "Responsible", c.department AS "Department",
+                    c.target_date AS "Target Date", c.progress AS "Progress (pct)", c.status AS "Status", c.root_cause AS "Root Cause", c.corrective_action AS "Corrective Action",
+                    c.preventive_action AS "Preventive Action", c.verified_by AS "Verified By", c.verify_remarks AS "Verification Remarks"
+                    FROM audit_capa c JOIN audit_findings f ON f.id=c.finding_id{w} ORDER BY c.target_date LIMIT 300""", p)
+    if df.empty:
+        st.info("Kono CAPA nei.")
+        return
+    df["Overdue"] = ["⏰ Overdue" if (s in AM_CAPA_PENDING and pd.to_datetime(t).date() < today) else "" for s, t in zip(df["Status"], df["Target Date"])]
+    st.dataframe(df.drop(columns=["_id"]), hide_index=True, use_container_width=True)
+    export_buttons(df.drop(columns=["_id"]), "capa_register", "CAPA Register")
+    cid = st.selectbox("CAPA kholen", list(df["_id"]), key="amc_pick", format_func=lambda i: " · ".join(str(x) for x in df[df["_id"] == i][["CAPA No", "Status", "Responsible"]].iloc[0].values))
+    c = df[df["_id"] == cid].iloc[0]
+    _am_evidence_ui("capa", c["CAPA No"], "amc_ev", _am_can("capa_update"))
+    if c["Status"] in ("Action Assigned", "In Progress") and _am_can("capa_update"):
+        k = st.columns([1, 2])
+        pr = k[0].slider("Progress %", 0, 100, int(c["Progress %"] or 0), key="amc_pr")
+        rm = k[1].text_input("Progress remarks", key="amc_prm")
+        b = st.columns(2)
+        if b[0].button("💾 Update progress", key="amc_up1"):
+            if am_update_capa(int(cid), pr, rm, []) is True:
+                done("Progress update hoyeche.")
+        if b[1].button("📤 Submit for verification", key="amc_sub"):
+            if am_submit_capa(int(cid), rm) is True:
+                done("Verification-er jonno submit hoyeche.")
+    if c["Status"] == "Submitted for Verification" and _am_can("capa_verify"):
+        vr = st.text_input("Verification remarks *", key="amc_vr")
+        b = st.columns(2)
+        if b[0].button("✅ Verify (accept)", key="amc_ver"):
+            if am_verify_capa(int(cid), True, vr) is True:
+                done("Verified.")
+        if b[1].button("↩ Rework (reject)", key="amc_rej"):
+            if am_verify_capa(int(cid), False, vr) is True:
+                done("Rework-e pathano hoyeche.")
+    if c["Status"] == "Verified" and _am_can("capa_close"):
+        if st.button("🔒 Close CAPA & finding", key="amc_close", type="primary"):
+            if am_close_capa(int(cid), "") is True:
+                done("Closed.")
+
+
+# ---------------------------------------------------------------- 9. CORRECTION & APPROVAL CENTER
+def _am_correction_section():
+    st.markdown("#### ✅ Correction & Approval Center")
+    st.caption("Request → Audit Review → Authorized Approval → Controlled Correction → Audit Log. Nijer request nijei review / approve / execute kora jay na. Stock / quantity correction shudhu Store Manager authorise korte pare.")
+    sub = lazy_tab_select(["📥 Requests", "➕ New request"], "lz_am_cr")
+    if sub == 1:
+        if not _am_can("work"):
+            st.info("Apnar level-e request toiri kora jay na.")
+            return
+        ct = st.selectbox("Correction type", list(AM_CORR), key="amcr_t")
+        m = AM_CORR[ct]
+        fac = st.selectbox("Unit", list(FACTORIES), key="amcr_f")
+        if m["kind"] == "inv":
+            s = st.text_input("🔎 Item search (name / code / SL)", key="amcr_s")
+            _, df = _am_inv_page(fac, "", s, 0, 40)
+            if df.empty:
+                st.info("Item paoa jayni.")
+                return
+            tid = st.selectbox("Item", list(df["SL No"]), key="amcr_i", format_func=lambda x: f"SL {x} · " + " · ".join(str(v) for v in df[df["SL No"] == x][["ERP Code", "Item"]].iloc[0].values))
+        else:
+            lab = {"req": "Requisition line ID (Req vs Issue table / exception-er '_rid')", "tx": "Transaction ID (TX no.)", "link": "Receipt link ID"}[m["kind"]]
+            if m["kind"] == "req":
+                s = st.text_input("🔎 Requisition no / item search", key="amcr_s")
+                rows = q("SELECT id, req_no, item_name, department FROM requisition_tracking WHERE factory_name=%s AND (req_no ILIKE %s OR item_name ILIKE %s) ORDER BY id DESC LIMIT 40", (fac, f"%{s}%", f"%{s}%"))
+                tid = st.selectbox("Requisition line", [r["id"] for r in rows], key="amcr_i", format_func=lambda i: next(f"#{r['id']} · {r['req_no']} · {r['item_name']}" for r in rows if r["id"] == i)) if rows else None
+            else:
+                tid = int(st.number_input(lab, min_value=0, step=1, key="amcr_i"))
+        if not tid:
+            st.info("Target select korun.")
+            return
+        cur, item = _am_cur_value(ct, tid, fac)
+        if item is None:
+            st.warning("Target paoa jayni.")
+            return
+        st.markdown(f"**Target:** {item} · **Current {m['field']}:** `{cur}`")
+        prop = st.text_input("Proposed new value *" + (" (requisition line ID for new allocation)" if m["kind"] == "link" else ""), key="amcr_p")
+        reason = st.text_area("Correction reason *", key="amcr_r")
+        fl = q("SELECT id, finding_no FROM audit_findings WHERE status NOT IN ('Closed') ORDER BY id DESC LIMIT 100")
+        fnd = st.selectbox("Related finding (optional)", [None] + [x["id"] for x in fl], key="amcr_fi", format_func=lambda i: "—" if i is None else next(x["finding_no"] for x in fl if x["id"] == i))
+        up = st.file_uploader("Evidence", accept_multiple_files=True, key="amcr_up")
+        ok = st.checkbox("Ami confirm korchi - ei correction request pathabo", key="amcr_ok")
+        if st.button("📨 Request pathan", key="amcr_save", type="primary", disabled=not (ok and prop.strip())):
+            try:
+                files = [_am_att(f) for f in (up or [])]
+            except ValueError as ex:
+                st.error(str(ex))
+                return
+            no = am_request_correction(ct, fac, int(tid), prop, reason, fnd, files)
+            if no and no is not True:
+                done(f"✅ Request {no} pathano hoyeche.")
+        return
+    stt = st.selectbox("Status", ["Open (needs action)", "All", "Requested", "Reviewed", "Approved", "Executed", "Rejected"], key="amcr_st")
+    w, p = " WHERE 1=1", []
+    if stt.startswith("Open"):
+        w += " AND status IN ('Requested','Reviewed','Approved')"
+    elif stt != "All":
+        w += " AND status=%s"
+        p.append(stt)
+    df = _am_df(f"""SELECT id AS "_id", cr_no AS "Request", corr_type AS "Type", target_ref AS "Target", field_name AS "Field", original_value AS "Original", proposed_value AS "Proposed",
+                    status AS "Status", requested_by AS "Requested By", reviewed_by AS "Reviewed By", approved_by AS "Approved By", approval_ref AS "Approval Ref", executed_by AS "Executed By",
+                    exec_result AS "Result", reason AS "Reason" FROM audit_correction_requests{w} ORDER BY id DESC LIMIT 200""", p)
+    if df.empty:
+        st.info("Kono request nei.")
+        return
+    st.dataframe(df.drop(columns=["_id"]), hide_index=True, use_container_width=True)
+    export_buttons(df.drop(columns=["_id"]), "correction_requests", "Correction Requests")
+    rid = st.selectbox("Request kholen", list(df["_id"]), key="amcr_pick", format_func=lambda i: " · ".join(str(x) for x in df[df["_id"] == i][["Request", "Status", "Type"]].iloc[0].values))
+    r = df[df["_id"] == rid].iloc[0]
+    st.markdown(_AM_CSS + _am_ba_html(json.dumps({r["Field"]: r["Original"]}), json.dumps({r["Field"]: r["Proposed"]})), unsafe_allow_html=True)
+    st.caption(f"Reason: {r['Reason']}")
+    _am_evidence_ui("correction", r["Request"], "amcr_ev", _am_can("work"))
+    note = st.text_input("Remarks / reason for decision", key="amcr_note")
+    b = st.columns(3)
+    stock = AM_CORR[r["Type"]]["stock"]
+    if r["Status"] == "Requested" and _am_can("review"):
+        if b[0].button("🔍 Review: accept", key="amcr_rv"):
+            if am_review_correction(int(rid), True, note) is True:
+                done("Review complete.")
+        if b[1].button("✖ Reject", key="amcr_rj"):
+            if am_review_correction(int(rid), False, note) is True:
+                done("Reject kora hoyeche.")
+    elif r["Status"] == "Reviewed" and _am_can("approve") and (not stock or _am_can("authorise_stock")):
+        if b[0].button("✅ Approve", key="amcr_ap", type="primary"):
+            ref = am_approve_correction(int(rid), True, note)
+            if ref:
+                done(f"Approved - ref {ref}")
+        if b[1].button("✖ Reject", key="amcr_rj2"):
+            if am_approve_correction(int(rid), False, note) is True:
+                done("Reject kora hoyeche.")
+    elif r["Status"] == "Reviewed" and stock:
+        st.info("🔒 Stock / quantity correction shudhu Store Manager approve korte pare.")
+    elif r["Status"] == "Approved" and _am_can("approve") and (not stock or _am_can("authorise_stock")):
+        ok = st.checkbox("Ami confirm korchi - ei correction ekhon main data-te apply hobe", key="amcr_exok")
+        if st.button("⚙ Execute controlled correction", key="amcr_ex", type="primary", disabled=not ok):
+            res = am_execute_correction(int(rid))
+            if res and res is not True:
+                done(f"✅ Correction executed: {res}")
+            elif res is None:
+                st.error("Correction apply hoyni - sob rollback hoyeche, main data bodlayni.")
+
+
+# ---------------------------------------------------------------- 10. SCHEDULE
+def _am_schedule_section():
+    st.markdown("#### 🗓 Audit Schedule")
+    sub = lazy_tab_select(["📋 List", "📆 Calendar", "➕ New plan"], "lz_am_sc")
+    today = local_now().date()
+    if sub == 2:
+        if not _am_can("schedule"):
+            st.info("Plan toiri korte Audit Manager / Head level lagbe.")
+            return
+        c = st.columns(3)
+        fac = c[0].selectbox("Unit", [""] + list(FACTORIES), key="amsc_f")
+        dep = c[1].selectbox("Department", [""] + _am_depts(), key="amsc_d")
+        typ = c[2].selectbox("Audit type", AM_AUDIT_TYPES, key="amsc_t")
+        users = [u["username"] for u in q("SELECT username FROM users WHERE role IN ('Auditor','Store Manager') AND COALESCE(status,'Active')='Active' ORDER BY 1")]
+        c = st.columns(3)
+        aud = c[0].selectbox("Assign auditor", users, key="amsc_a") if users else c[0].text_input("Auditor", key="amsc_a")
+        sd = c[1].date_input("Start date", value=today, key="amsc_s")
+        td = c[2].date_input("Target completion", value=today + timedelta(days=7), key="amsc_e")
+        rm = st.text_input("Remarks", key="amsc_r")
+        ok = st.checkbox("Ami confirm korchi", key="amsc_ok")
+        if st.button("💾 Create plan", key="amsc_save", type="primary", disabled=not ok):
+            no = am_save_schedule({"factory_name": fac, "department": dep, "audit_type": typ, "auditor": aud, "start_date": sd, "target_date": td, "remarks": rm})
+            if no and no is not True:
+                done(f"✅ Plan {no} toiri hoyeche.")
+        return
+    df = _am_df("""SELECT id AS "_id", plan_no AS "Plan No", audit_type AS "Audit Type", factory_name AS "Unit", department AS "Department", auditor AS "Auditor", start_date AS "Start",
+                   target_date AS "Target", status AS "Status", remarks AS "Remarks" FROM audit_schedule ORDER BY start_date DESC LIMIT 300""")
+    if df.empty:
+        st.info("Kono audit plan nei.")
+        return
+    df["Reminder"] = ["⏰ Overdue" if (s in ("Planned", "In Progress") and pd.to_datetime(t).date() < today)
+                      else "🔔 Starts soon" if (s == "Planned" and 0 <= (pd.to_datetime(a).date() - today).days <= 3) else ""
+                      for s, t, a in zip(df["Status"], df["Target"], df["Start"])]
+    if sub == 1:
+        mth = st.date_input("Month", value=today.replace(day=1), key="amsc_m")
+        y, m = mth.year, mth.month
+        ev = {}
+        for r in df.to_dict("records"):
+            s_, e_ = pd.to_datetime(r["Start"]).date(), pd.to_datetime(r["Target"]).date()
+            for dd in range(1, calendar.monthrange(y, m)[1] + 1):
+                if s_ <= date(y, m, dd) <= e_ and r["Status"] != "Cancelled":
+                    ev.setdefault(dd, []).append(f"{r['Audit Type']} ({r['Department'] or r['Unit'] or '-'})")
+        html_ = "<table class='am-ba' style='width:100%'><tr>" + "".join(f"<th>{d}</th>" for d in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")) + "</tr>"
+        for wk in calendar.monthcalendar(y, m):
+            html_ += "<tr>" + "".join(f"<td style='height:70px;width:14%'>{'<b>' + str(d) + '</b><br>' + '<br>'.join(html_lib.escape(x) for x in ev.get(d, [])) if d else ''}</td>" for d in wk) + "</tr>"
+        st.markdown(_AM_CSS + html_ + "</table>", unsafe_allow_html=True)
+        return
+    st.dataframe(df.drop(columns=["_id"]), hide_index=True, use_container_width=True)
+    export_buttons(df.drop(columns=["_id"]), "audit_schedule", "Audit Schedule")
+    if _am_can("work"):
+        c = st.columns([2, 1.3, 1])
+        pid = c[0].selectbox("Plan", list(df["_id"]), key="amsc_pp", format_func=lambda i: " · ".join(str(x) for x in df[df["_id"] == i][["Plan No", "Audit Type", "Status"]].iloc[0].values))
+        ns = c[1].selectbox("Status", AM_SCHED_STATUS, key="amsc_ns")
+        if c[2].button("Update", key="amsc_ub"):
+            if am_set_schedule_status(int(pid), ns) is True:
+                done("Status update hoyeche.")
+
+
+# ---------------------------------------------------------------- 11. REPORTS (A4 preview first; print only from the Print button; PDF + Excel)
+def _am_kind(col, ser):
+    n = str(col)
+    if "%" in n:
+        return "p"
+    if pd.api.types.is_numeric_dtype(ser):
+        return "r" if ("৳" in n or "Amount" in n or "Value" in n or "Budget" in n or "Spent" in n or "Remaining" in n) else "q"
+    return "t"
+
+
+def _am_sec(df, heading, sub=None, note=None, empty=None):
+    if df is None or df.empty:
+        return _rp_sec([("Info", "t")], [], None, heading, sub, note, empty or "No records for the selected filters.")
+    df = df.drop(columns=[c for c in df.columns if str(c).startswith("_")])
+    cols = [(str(c), _am_kind(c, df[c])) for c in df.columns]
+    rows = [[None if (isinstance(v, float) and math.isnan(v)) else (str(v) if hasattr(v, "isoformat") else v) for v in r] for r in df.itertuples(index=False, name=None)]
+    return _rp_sec(cols, rows, None, heading, sub, note, empty)
+
+
+def _am_f_where(u, dept, d1, d2, dcol="finding_date", fcol="factory_name", dep_col="department"):
+    w, p = f" AND {fcol}=%s", [u]
+    if dept:
+        w += f" AND {dep_col}=%s"
+        p.append(dept)
+    if d1:
+        w += f" AND {dcol} BETWEEN %s AND %s"
+        p += [d1, d2]
+    return w, p
+
+
+def _am_tail_sections(u, P):
+    """Findings, recommendations, CAPA status and approval / verification details - added to every audit report."""
+    w, p = _am_f_where(u, P["dept"], P["d1"], P["d2"])
+    fnd = _am_df(f"""SELECT finding_no AS "Finding ID", finding_date AS "Date", department AS "Department", module AS "Module", severity AS "Severity", status AS "Status",
+                     financial_impact AS "Financial Impact ৳", responsible_person AS "Responsible", description AS "Finding" FROM audit_findings WHERE 1=1{w}
+                     ORDER BY CASE severity WHEN 'Critical' THEN 1 WHEN 'High' THEN 2 WHEN 'Medium' THEN 3 ELSE 4 END, id LIMIT 300""", p)
+    rec = _am_df(f"""SELECT finding_no AS "Finding ID", severity AS "Severity", recommendation AS "Recommendation", target_date AS "Target Date" FROM audit_findings
+                     WHERE COALESCE(recommendation,'')<>''{w} ORDER BY id LIMIT 300""", p)
+    cw, cp = _am_f_where(u, P["dept"], P["d1"], P["d2"], fcol="f.factory_name", dep_col="f.department", dcol="f.finding_date")
+    cap = _am_df(f"""SELECT c.capa_no AS "CAPA No", f.finding_no AS "Finding", c.responsible_person AS "Responsible", c.target_date AS "Target Date", c.progress AS "Progress (pct)", c.status AS "Status",
+                     CASE WHEN c.status IN ('Action Assigned','In Progress','Submitted for Verification') AND c.target_date < CURRENT_DATE THEN 'OVERDUE' ELSE '' END AS "Overdue"
+                     FROM audit_capa c JOIN audit_findings f ON f.id=c.finding_id WHERE 1=1{cw} ORDER BY c.target_date LIMIT 300""", cp)
+    appr = _am_df(f"""SELECT c.capa_no AS "Reference", 'CAPA verification' AS "Type", c.verified_by AS "Verified / Approved By", c.verified_at AS "At", c.verify_remarks AS "Remarks"
+                      FROM audit_capa c JOIN audit_findings f ON f.id=c.finding_id WHERE c.verified_by IS NOT NULL{cw}
+                      UNION ALL SELECT r.cr_no, 'Correction approval', r.approved_by, r.approved_at, r.approval_ref FROM audit_correction_requests r
+                      WHERE r.approved_by IS NOT NULL AND r.factory_name=%s LIMIT 300""", cp + [u])
+    return [_am_sec(fnd, "Findings"), _am_sec(rec, "Recommendations"), _am_sec(cap, "Corrective Action Status"), _am_sec(appr, "Approval / Verification Details")]
+
+
+def _am_rb_stock(u, P):
+    w, p = " AND factory_name=%s", [u]
+    if P["dept"]:
+        w += " AND department=%s"
+        p.append(P["dept"])
+    if P["d1"]:
+        w += " AND audit_date BETWEEN %s AND %s"
+        p += [P["d1"], P["d2"]]
+    summ = _am_df(f"""SELECT COALESCE(department,'') AS "Department", COUNT(*) AS "Items Verified", COUNT(*) FILTER (WHERE variance_type='Matched') AS "Matched",
+                      COUNT(*) FILTER (WHERE variance_type='Shortage') AS "Shortage", COUNT(*) FILTER (WHERE variance_type='Excess') AS "Excess",
+                      COALESCE(SUM(variance*unit_price),0)::float8 AS "Net Variance Value ৳" FROM audit_stock_verify WHERE 1=1{w} GROUP BY 1 ORDER BY 1""", p)
+    det = _am_df(f"""SELECT audit_ref AS "Audit Ref", audit_date AS "Date", erp_code AS "ERP Code", item_name AS "Product", system_stock AS "System Stock", physical_count AS "Physical",
+                     variance AS "Variance", variance_type AS "Type", auditor AS "Auditor", remarks AS "Remarks" FROM audit_stock_verify
+                     WHERE variance_type<>'Matched'{w} ORDER BY ABS(variance*unit_price) DESC LIMIT 400""", p)
+    return [_am_sec(summ, "Summary - Physical Stock Verification"), _am_sec(det, "Variance Details (Shortage / Excess)")]
+
+
+def _am_rb_purchase(u, P):
+    df = _am_po_compare(u, P["d1"], P["d2"])
+    flagged = df[df["Flags"] != ""] if not df.empty else df
+    summ = pd.DataFrame([{"PO Lines": len(df), "Flagged Lines": len(flagged)}]) if not df.empty else df
+    return [_am_sec(summ, "Summary - Purchase Audit"), _am_sec(flagged, "PO vs Receipt Exceptions")]
+
+
+def _am_rb_supplier(u, P):
+    d, dp = period_sql("t.date", P["d1"], P["d2"])
+    sup = _am_df(f"""SELECT COALESCE(NULLIF(TRIM(t.supplier_name),''),'(no supplier)') AS "Supplier", COUNT(*) AS "Receipt Lines", COUNT(DISTINCT t.challan_no) AS "Challans", SUM(t.qty) AS "Total Qty",
+                     COUNT(*) FILTER (WHERE COALESCE(t.erp_grn_status,'')='Pending') AS "GRN Pending" FROM transactions t
+                     WHERE t.trans_type='Supplier. Rec' AND t.factory_name=%s{d} GROUP BY 1 ORDER BY 2 DESC LIMIT 300""", [u] + dp)
+    ch = _am_df(f"""SELECT COALESCE(t.supplier_name,'') AS "Supplier", COALESCE(NULLIF(TRIM(t.challan_no),''),'(no challan)') AS "Challan", MIN(t.date) AS "Date", COUNT(*) AS "Lines",
+                    SUM(t.qty) AS "Total Qty" FROM transactions t WHERE t.trans_type='Supplier. Rec' AND t.factory_name=%s{d} GROUP BY 1,2 ORDER BY MIN(t.id) DESC LIMIT 400""", [u] + dp)
+    return [_am_sec(sup, "Supplier-wise Receipt Audit"), _am_sec(ch, "Challan-wise Receipt Audit"), _am_sec(_am_chk_dup_receipt(u, P["d1"], P["d2"]), "Duplicate Receipts"),
+            _am_sec(_am_chk_supplier_mismatch(u, P["d1"], P["d2"]), "Supplier Mismatch")]
+
+
+def _am_rb_budget(u, P):
+    t = _am_budget_table(u, P["d1"], P["d2"])
+    return [_am_sec(t, "Department Budget Audit"), _am_sec(_am_chk_wrong_bm(u, P["d1"], P["d2"]), "Wrong Budget Month"), _am_sec(_am_chk_wrong_amount(u, P["d1"], P["d2"]), "Incorrect Transaction Amount")]
+
+
+def _am_rb_activity(u, P):
+    w, p = "", []
+    if P["d1"]:
+        w, p = " AND event_ts BETWEEN %s AND %s", [f"{P['d1']} 00:00:00", f"{P['d2']} 23:59:59"]
+    df = _am_df(f"""SELECT event_id AS "Event ID", event_ts AS "Time", username AS "User", user_role AS "Role", action_type AS "Action", module AS "Module", record_id AS "Record",
+                    COALESCE(prev_value,'(not recorded)') AS "Before", COALESCE(new_value,'(not recorded)') AS "After", reason AS "Reason", approval_ref AS "Approval Ref"
+                    FROM audit_activity_log WHERE 1=1{w} ORDER BY id DESC LIMIT 1500""", p)
+    return [_am_sec(df, "User Activity (structured audit log)", note="Legacy application log entries have no before / after values and are shown on the Activity Log page only.")]
+
+
+def _am_rb_open_findings(u, P):
+    w, p = _am_f_where(u, P["dept"], P["d1"], P["d2"])
+    df = _am_df(f"""SELECT finding_no AS "Finding ID", finding_date AS "Date", department AS "Department", severity AS "Severity", status AS "Status", responsible_person AS "Responsible",
+                    target_date AS "Target Date", financial_impact AS "Financial Impact ৳", description AS "Finding", recommendation AS "Recommendation" FROM audit_findings
+                    WHERE status NOT IN ('Verified','Closed'){w} ORDER BY CASE severity WHEN 'Critical' THEN 1 WHEN 'High' THEN 2 WHEN 'Medium' THEN 3 ELSE 4 END, id LIMIT 500""", p)
+    return [_am_sec(df, "Open Findings")]
+
+
+def _am_rb_capa(u, P):
+    cw, cp = _am_f_where(u, P["dept"], P["d1"], P["d2"], fcol="f.factory_name", dep_col="f.department", dcol="f.finding_date")
+    df = _am_df(f"""SELECT c.capa_no AS "CAPA No", f.finding_no AS "Finding", c.responsible_person AS "Responsible", c.department AS "Department", c.root_cause AS "Root Cause",
+                    c.corrective_action AS "Corrective Action", c.preventive_action AS "Preventive Action", c.target_date AS "Target Date", c.progress AS "Progress (pct)", c.status AS "Status",
+                    c.verified_by AS "Verified By" FROM audit_capa c JOIN audit_findings f ON f.id=c.finding_id WHERE 1=1{cw} ORDER BY c.target_date LIMIT 500""", cp)
+    return [_am_sec(df, "Corrective & Preventive Actions")]
+
+
+def _am_rb_overview(u, P):
+    w, p = _am_f_where(u, P["dept"], P["d1"], P["d2"])
+    sev = _am_df(f"""SELECT severity AS "Severity", COUNT(*) AS "Findings", COUNT(*) FILTER (WHERE status IN ('Open','Under Review','Action Required','In Progress')) AS "Unresolved",
+                     COUNT(*) FILTER (WHERE status IN ('Verified','Closed')) AS "Closed / Verified", COALESCE(SUM(financial_impact),0)::float8 AS "Financial Impact ৳"
+                     FROM audit_findings WHERE 1=1{w} GROUP BY 1 ORDER BY CASE severity WHEN 'Critical' THEN 1 WHEN 'High' THEN 2 WHEN 'Medium' THEN 3 ELSE 4 END""", p)
+    sw, sp = " AND factory_name=%s", [u]
+    if P["dept"]:
+        sw += " AND department=%s"
+        sp.append(P["dept"])
+    if P["d1"]:
+        sw += " AND start_date <= %s AND target_date >= %s"
+        sp += [P["d2"], P["d1"]]
+    sch = _am_df(f"SELECT plan_no AS \"Plan\", audit_type AS \"Audit Type\", department AS \"Department\", auditor AS \"Auditor\", start_date AS \"Start\", target_date AS \"Target\", status AS \"Status\" "
+                 f"FROM audit_schedule WHERE 1=1{sw} ORDER BY start_date LIMIT 300", sp)
+    return [_am_sec(sev, "Findings by Severity"), _am_sec(sch, "Audit Plans in Period")]
+
+
+AM_REPORTS = {
+    "Department-wise Audit Report": (_am_rb_overview, "P"), "Monthly Audit Report": (_am_rb_overview, "P"), "Yearly Audit Report": (_am_rb_overview, "P"),
+    "Stock Variance Report": (_am_rb_stock, "L"), "Purchase Audit Report": (_am_rb_purchase, "L"), "Supplier Receipt Report": (_am_rb_supplier, "L"),
+    "Budget Audit Report": (_am_rb_budget, "L"), "User Activity Report": (_am_rb_activity, "L"), "Open Findings Report": (_am_rb_open_findings, "L"),
+    "CAPA Report": (_am_rb_capa, "L"),
+}
+
+
+def _am_report_doc(rtype, P):
+    fn, orient = AM_REPORTS[rtype]
+    blocks = []
+    for u in P["units"]:
+        secs = fn(u, P)
+        if fn not in (_am_rb_open_findings, _am_rb_capa, _am_rb_activity):
+            secs = secs + _am_tail_sections(u, P)
+        blocks.append({"unit": u, "sections": secs})
+    doc = _rp_doc(rtype.upper(), "Audit Report", P["units"], P["period"],
+                  [("Department", P["dept"] or "All"), ("Audit Reference", P["ref"] or "-"), ("Auditor", P["auditor"])], orient, blocks,
+                  notes=["Prepared from live database records. Audit findings, recommendations, corrective-action status and approval / verification details are shown with each unit."])
+    doc["audit"] = {"ref": P["ref"] or "-", "dept": P["dept"] or "All departments", "auditor": P["auditor"], "period": P["period"]}
+    w, p = " AND factory_name = ANY(%s)", [list(P["units"])]
+    fnd = q_c(f"SELECT severity, COUNT(*) AS n FROM audit_findings WHERE 1=1{w}" + (" AND finding_date BETWEEN %s AND %s" if P["d1"] else "") + " GROUP BY 1",
+              tuple(p + ([P["d1"], P["d2"]] if P["d1"] else [])))
+    sv = {r["severity"]: int(r["n"]) for r in fnd}
+    doc["kpis"] = [("🔴", "Critical findings", f"{sv.get('Critical', 0)}", "in period", "red"), ("🟠", "High findings", f"{sv.get('High', 0)}", "in period", "amber"),
+                   ("🟡", "Medium", f"{sv.get('Medium', 0)}", "in period", "blue"), ("🟢", "Low", f"{sv.get('Low', 0)}", "in period", "green")]
+    doc["rows"] = max(doc["rows"], 1)
+    return doc
+
+
+def _am_html(doc):
+    h = _rp_html(doc)
+    a, e = doc.get("audit", {}), html_lib.escape
+    extra = (f"<table class='meta'><tr><td class='k'>Audit Reference</td><td>{e(a.get('ref', '-'))}</td><td class='k'>Department</td><td>{e(a.get('dept', ''))}</td></tr>"
+             f"<tr><td class='k'>Audit Period</td><td>{e(a.get('period', ''))}</td><td class='k'>Auditor Name</td><td>{e(a.get('auditor', ''))}</td></tr></table>")
+    h = h.replace("</table>", "</table>" + extra, 1)
+    h = h.replace("Prepared by (Store)", "Prepared by (Auditor)").replace("<td>Checked by</td>", "<td>Verified by (Audit Manager)</td>").replace("<td>Approved by</td>", "<td>Approved by (Audit Head)</td>")
+    return h.replace("KC &amp; Windy Smart Inventory", "WINDY GROUP · KC &amp; Windy Smart Inventory Management System")
+
+
+def _am_pdf(doc):
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import A4, landscape
+        from reportlab.lib.styles import ParagraphStyle
+        from reportlab.pdfgen import canvas as _cv
+        from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+        from reportlab.lib.enums import TA_CENTER
+    except ImportError:
+        return None
+    FN, FB, FSC = _rp_pdf_fonts()
+    ps = landscape(A4) if doc["orient"] == "L" else A4
+    avail = ps[0] - 52
+    fs = 7.2 * FSC
+    base = ParagraphStyle("b", fontName=FN, fontSize=fs, leading=fs + 2.4)
+    bold = ParagraphStyle("bb", parent=base, fontName=FB)
+    hdr = ParagraphStyle("h", parent=bold, textColor=colors.white)
+    P = lambda t, s=base: Paragraph(_rp_pdftxt(t), s)
+    a = doc.get("audit", {})
+    story = [Paragraph(_rp_pdftxt("WINDY GROUP"), ParagraphStyle("co", parent=bold, fontSize=13, alignment=TA_CENTER)),
+             Paragraph(_rp_pdftxt("KC & Windy Smart Inventory Management System"), ParagraphStyle("co2", parent=base, alignment=TA_CENTER, spaceAfter=3)),
+             Paragraph(_rp_pdftxt(doc["title"]), ParagraphStyle("t", fontName=FB, fontSize=14, leading=17, alignment=TA_CENTER, spaceAfter=6))]
+    meta = [("Factory / Plant", " | ".join(doc["units"])), ("Report Title", doc["title"]), ("Audit Reference", a.get("ref", "-")), ("Department", a.get("dept", "")),
+            ("Audit Period", a.get("period", "")), ("Auditor Name", a.get("auditor", "")), ("Report Generated", doc["generated"]), ("Filters", _rp_filters_text(doc))]
+    kw = avail * 0.14
+    vw = (avail - 2 * kw) / 2
+    mt = Table([[P(meta[i][0], bold), P(meta[i][1]), P(meta[i + 1][0], bold), P(meta[i + 1][1])] for i in range(0, len(meta), 2)], colWidths=[kw, vw, kw, vw])
+    mt.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 0.4, colors.grey), ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#EEF2F7")), ("BACKGROUND", (2, 0), (2, -1), colors.HexColor("#EEF2F7")),
+                            ("VALIGN", (0, 0), (-1, -1), "TOP")]))
+    story += [mt, Spacer(1, 6)]
+    if doc.get("kpis"):
+        kt = Table([[P(f"{k[1].upper()}: {k[2]} ({k[3]})", bold) for k in doc["kpis"]]], colWidths=[avail / len(doc["kpis"])] * len(doc["kpis"]))
+        kt.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.4, colors.grey), ("INNERGRID", (0, 0), (-1, -1), 0.4, colors.lightgrey), ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F7F9FC"))]))
+        story += [Paragraph(_rp_pdftxt("Summary"), ParagraphStyle("sm", parent=bold, fontSize=fs + 2, spaceAfter=2)), kt, Spacer(1, 6)]
+    for b in doc["blocks"]:
+        story.append(Paragraph(_rp_pdftxt(f"UNIT / FACTORY: {b['unit']}"), ParagraphStyle("ub", parent=bold, textColor=colors.white, backColor=colors.HexColor("#0B1F3A"), borderPadding=(3, 4, 3, 4), spaceBefore=8, spaceAfter=6)))
+        for s in b["sections"]:
+            story.append(Paragraph(_rp_pdftxt(s["heading"] or ""), ParagraphStyle("sh", parent=bold, fontSize=fs + 2.4, spaceBefore=10, spaceAfter=3, textColor=colors.HexColor("#0B1F3A"))))
+            if not s["rows"]:
+                story.append(P(s.get("empty") or "No records."))
+                continue
+            cols = s["cols"]
+            wts = [min(max(max((len(_rp_fmt(r[j], k)) for r in s["rows"][:150]), default=3) + 2, len(n) * 0.9 + 2, 5), 34 if k == "t" else 16) for j, (n, k) in enumerate(cols)]
+            widths = [avail * w / sum(wts) for w in wts]
+            data = [[Paragraph(_rp_pdftxt(n), hdr) for n, _ in cols]] + [[P(_rp_fmt(r[j], cols[j][1])) for j in range(len(cols))] for r in s["rows"]]
+            t = Table(data, colWidths=widths, repeatRows=1)
+            t.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#94A3B8")), ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F3A5F")), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                                   ("TOPPADDING", (0, 0), (-1, -1), 2.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5)]))
+            story.append(t)
+            if s.get("note"):
+                story.append(P(s["note"]))
+    for n in doc["notes"]:
+        story.append(Paragraph(_rp_pdftxt(n), ParagraphStyle("nt", parent=base, fontSize=fs - 0.6, spaceBefore=4)))
+    sw = avail / 3
+    sig = Table([[P("Prepared by (Auditor)", bold), P("Verified by (Audit Manager)", bold), P("Approved by (Audit Head)", bold)], ["", "", ""]], colWidths=[sw] * 3, rowHeights=[14, 36])
+    sig.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.4, colors.grey), ("INNERGRID", (0, 0), (-1, -1), 0.4, colors.grey)]))
+    story += [Spacer(1, 14), sig]
+    foot = re.sub(r"[\u0980-\u09FF]+", "[Bangla]", f"WINDY GROUP | {doc['title']} | Generated {doc['generated']}").encode("cp1252", "replace").decode("cp1252")
+
+    class _NC(_cv.Canvas):
+        def __init__(self, *a_, **k):
+            super().__init__(*a_, **k)
+            self._pg = []
+
+        def showPage(self):
+            self._pg.append(dict(self.__dict__))
+            self._startPage()
+
+        def save(self):
+            n = len(self._pg)
+            for st_ in self._pg:
+                self.__dict__.update(st_)
+                self.setFont("Helvetica", 7)
+                self.drawString(26, 14, foot)
+                self.drawRightString(ps[0] - 26, 14, f"Page {self._pageNumber} of {n}")
+                super().showPage()
+            super().save()
+    buf = io.BytesIO()
+    SimpleDocTemplate(buf, pagesize=ps, leftMargin=26, rightMargin=26, topMargin=24, bottomMargin=28).build(story, canvasmaker=_NC)
+    return buf.getvalue()
+
+
+def _am_show(doc):
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", doc["title"]).strip("_")[:70] + f"_{local_now():%Y%m%d}"
+    st.markdown(f"**{html_lib.escape(doc['title'])}** · Unit: **{html_lib.escape(' | '.join(doc['units']))}** · Period: {html_lib.escape(doc['period'])}")
+    c1, c2, c3 = st.columns([1, 1, 2.2])
+    xm = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    if not _lazy_download(c1, "⬇ Download PDF (A4)", lambda: _am_pdf(doc), f"{slug}.pdf", "application/pdf", "am_dl_pdf"):
+        c1.download_button("⬇ Download PDF (A4)", _am_pdf(doc), f"{slug}.pdf", "application/pdf", key="am_dl_pdf_b")
+    if not _lazy_download(c2, "⬇ Download Excel (.xlsx)", lambda: _rp_xlsx(doc), f"{slug}.xlsx", xm, "am_dl_xlsx"):
+        c2.download_button("⬇ Download Excel (.xlsx)", _rp_xlsx(doc), f"{slug}.xlsx", xm, key="am_dl_xlsx_b")
+    c3.caption("🖨 Print: preview-er upore **Print Report** button-e click korun - tar age kichu print hoy na.")
+    components.html(_am_html(doc), height=820, scrolling=True)
+
+
+@tx
+def am_log_report(title, units, period):
+    _am_log("REPORT_GENERATED", "Audit Reports", title, None, {"units": units, "period": period})
+    return True
+
+
+def _am_reports_section():
+    st.markdown("#### 🧾 Audit Reports (A4)")
+    c = st.columns([1.6, 1.3, 1.3])
+    rtype = c[0].selectbox("Report", list(AM_REPORTS), key="amrp_t")
+    uni = c[1].selectbox("Factory / Plant", ["All units (each shown separately)"] + list(FACTORIES), key="amrp_u")
+    dept = c[2].selectbox("Department", ["All"] + _am_depts(), key="amrp_d")
+    if rtype.startswith("Yearly"):
+        yr = int(st.selectbox("Year", list(range(local_now().year, local_now().year - 6, -1)), key="amrp_y"))
+        d1, d2, lab = date(yr, 1, 1), date(yr, 12, 31), str(yr)
+    else:
+        d1, d2, lab = report_period("amrp", default="এই মাস", label="📅 Audit period")
+    c = st.columns(2)
+    ref = c[0].text_input("Audit reference (optional)", key="amrp_ref")
+    aud = c[1].text_input("Auditor name", value=_am_who(), key="amrp_aud")
+    if st.button("📄 Generate report preview", type="primary", key="amrp_go"):
+        P = {"units": list(FACTORIES) if uni.startswith("All") else [uni], "dept": "" if dept == "All" else dept, "d1": d1, "d2": d2,
+             "period": lab if d1 else "All dates", "ref": ref, "auditor": aud}
+        with st.spinner("Report toiri hocche..."):
+            st.session_state["am_rep_doc"] = _am_report_doc(rtype, P)
+        am_log_report(rtype, P["units"], P["period"])
+    doc = st.session_state.get("am_rep_doc")
+    if doc:
+        _am_show(doc)
+    else:
+        st.info("Report, unit ar period bachai kore **Generate report preview** press korun. Age preview dekhabe, Print shudhu Print button-e click korle hobe.")
+
+
+# ---------------------------------------------------------------- Access (Store Manager only)
+def _am_access_section():
+    st.markdown("#### ⚙ Audit Access Levels")
+    st.caption("Existing login / role system-i bebohar hoy. 'Auditor' role-er user-ke ekhane Auditor / Audit Manager / Audit Head level dewa jay. Store Manager = Audit Head + stock authorisation.")
+    if not _am_can("manage_access"):
+        st.info("Shudhu Store Manager level set korte pare.")
+    users = q("SELECT u.username, COALESCE(u.full_name,'') AS full_name, COALESCE(p.level,'Auditor') AS level FROM users u LEFT JOIN audit_profile p ON p.username=u.username "
+              "WHERE u.role='Auditor' AND COALESCE(u.status,'Active')='Active' ORDER BY u.username")
+    if not users:
+        st.info("Kono active 'Auditor' role-er user nei.")
+        return
+    st.dataframe(pd.DataFrame(users), hide_index=True, use_container_width=True)
+    if _am_can("manage_access"):
+        c = st.columns([2, 2, 1])
+        u = c[0].selectbox("User", [x["username"] for x in users], key="ama_u")
+        lv = c[1].selectbox("Level", AM_LEVELS, index=AM_LEVELS.index(next(x["level"] for x in users if x["username"] == u)), key="ama_l")
+        if c[2].button("Save", key="ama_s"):
+            if am_save_level(u, lv) is True:
+                done(f"{u} → {lv}")
+    st.markdown("**Permission summary**")
+    st.dataframe(pd.DataFrame([
+        {"Level": "Auditor", "Can": "View everything, verify stock, raise findings, request corrections, update / verify CAPA (not own)"},
+        {"Level": "Audit Manager", "Can": "+ Review correction requests, create audit plans, change finding status, close CAPA, verify log chain"},
+        {"Level": "Audit Head / Store Manager", "Can": "+ Approve and execute non-stock corrections. Stock / quantity corrections: Store Manager only"},
+        {"Level": "Executive", "Can": "View only"}]), hide_index=True, use_container_width=True)
+
+
+# ---------------------------------------------------------------- PAGE ENTRY
+def tab_audit_mgmt():
+    st.markdown(_SCX_CSS + _PUR_CSS + _AM_CSS, unsafe_allow_html=True)
+    try:
+        _am_ensure()
+    except Exception as ex:
+        st.error(f"Audit module setup failed: {ex}")
+        return
+    if not _am_user():
+        st.info("🔑 Audit Management dekhte sidebar theke login korun.")
+        return
+    lv = _am_level()
+    if not lv:
+        st.error("Ei page shudhu Audit Department (Auditor), Store Manager ar Executive (view) dekhte pare.")
+        return
+    st.markdown(f"<div class='am-hero'><div class='ic'>🛡</div><div><div class='t'>WINDY GROUP · Audit Management System</div>"
+                f"<div class='s'>KC & Windy Smart Inventory Management System · Scope: All departments + Store + Purchase · {html_lib.escape(lv)}"
+                f"{' (view only)' if lv == 'Viewer' else ''}</div></div></div>", unsafe_allow_html=True)
+    labels = ["📊 Dashboard", "📦 Physical Stock", "🛒 Purchase & Receipt", "📑 Requisition & Issue", "💰 Budget Audit", "📒 Budget Trail (Audit)",
+              "🕵 Activity Log", "📝 Findings", "🛠 CAPA", "✅ Correction Center", "🗓 Schedule", "🧾 Reports"]
+    if _am_role() == "Store Manager":
+        labels.append("⚙ Access")
+    sec = lazy_tab_select(labels, "lz_am")
+    fns = {"📊 Dashboard": _am_dashboard, "📦 Physical Stock": _am_stock_section, "🛒 Purchase & Receipt": _am_purchase_section,
+           "📑 Requisition & Issue": _am_requisition_section, "💰 Budget Audit": _am_budget_section, "📒 Budget Trail (Audit)": _am_budget_trail_section,
+           "🕵 Activity Log": _am_activity_section, "📝 Findings": _am_findings_section, "🛠 CAPA": _am_capa_section, "✅ Correction Center": _am_correction_section,
+           "🗓 Schedule": _am_schedule_section, "🧾 Reports": _am_reports_section, "⚙ Access": _am_access_section}
+    try:
+        fns[labels[sec]]()
+    except Exception as ex:
+        st.error(f"Audit page load kora jayni: {ex}")
+
+
 # ---- Sidebar navigation: expandable grouped links (active group shows its pages). UI only: every choice writes the same NAV_KEY route
 #      value the old buttons wrote, so all route strings, shortcuts (e.g. ERP Audit card) and RENDERERS are unchanged.
 NAV_GROUPS = [
@@ -40303,6 +42725,7 @@ NAV_GROUPS = [
     ]),
 ]
 NAV_GROUPS.append(("Purchase", [("Purchase Management", NAV_PUR)]))
+NAV_GROUPS.append(("Audit Management", [("Audit Management System", NAV_AUDIT_MGMT)]))
 NAV_GROUPS.append(("Settings", [("Settings & Access Control", NAV_SETTINGS)]))      # shown to the Store Manager only (see acl_level)
 _NAV_GROUP_NAMES = [_g for _g, _p in NAV_GROUPS]
 _NAV_PAGES = {_g: dict(_p) for _g, _p in NAV_GROUPS}                       # group -> {visible label: route}
@@ -40519,6 +42942,8 @@ else:
         tab_crm()
     elif active_tab == NAV_PUR:
         tab_purchase()
+    elif active_tab == NAV_AUDIT_MGMT:
+        tab_audit_mgmt()
     else:
         RENDERERS[TAB_NAMES.index(active_tab)]()
 render_session_cookie_js()
