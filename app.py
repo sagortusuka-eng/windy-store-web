@@ -9719,6 +9719,117 @@ def delete_requisition(rid, req_no, name):
     return True
 
 
+# ---------------------------------------------------------------- Requisition tab: pick which requisitions count in a Budget month (e.g. December)
+@tx
+def req_set_budget_month(ids, ym):
+    """ym = 'YYYY-MM' -> those requisition lines are counted in that month's Budget; '' -> back to the requisition date's own month."""
+    ids = [int(i) for i in ids]
+    if not ids:
+        return None
+    if ym and not re.fullmatch(r"\d{4}-\d{2}", ym):
+        st.error("Budget month thik nei.")
+        return False
+    _req_bm_ensure()
+    _pur_ensure_safe()
+    old = {int(r["id"]): r["bm"] for r in q("SELECT id, COALESCE(budget_month,'') AS bm FROM requisition_tracking WHERE id = ANY(%s)", (ids,))}
+    run("UPDATE requisition_tracking SET budget_month=%s WHERE id = ANY(%s)", (ym, ids))
+    for i in ids:
+        _pur_log("requisition_line", i, "budget_month", old.get(i, ""), ym)
+    audit("REQ_BUDGET_MONTH", f"{len(ids)} requisition line -> budget month '{ym or 'requisition date month'}'")
+    return len(ids)
+
+
+def _req_bm_rate_fn():
+    """Rate per requisition line, same order as Budget Control: Purchase est. rate, else PO rate, else Inventory rate."""
+    key = lambda v: " ".join(str(v or "").lower().split())
+    inv = q_c(f"SELECT factory_name, prod_id, item_name, COALESCE(size,'') AS size, unit_price FROM inventory WHERE 1=1{FSQL}", FP)
+    by_code = {(i["factory_name"], key(i["prod_id"])): i for i in inv if not is_blank_code(i["prod_id"])}
+    by_name = {(i["factory_name"], key(i["item_name"]), key(i["size"])): i for i in inv}
+    est, po = {}, {}
+    try:
+        _pur_ensure_safe()
+        est = {x["req_item_id"]: float(x["est_unit_price"] or 0) for x in q_c("SELECT req_item_id, est_unit_price FROM pur_inbox")}
+        for x in q_c("SELECT l.req_item_id, l.ordered_qty, l.final_amount FROM pur_po_line l JOIN pur_po p ON p.id=l.po_id WHERE p.status<>'Cancelled'"):
+            a = po.setdefault(x["req_item_id"], [0.0, 0.0])
+            a[0] += float(x["ordered_qty"] or 0)
+            a[1] += float(x["final_amount"] or 0)
+    except Exception:
+        pass
+
+    def rate(r):
+        it = by_code.get((r["factory_name"], key(r["prod_id"]))) or by_name.get((r["factory_name"], key(r["item_name"]), key(r.get("size")))) or {}
+        p = po.get(r["id"])
+        po_rate = (p[1] / p[0]) if p and p[0] > 0 else 0.0
+        return est.get(r["id"], 0.0) or po_rate or float(it.get("unit_price") or 0)
+    return rate
+
+
+def req_budget_month_box(rows):
+    """Switch (off = no extra work / no extra query): choose requisitions -> count them in December's Budget; shows the requested value."""
+    if st.session_state.get("role") in READ_ONLY_ROLES or not rows:
+        return
+    if not st.toggle("📆 Requisition kon mase-r Budget-e dhora hobe? (December select korun)", key="reqbm_on",
+                     help="Purono requisition (jemon November-e import) December-er Budget-e anle December-e koto requested hoy ta ekhane dekhben."):
+        return
+    _req_bm_ensure()
+    cur = pd.Timestamp(local_now().date().replace(day=1)).to_period("M")
+    months = [cur + k for k in (2, 1, 0)] + [cur - i for i in range(1, 18)]
+    m = st.selectbox("📅 Budget month", months, index=2, key="reqbm_m",
+                     format_func=lambda x: x.strftime("%B %Y") + ("  (running)" if x == cur else ""))
+    ym = m.strftime("%Y-%m")
+    bmap = {int(x["id"]): x["bm"] for x in q_c(f"SELECT id, COALESCE(budget_month,'') AS bm FROM requisition_tracking WHERE 1=1{FSQL}", FP)}
+    rate = _req_bm_rate_fn()
+    recs = []
+    for r in rows:
+        bd = _req_bm_date(bmap.get(int(r["id"]), ""), r["req_date"])
+        rt = rate(r)
+        recs.append({"ID": int(r["id"]), "Unit": r["factory_name"], "Req No": str(r["req_no"]), "Req Date": r["req_date"],
+                     "Budget Month": bd.strftime("%b-%Y") if bd else "-", "_in": bool(bd and bd.strftime("%Y-%m") == ym),
+                     "Lines": 1, "Req Qty": float(r["req_qty"] or 0), "Req ৳": float(r["req_qty"] or 0) * rt, "_nr": 0 if rt > 0 else 1})
+    ldf = pd.DataFrame(recs)
+    in_v, in_n = float(ldf.loc[ldf["_in"], "Req ৳"].sum()), int(ldf.loc[ldf["_in"], "Req No"].nunique())
+    st.metric(f"{m.strftime('%B %Y')}-e ekhon requested value", _pur_money(in_v), delta=f"{in_n} requisition", delta_color="off")
+    g = (ldf.groupby(["Unit", "Req No"], sort=False)
+         .agg(**{"Req Date": ("Req Date", "min"), "Budget Month": ("Budget Month", lambda v: ", ".join(sorted(set(v)))),
+                 "Lines": ("Lines", "sum"), "Req ৳": ("Req ৳", "sum"), "In": ("_in", "all"), "No rate": ("_nr", "sum")}).reset_index())
+    c1, c2 = st.columns([3, 1.4])
+    pick = c1.multiselect("🔎 Requisition number filter", sorted(g["Req No"].unique()), key=f"reqbm_f_{ym}", placeholder="Number bachun (khali = sob)")
+    hide_in = c2.checkbox(f"{m.strftime('%b')}-e ache ta lukan", value=True, key=f"reqbm_h_{ym}")
+    if pick:
+        g = g[g["Req No"].isin(pick)]
+    elif hide_in:
+        g = g[~g["In"]]
+    if g.empty:
+        st.info("Dekhanor moto requisition nei.")
+        return
+    g = g.sort_values("Req Date").head(400).reset_index(drop=True)
+    g.insert(0, "Select", False)
+    _fk = hashlib.md5(("|".join(pick) + str(hide_in)).encode("utf-8")).hexdigest()[:8]
+    _view = g.drop(columns=["In"])
+    ed = st.data_editor(_view, hide_index=True, use_container_width=True, key=f"reqbm_ed_{ym}_{_fk}",
+                        disabled=[c for c in _view.columns if c != "Select"],
+                        column_config={"Select": st.column_config.CheckboxColumn("✔"), "Req ৳": st.column_config.NumberColumn(format="%.0f")},
+                        height=min(80 + 35 * len(g), 420))
+    chosen = ed[ed["Select"]]
+    keys = set(zip(chosen["Unit"], chosen["Req No"]))
+    sel = ldf[[(u, n) in keys for u, n in zip(ldf["Unit"], ldf["Req No"])]]
+    add_v = float(sel.loc[~sel["_in"], "Req ৳"].sum())
+    k = st.columns(3)
+    k[0].metric("Select kora requisition", f"{len(keys)}", delta=f"{len(sel)} line", delta_color="off")
+    k[1].metric("Select kora requisition-er value", _pur_money(float(sel["Req ৳"].sum())))
+    k[2].metric(f"Select-er por {m.strftime('%B %Y')} requested", _pur_money(in_v + add_v), delta=f"+{_pur_money(add_v)}", delta_color="off")
+    if len(sel) and int(sel["_nr"].sum()):
+        st.caption(f"⚠ {int(sel['_nr'].sum())} line-er rate nei (Purchase est. / PO / Inventory) - oi line-er value 0 dhora hoyeche.")
+    b1, b2 = st.columns(2)
+    if b1.button(f"➡ {m.strftime('%B %Y')}-er Budget-e dhorun", type="primary", disabled=not len(sel), key=f"reqbm_go_{ym}"):
+        if guard() and req_set_budget_month([int(x) for x in sel["ID"]], ym):
+            done(f"{len(keys)} requisition ({len(sel)} line) {m.strftime('%B %Y')}-er Budget-e dhora hoyeche.")
+    if b2.button("↩ Requisition date-er nijer month-e ferot", disabled=not len(sel), key=f"reqbm_rs_{ym}"):
+        if guard() and req_set_budget_month([int(x) for x in sel["ID"]], ""):
+            done(f"{len(keys)} requisition abar tar date-er month-e dhora hoyeche.")
+
+
+
 def _req_item_summary(rows):
     """Item-wise view: for every item, how much was requested, approved, received and what is still pending."""
     cons = "CONSOLIDATED" in str(FAC)
@@ -10659,6 +10770,7 @@ def tab_requisition():
 
     st.dataframe(df.style.apply(hl, axis=1), hide_index=True, use_container_width=True, height=380)
     export_buttons(df, "requisition_tracking")
+    req_budget_month_box(rows)
 
     labels = {f"ID {r['id']} | {r['req_no']} | {r['item_name']}" + (f" | Size {str(r.get('size')).strip()}" if str(r.get("size") or "").strip() else ""): r for r in rows}
     r = labels[st.selectbox("Select requisition", list(labels), key="req_sel")]
@@ -39957,10 +40069,28 @@ def _pur_budget_control(unit):
         return
     st.caption(f"{len(carry):,} line · Pending value {_pur_money(carry['Pending ৳'].sum())}. Ager line gulo ekhane theke "
                f"**{m.strftime('%B %Y')}-er budget-e anun** (aro kono purchase hobe) ba **Close korun** (ar dorkar nei) - tahole {m.strftime('%B %Y')} theke report sathik hobe.")
-    carry = carry.sort_values("Pending ৳", ascending=False).head(600).reset_index(drop=True)
-    sel_all = st.checkbox("Sob line select", key=f"pbc_all_{m}")
+    carry = carry.sort_values("Pending ৳", ascending=False).reset_index(drop=True)
+    # ---- Requisition number filter: e.g. pick the requisition imported in November and bring only that one into December ----
+    _rq_all = sorted({str(x).strip() for x in carry["Req No"] if str(x).strip()})
+    _rq_pick = st.multiselect("🔎 Requisition number filter (jei requisition December-e anben tar number bachun)", _rq_all, key=f"pbc_reqf_{m}",
+                              placeholder="Requisition number select / type korun (khali rakhle sob dekhabe)")
+    _rq_txt = st.text_input("🔍 Ba Requisition number-er ongsho likhe search korun", key=f"pbc_reqt_{m}")
+    if _rq_pick:
+        carry = carry[carry["Req No"].astype(str).str.strip().isin(_rq_pick)]
+    if _rq_txt.strip():
+        carry = carry[carry["Req No"].astype(str).str.lower().str.contains(_rq_txt.strip().lower(), regex=False)]
+    if carry.empty:
+        st.info("Ei filter-e kono pending line nei.")
+        return
+    if _rq_pick or _rq_txt.strip():
+        _rs = carry.groupby("Req No", sort=False).agg(Lines=("ID", "count"), **{"Pending ৳": ("Pending ৳", "sum")}).reset_index()
+        st.caption(f"Filter kora: {len(_rs):,} requisition · {len(carry):,} line · Pending {_pur_money(carry['Pending ৳'].sum())}")
+        st.dataframe(_rs.round(0), hide_index=True, use_container_width=True, height=min(60 + 35 * len(_rs), 220))
+    carry = carry.head(600).reset_index(drop=True)
+    sel_all = st.checkbox("Sob line select (filter kora line gulo)", key=f"pbc_all_{m}")
     carry["Select"] = bool(sel_all)
-    ed = st.data_editor(carry, hide_index=True, use_container_width=True, key=f"pbc_ed_{m}_{int(sel_all)}",
+    _fk = hashlib.md5(("|".join(_rq_pick) + "#" + _rq_txt.strip()).encode("utf-8")).hexdigest()[:8]
+    ed = st.data_editor(carry, hide_index=True, use_container_width=True, key=f"pbc_ed_{m}_{int(sel_all)}_{_fk}",
                         disabled=[c for c in carry.columns if c != "Select"],
                         column_config={"Select": st.column_config.CheckboxColumn("✔"), "Pending ৳": st.column_config.NumberColumn(format="%.0f")},
                         height=min(80 + 35 * len(carry), 460))
