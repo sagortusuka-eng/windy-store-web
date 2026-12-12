@@ -40343,7 +40343,7 @@ def _pur_vm_lines(unit):
         pl = po.get(r["id"])
         po_rate = (pl[1] / pl[0]) if pl and pl[0] > 0 else 0.0
         rate = est or po_rate or inv_rate
-        rows.append({"ID": int(r["id"]), "Unit": r["factory_name"], "Req No": str(r["req_no"]), "Req Date": r["req_date"], "BM": bd,
+        rows.append({"ID": int(r["id"]), "Unit": r["factory_name"], "Req No": str(r["req_no"]), "Req Date": r["req_date"], "BM": bd, "BM set": bool(re.fullmatch(r"\d{4}-\d{2}", str(r["bm"] or "").strip())),
                      "Item": r["item_name"], "Size": r["size"], "Req Qty": f(r["req_qty"]), "Approved": f(r["audit_approved_qty"]),
                      "Rec Qty": f(r["actual_received_qty"]), "Rec Date": r["received_date"],
                      "Est rate": est, "PO rate": round(po_rate, 4), "Inventory rate": inv_rate, "Rate": rate,
@@ -40403,9 +40403,59 @@ def _pur_value_match(unit):
     ]
     for bmk, grp in later.groupby("BM"):
         sm.append({"Part": "", "Item": f"   → {bmk.strftime('%B %Y')}-er requisition-er mal (agey receive)", "৳": round(float(grp["Received ৳"].sum()), 2)})
+    if later.empty:      # management always sees this line, even when it is zero
+        sm.append({"Part": "", "Item": "   → Porer mas-er requisition-er mal (agey receive)", "৳": 0.0})
     st.markdown(f"**📋 Management Summary - {mon}**")
     st.dataframe(pd.DataFrame(sm), hide_index=True, use_container_width=True)
     export_buttons(pd.DataFrame(sm), f"value_summary_{ym}", f"Budget / Requisition / Receive summary - {mon}")
+    # ---- NEW (management view): requisitions of a LATER Budget month whose goods came in this month
+    st.markdown(f"**📦 Porer mas-er Budget-er requisition-er mal, {mon}-e agey receive hoyeche**")
+    kk = st.columns(3)
+    kk[0].metric(f"{mon}-e receive hoyeche (porer mas-er budget)", _pur_money(float(later["Received ৳"].sum()) if len(later) else 0.0))
+    kk[1].metric("Requisition", int(later["Req No"].nunique()) if len(later) else 0)
+    kk[2].metric("Line", int(len(later)))
+    if len(later):
+        lg = (later.groupby(["BM", "Unit", "Req No"], sort=True)
+              .agg(**{"Req Date": ("Req Date", "first"), "Lines": ("ID", "count"), f"Received ৳ ({mon})": ("Received ৳", "sum")}).reset_index())
+        lg.insert(0, "Budget Month", lg.pop("BM").map(lambda x: x.strftime("%B %Y")))
+        st.dataframe(lg, hide_index=True, use_container_width=True, height=min(80 + 35 * len(lg), 340),
+                     column_config={f"Received ৳ ({mon})": st.column_config.NumberColumn(format="%.0f")})
+        export_buttons(lg, f"early_receive_{ym}", f"Porer mas-er requisition-er mal, {mon}-e agey receive")
+        with st.expander("🔎 Item-wise details"):
+            ld = later.sort_values(["BM", "Req No"])[["BM", "Unit", "Req No", "Req Date", "Item", "Size", "Rec Qty", "Rate rcv", "Rec Date", "Received ৳"]].copy()
+            ld.insert(0, "Budget Month", ld.pop("BM").map(lambda x: x.strftime("%b-%Y")))
+            ld = ld.rename(columns={"Rate rcv": "Rate"})
+            st.dataframe(ld, hide_index=True, use_container_width=True)
+            export_buttons(ld, f"early_receive_items_{ym}", f"Item-wise: porer mas-er requisition-er mal, {mon}-e agey receive")
+    else:
+        st.caption(f"{mon}-e porer mas-er Budget-er kono requisition-er mal receive hoyni. Jodi hoye thake kintu ekhane ৳0 dekhay, tahole niche "
+                   "'Budget month select kora hoyni' option-e requisition-ta porer mas-e niye jan.")
+
+    # ---- NEW (fix): received this month, requisition made this month, but the Budget month was never chosen (so it fell back to the requisition date)
+    unset = same[~same["BM set"]]
+    st.markdown(f"**🛠 Budget month select kora hoyni, kintu {mon}-e receive hoyeche**")
+    if unset.empty:
+        st.caption(f"✅ {mon}-e receive hoyeche ebong Budget month select kora hoyni - emon kono requisition nei.")
+    else:
+        ug = (unset.groupby(["Unit", "Req No"], sort=False)
+              .agg(**{"Req Date": ("Req Date", "first"), "Lines": ("ID", "count"), f"Received ৳ ({mon})": ("Received ৳", "sum")}).reset_index())
+        ug.insert(0, "Select", False)
+        st.caption(f"Ei requisition-gulor Budget month keu select kore ni, tai software requisition date dhore **{mon}** dhorche. "
+                   f"Jegulo asholei porer mas-er budget-er, segulo select kore niche target month-e niye jan.")
+        edu = st.data_editor(ug, hide_index=True, use_container_width=True, key=f"pvm_unset_{ym}", disabled=[c for c in ug.columns if c != "Select"],
+                             column_config={"Select": st.column_config.CheckboxColumn("✔"), f"Received ৳ ({mon})": st.column_config.NumberColumn(format="%.0f")},
+                             height=min(80 + 35 * len(ug), 340))
+        tgt_opts = [m + 1, m + 2, m + 3, m - 1]
+        tgt = st.selectbox("📅 Kon Budget month-e niye jaben?", tgt_opts, index=0, key=f"pvm_unset_tgt_{ym}", format_func=lambda x: x.strftime("%B %Y"))
+        pku = set(zip(edu.loc[edu["Select"], "Unit"], edu.loc[edu["Select"], "Req No"]))
+        _inu = pd.Series([(u, n) in pku for u, n in zip(df["Unit"], df["Req No"])], index=df.index, dtype=bool)
+        mvu = df[_inu & (~df["BM set"]) & (df["BM"] == d1) & (~df["Closed"])]
+        st.caption(f"Select kora requisition: {len(pku)} · Budget month bodlabe emon line: {len(mvu)} (jei line-er Budget month select kora nei). "
+                   "Sudhu Budget month bodlay - stock / transaction / received qty na.")
+        if st.button(f"➡ Select kora requisition {tgt.strftime('%B %Y')}-er Budget-e niye jan", disabled=not len(mvu), type="primary", key=f"pvm_unset_mv_{ym}"):
+            if pur_bc_move_month([int(x) for x in mvu["ID"]], tgt.strftime("%Y-%m")):
+                done(f"{len(pku)} requisition ({len(mvu)} line) {tgt.strftime('%B %Y')}-er Budget-e niye jawa hoyeche.")
+
     if len(older):
         og = (older.groupby(["Unit", "Req No"], sort=False)
               .agg(**{"Budget Month": ("BM", lambda v: ", ".join(sorted({x.strftime('%b-%Y') for x in v}))), "Lines": ("ID", "count"),
