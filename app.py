@@ -6633,6 +6633,51 @@ def update_received_record(tid, name, erp_name, erp_code, erp_status, erp_sl, su
     return True
 
 
+def _pr_req_tracking(view):
+    """Read-only: for every Supplier Receipt row, how much of it sits under a requisition, which requisition(s), and why the rest does not."""
+    run_once_per_process("req_link_table", ensure_req_link_table)
+    _rcv_fix_ensure()
+    ids = [int(x) for x in view["id"]]
+    lk, fx = {}, {}
+    for r in q("""SELECT l.tx_id, COALESCE(r.req_no,'') AS req_no, l.qty FROM req_receipt_links l
+                  LEFT JOIN requisition_tracking r ON r.id=l.req_id WHERE l.tx_id = ANY(%s)""", (ids,)):
+        a = lk.setdefault(int(r["tx_id"]), {"qty": 0.0, "nos": []})
+        a["qty"] += float(r["qty"] or 0)
+        if r["req_no"] and str(r["req_no"]) not in a["nos"]:
+            a["nos"].append(str(r["req_no"]))
+    for r in q("SELECT id, tx_id, status, remaining_qty, reason FROM receipt_req_fix WHERE tx_id = ANY(%s) ORDER BY id", (ids,)):
+        fx[int(r["tx_id"])] = r
+    sls = sorted({int(x) for x in view["sl_no"].dropna()})
+    sizes = {(r["factory_name"], int(r["sl_no"])): r["size"] for r in q(
+        "SELECT factory_name, sl_no, COALESCE(size,'') AS size FROM inventory WHERE sl_no = ANY(%s)", (sls,))} if sls else {}
+    out = []
+    for r in view.to_dict("records"):
+        tid, qty = int(r["id"]), float(r["qty"] or 0)
+        l = lk.get(tid, {"qty": 0.0, "nos": []})
+        left = max(qty - l["qty"], 0.0)
+        f = fx.get(tid)
+        if left <= 1e-9:
+            stt = "✅ Requisition-e dhora ache"
+        elif f and f["status"] == "Open":
+            stt = "🔴 Requisition number baki (Receive FIX)"
+        elif f and str(f["status"]).startswith("Closed"):
+            stt = "⚪ Requisition lagbe na (close kora)"
+        else:
+            stt = "🟡 Requisition link record nei (purono / auto)"
+        rate = pd.to_numeric(r.get("purchase_rate"), errors="coerce")
+        rate = 0.0 if pd.isna(rate) else float(rate)
+        try:
+            sl_ = int(r["sl_no"])
+        except (TypeError, ValueError):
+            sl_ = None
+        out.append({"ID": tid, "Date": r["date"], "Supplier": r["supplier_name"] or "-", "Challan No": r["challan_no"] or "-",
+                    "Item": r["item_name"], "Size": sizes.get((r["factory_name"], sl_), ""), "Factory": r["factory_name"],
+                    "Received Qty": qty, "Requisition-e dhora": round(l["qty"], 4), "Requisition-e nei": round(left, 4),
+                    "Nei-er ৳": round(left * rate, 2), "Requisition No": ", ".join(l["nos"]) or "-", "Status": stt,
+                    "Karon / Note": (f["reason"] if f else "") or "", "Age (days)": age_days(r["date"])})
+    return pd.DataFrame(out)
+
+
 def erp_product_received_view():
     fsql, fp = fw(FAC, "t.")
     rc = qdf_c(f"""SELECT t.id, t.date, t.time, t.factory_name, t.item_name, COALESCE(t.erp_product_name,'') AS erp_product_name,
@@ -6696,7 +6741,7 @@ def erp_product_received_view():
         st.info("Ei filter-e kono received record nei.")
         return
 
-    _tab = lazy_tab_select(["📋 Receiving History (date-wise)", "📦 Product-wise Summary"], "lz_recv")
+    _tab = lazy_tab_select(["📋 Receiving History (date-wise)", "📦 Product-wise Summary", "🧩 Requisition-e nei (track & solve)"], "lz_recv")
     if _tab == 0:
         out = view[["id", "date", "item_name", "serial_no", "sl_no", "erp_code", "qty", "purchase_rate", "factory_name", "supplier_name",
                     "challan_no", "erp_status", "officer_name", "erp_product_name", "erp_sl_ref", "notes"]].copy()
@@ -6716,6 +6761,44 @@ def erp_product_received_view():
                      "First Received", "Last Received"]
         st.dataframe(g, hide_index=True, use_container_width=True)
         export_buttons(g, "product_received_summary")
+
+    if _tab == 2:
+        trk = _pr_req_tracking(view)
+        _st_all = list(dict.fromkeys(trk["Status"]))
+        _want = [s for s in _st_all if s.startswith(("🔴", "🟡"))]
+        sel = st.multiselect("Status dekhan", _st_all, default=_want, key="pr_trk_status")
+        tv = trk[trk["Status"].isin(sel)] if sel else trk
+        nei = trk[trk["Requisition-e nei"] > 1e-9]
+        m4 = st.columns(4)
+        m4[0].metric("Mot receipt line", len(trk))
+        m4[1].metric("Requisition-e dhora ache", int((trk["Requisition-e nei"] <= 1e-9).sum()))
+        m4[2].metric("Requisition-e nei (line)", len(nei), delta=f"{nei['Challan No'].nunique()} challan" if len(nei) else None, delta_color="off")
+        m4[3].metric("Requisition-e nei (qty / ৳)", f"{float(nei['Requisition-e nei'].sum()):g} / {float(nei['Nei-er ৳'].sum()):,.0f}")
+        if period:
+            st.caption(f"📅 {period}-er receipt dekhano hocche (upore Month / Year filter onujayi).")
+        else:
+            st.caption("📅 Month / Year 'All' - mash-wise dekhte upore Month ar Year bachun.")
+        if tv.empty:
+            st.success("Ei filter-e requisition-e nei emon kono receipt nei.")
+        else:
+            cols = ["Date", "Supplier", "Challan No", "Item", "Size", "Received Qty", "Requisition-e dhora", "Requisition-e nei", "Nei-er ৳",
+                    "Requisition No", "Status", "Karon / Note", "Age (days)", "ID", "Factory"]
+            show = tv[cols].copy()
+            show["_d"] = pd.to_datetime(show["Date"].apply(parse_date), errors="coerce")
+            show = show.sort_values(["_d", "Supplier", "Challan No"], ascending=True, na_position="last").drop(columns=["_d"])
+            st.dataframe(show, hide_index=True, use_container_width=True, height=min(80 + 35 * len(show), 480),
+                         column_config={"Nei-er ৳": st.column_config.NumberColumn(format="%.0f")})
+            export_buttons(show, "receive_without_requisition", f"Requisition-e nei emon receive{(' - ' + period) if period else ''}")
+            with st.expander("🧾 Challan-wise summary (supplier / challan / date)"):
+                cs = (tv.groupby(["Supplier", "Challan No"], sort=False)
+                      .agg(**{"Date": ("Date", "first"), "Item line": ("ID", "count"), "Received Qty": ("Received Qty", "sum"),
+                              "Requisition-e nei (qty)": ("Requisition-e nei", "sum"), "Nei-er ৳": ("Nei-er ৳", "sum")}).reset_index())
+                st.dataframe(cs, hide_index=True, use_container_width=True, column_config={"Nei-er ৳": st.column_config.NumberColumn(format="%.0f")})
+                export_buttons(cs, "receive_without_requisition_challan", "Challan-wise: requisition-e nei")
+        st.caption("🔴 = Receive FIX-e requisition number baki - '🧾 Requisition Issue → 🧩 Receive FIX' tab-e giye set korun (jodi requisition-e item-er naam alada hoy, "
+                   "'🔓 Requisition-e item-er naam alada?' option-e requisition line nijei bachun). "
+                   "🟡 = purono receipt, requisition link-er record nei: requisition list-e oi item-er Received qty dekhe nin, bhul hole Receive FIX / "
+                   "'🔁 Purono receipt-er requisition thik korun' diye thik korun. ⚪ = Manager 'requisition lagbe na' bole close koreche.")
 
     with st.expander("🔐 Manager: Edit / Delete a received product"):
         if not guard(write=False):
