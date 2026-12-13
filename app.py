@@ -4103,7 +4103,8 @@ def _req_open_lines(fac, sl, fresh=False):
         if pend > 1e-9:
             bd = _req_bm_date(r["bm"], r["req_date"])
             out.append({"id": int(r["id"]), "req_no": r["req_no"], "req_date": r["req_date"], "bm": bd.strftime("%b-%Y") if bd else "-",
-                        "pend": pend, "bcat": r["bcat"], "_o": (parse_date(r["req_date"]) or datetime.max, int(r["id"]))})
+                        "pend": pend, "bcat": r["bcat"], "name": r["item_name"], "size": r["size"],
+                        "_o": (parse_date(r["req_date"]) or datetime.max, int(r["id"]))})
     out.sort(key=lambda o: o["_o"])
     return out
 
@@ -20708,10 +20709,10 @@ def _rr_line_req_ui(fac, gen, ln, qty):
     AUTO, NONE = "🔄 Auto (shobcheye purono open requisition age)", "🚫 Requisition nei / pore set korbo → Receive FIX tab"
     ropts = {AUTO: "auto"}
     for o in openl:
-        ropts[f"{o['req_no']} · Budget {o['bm']} · Req {o['req_date']} · pending {o['pend']:g}"] = int(o["id"])
+        ropts[f"✅ {o['req_no']} · {o['name']} {o['size']} · Budget {o['bm']} · Req {o['req_date']} · pending {o['pend']:g}"] = int(o["id"])
     sugg = _req_suggest_lines(fac, sl, {o["id"] for o in openl})
     for o in sugg:
-        ropts[f"💡 {o['score']:.0%} · {o['req_no']} · {o['name']} {o['size']} · Budget {o['bm']} · pending {o['pend']:g}"] = o["id"]
+        ropts[f"💡 onno item? {o['score']:.0%} · {o['req_no']} · {o['name']} {o['size']} · Budget {o['bm']} · pending {o['pend']:g}"] = o["id"]
     if sugg and not openl:
         st.info("💡 Mil-ala requisition paoa geche — niche list theke nije bachai korun (auto receive hobe na).")
     SPLIT = "✂ Manual split (ekadhik requisition)"
@@ -20726,7 +20727,7 @@ def _rr_line_req_ui(fac, gen, ln, qty):
     choice = ropts[pick]
     msg, over = "", False
     if choice == "split":
-        choice = {o["id"]: st.number_input(f"{o['req_no']} · Budget {o['bm']} · pending {o['pend']:g}", 0.0, float(o["pend"]),
+        choice = {o["id"]: st.number_input(f"{o['req_no']} · {o['name']} {o['size']} · Budget {o['bm']} · pending {o['pend']:g}", 0.0, float(o["pend"]),
                                            key=f"{kr}_s{o['id']}") for o in openl + sugg}
         got = sum(choice.values())
         over = got > qty + 1e-9
@@ -20747,6 +20748,8 @@ def _rr_line_req_ui(fac, gen, ln, qty):
                 msg += (" · " if parts else "") + f"⚠ {left:g} qty-r kono open requisition nei → Receive FIX tab-e jabe"
         else:
             o = next((x for x in openl + sugg if x["id"] == choice), None)
+            if o and o["id"] not in {x["id"] for x in openl}:
+                st.warning(f"⚠ '{o['name']}' ar receive-er item-er naam hubohu mile na - ei requisition line-i thik kina dekhe nin.")
             if o:
                 t = min(qty, o["pend"])
                 msg = f"✅ {o['req_no']} (Budget {o['bm']}) te +{t:g}" + (f" · ⚠ {qty - t:g} qty Receive FIX-e jabe" if qty > o["pend"] + 1e-9 else "")
