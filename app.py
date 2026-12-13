@@ -40403,7 +40403,7 @@ def _pur_vm_lines(unit):
     w, p = (" AND factory_name=%s", (fac,)) if fac else ("", ())
     key = lambda v: " ".join(str(v or "").lower().split())
     f = lambda v: float(v or 0)
-    reqs = q_c(f"""SELECT id, factory_name, req_no, req_date, item_name, COALESCE(size,'') AS size, COALESCE(prod_id,'') AS prod_id,
+    reqs = q_c(f"""SELECT id, factory_name, req_no, req_date, item_name, COALESCE(size,'') AS size, COALESCE(prod_id,'') AS prod_id, COALESCE(department,'') AS dept,
                    COALESCE(budget_month,'') AS bm, req_qty, audit_approved_qty, actual_received_qty, received_date
                    FROM requisition_tracking WHERE 1=1{w}""", p)
     inv = q_c(f"SELECT factory_name, prod_id, item_name, COALESCE(size,'') AS size, unit_price FROM inventory WHERE 1=1{w}", p)
@@ -40427,7 +40427,7 @@ def _pur_vm_lines(unit):
         po_rate = (pl[1] / pl[0]) if pl and pl[0] > 0 else 0.0
         rate = est or po_rate or inv_rate
         rows.append({"ID": int(r["id"]), "Unit": r["factory_name"], "Req No": str(r["req_no"]), "Req Date": r["req_date"], "BM": bd, "BM set": bool(re.fullmatch(r"\d{4}-\d{2}", str(r["bm"] or "").strip())),
-                     "Item": r["item_name"], "Size": r["size"], "Req Qty": f(r["req_qty"]), "Approved": f(r["audit_approved_qty"]),
+                     "Item": r["item_name"], "Size": r["size"], "Code": r["prod_id"], "Dept": r["dept"], "Req Qty": f(r["req_qty"]), "Approved": f(r["audit_approved_qty"]),
                      "Rec Qty": f(r["actual_received_qty"]), "Rec Date": r["received_date"],
                      "Est rate": est, "PO rate": round(po_rate, 4), "Inventory rate": inv_rate, "Rate": rate,
                      "Source": "Est (Purchase)" if est else "PO" if po_rate else "Inventory" if inv_rate else "⚠ Rate nei",
@@ -40839,6 +40839,483 @@ def _pur_desk(unit):
         _pur_desk_hold(unit)
 
 
+# ================================================================ Budget-Wise Purchase & Issue Analysis
+# Three separate months: Requisition BUDGET month (requisition_tracking.budget_month) / actual PURCHASE-RECEIPT month (receipt date)
+# / actual ISSUE month (issue date). Nothing here creates or edits a receipt / issue / stock row: it only READS them and keeps its own
+# allocation table (pur_issue_alloc) that links an existing Issue transaction to a requisition line.
+def _bw_ddl():
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""CREATE TABLE IF NOT EXISTS pur_issue_alloc (
+                           id SERIAL PRIMARY KEY, tx_id INTEGER, req_id INTEGER, qty REAL DEFAULT 0, status TEXT DEFAULT 'Pending',
+                           reason TEXT DEFAULT '', created_by TEXT DEFAULT '', created_at TEXT DEFAULT '',
+                           decided_by TEXT DEFAULT '', decided_at TEXT DEFAULT '', decision_note TEXT DEFAULT '')""")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_pur_issue_alloc_tx ON pur_issue_alloc (tx_id)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_pur_issue_alloc_req ON pur_issue_alloc (req_id)")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _bw_ensure():
+    run_once_per_process("pur_issue_alloc_v1", _bw_ddl)
+    run_once_per_process("req_link_table", ensure_req_link_table)
+
+
+def _bw_ml(p):
+    return p.strftime("%B %Y") if p is not None and not pd.isna(p) else "Date nei"
+
+
+def _bw_per(d):
+    return pd.Period(d, "M") if d else None
+
+
+def _bw_in(win, d):
+    return True if win is None else (d is not None and win[0] <= d <= win[1])
+
+
+def _bw_calc(lines, rcvl, po, isl, bm, win=None):
+    """Pure calculation (no database). lines = requisition lines of ONE budget month (from _pur_vm_lines);
+    rcvl = receipt allocations [req_id, qty, date]; po = PO lines [req_item_id, ordered_qty, final_amount, po_date];
+    isl = issue allocations [req_id, qty, status, date, price]. win = optional (date_from, date_to) on the ACTUAL transaction date."""
+    rate_rcv = {int(r["ID"]): float(r["Rate rcv"] or 0) for r in lines.to_dict("records")}
+    rec, link_qty = [], {}
+    for r in rcvl.to_dict("records"):
+        rid, qn = int(r["req_id"]), float(r["qty"] or 0)
+        d = _pur_date(r["date"])
+        link_qty[rid] = link_qty.get(rid, 0.0) + qn
+        rec.append({"ID": rid, "Date": d, "Qty": qn, "Value": qn * rate_rcv.get(rid, 0.0), "Source": "Receipt"})
+    for r in lines.to_dict("records"):               # old data: received qty with no receipt record keeps its own received date
+        rest = float(r["Rec Qty"] or 0) - link_qty.get(int(r["ID"]), 0.0)
+        if rest > 1e-9:
+            rec.append({"ID": int(r["ID"]), "Date": _pur_date(r["Rec Date"]), "Qty": rest, "Value": rest * rate_rcv.get(int(r["ID"]), 0.0),
+                        "Source": "Legacy (receipt record nei)"})
+    pos = [{"ID": int(r["req_item_id"]), "Date": _pur_date(r["po_date"]), "Qty": float(r["ordered_qty"] or 0), "Value": float(r["final_amount"] or 0)}
+           for r in po.to_dict("records")]
+    iss = [{"ID": int(r["req_id"]), "Date": _pur_date(r["date"]), "Qty": float(r["qty"] or 0), "Value": float(r["qty"] or 0) * float(r["price"] or 0),
+            "Status": r["status"]} for r in isl.to_dict("records")]
+    rec = pd.DataFrame([x for x in rec if _bw_in(win, x["Date"])], columns=["ID", "Date", "Qty", "Value", "Source"])
+    pos = pd.DataFrame([x for x in pos if _bw_in(win, x["Date"])], columns=["ID", "Date", "Qty", "Value"])
+    iss = pd.DataFrame([x for x in iss if _bw_in(win, x["Date"])], columns=["ID", "Date", "Qty", "Value", "Status"])
+    for d_ in (rec, pos, iss):
+        d_["Month"] = d_["Date"].map(_bw_per)
+    ia, ip = iss[iss["Status"] == "Approved"], iss[iss["Status"] == "Pending"]
+    # ---- month matrix
+    months = sorted({m for d_ in (rec, pos, iss) for m in d_["Month"] if m is not None} | {bm})
+    mrows = []
+    for m in months + ([None] if any(d_["Month"].isna().any() for d_ in (rec, pos, iss)) else []):
+        sel = lambda d_: d_[d_["Month"].isna()] if m is None else d_[d_["Month"] == m]
+        mrows.append({"Budget Month": _bw_ml(bm), "Actual Month": _bw_ml(m),
+                      "Phase": "Date nei" if m is None else ("Previous" if m < bm else "Budget month" if m == bm else "After"),
+                      "Purchase (PO) ৳": float(sel(pos)["Value"].sum()), "Received ৳": float(sel(rec)["Value"].sum()),
+                      "Issue ৳ (approved)": float(sel(ia)["Value"].sum()), "Issue ৳ (approval pending)": float(sel(ip)["Value"].sum()),
+                      "_m": m})
+    mx = pd.DataFrame(mrows)
+    # ---- per requisition line
+    ln = lines.copy()
+    ln["Req ৳"] = ln["Req Qty"] * ln["Rate"]
+    ln["Approved ৳"] = ln["Approved"] * ln["Rate"]
+    agg = lambda d_, c, nm: d_.groupby("ID")[c].sum().rename(nm)
+    for s in (agg(pos, "Qty", "PO Qty"), agg(pos, "Value", "PO ৳"), agg(rec, "Qty", "Rcv Qty"), agg(rec, "Value", "Rcv ৳"),
+              agg(ia, "Qty", "Issue Qty"), agg(ia, "Value", "Issue ৳"), agg(ip, "Qty", "Issue Qty (pending)")):
+        ln = ln.merge(s, left_on="ID", right_index=True, how="left")
+    for c in ("PO Qty", "PO ৳", "Rcv Qty", "Rcv ৳", "Issue Qty", "Issue ৳", "Issue Qty (pending)"):
+        ln[c] = ln[c].fillna(0.0)
+    basis = ln["Approved"].where(ln["Approved"] > 0, ln["Req Qty"])
+    ln["Pending receive Qty"] = (basis - ln["Rec Qty"]).clip(lower=0)
+    ln["Pending receive ৳"] = ln["Pending receive Qty"] * ln["Rate"]
+    ln["PO baki ৳"] = (basis - ln["PO Qty"]).clip(lower=0) * ln["Rate"]
+    ln.loc[ln["Closed"], ["Pending receive ৳", "PO baki ৳"]] = 0.0
+    k = {"req": float(ln["Req ৳"].sum()), "appr": float(ln["Approved ৳"].sum()), "po": float(pos["Value"].sum()), "rec": float(rec["Value"].sum()),
+         "iss": float(ia["Value"].sum()), "iss_pend": float(ip["Value"].sum()), "remain": float(ln["Pending receive ৳"].sum()),
+         "po_baki": float(ln["PO baki ৳"].sum()), "legacy": float(rec[rec["Source"] != "Receipt"]["Value"].sum())}
+    return {"lines": ln, "rec": rec, "po": pos, "iss": iss, "matrix": mx, "k": k}
+
+
+def _bw_compare(mx, bm):
+    cols = ["Purchase (PO) ৳", "Received ৳", "Issue ৳ (approved)", "Issue ৳ (approval pending)"]
+    out = []
+    def grp(label, sub):
+        names = ", ".join(sub["Actual Month"]) if len(sub) else "kono activity nei"
+        out.append({"Period": f"{label} ({names})", **{c: float(sub[c].sum()) for c in cols}})
+    grp("Ager mas", mx[mx["Phase"] == "Previous"])
+    grp("Selected Budget Month", mx[mx["Phase"] == "Budget month"])
+    if (mx["Phase"] == "After").any():
+        grp("Porer mas", mx[mx["Phase"] == "After"])
+    out.append({"Period": f"Cumulative - {_bw_ml(bm)} Budget-er opor", **{c: float(mx[c].sum()) for c in cols}})
+    return pd.DataFrame(out)
+
+
+def _bw_load(unit, bm):
+    df = _pur_vm_lines(unit)
+    if df.empty:
+        return None
+    lines = df[df["BM"] == bm.start_time.date()].copy()
+    ids = [int(x) for x in lines["ID"]]
+    z = lambda rows, cols: pd.DataFrame(rows, columns=cols)
+    if not ids:
+        e = z([], [])
+        return {"lines": lines, "rcvl": z([], ["req_id", "qty", "date", "supplier", "challan"]), "po": z([], ["req_item_id", "ordered_qty", "final_amount", "po_date"]),
+                "isl": z([], ["req_id", "qty", "status", "date", "price"])}
+    rcvl = z(q("""SELECT l.req_id, l.qty, t.date, COALESCE(t.supplier_name,'') AS supplier, COALESCE(t.challan_no,'') AS challan
+                  FROM req_receipt_links l JOIN transactions t ON t.id=l.tx_id WHERE l.req_id = ANY(%s)""", (ids,)),
+             ["req_id", "qty", "date", "supplier", "challan"])
+    po = z(q("""SELECT l.req_item_id, l.ordered_qty, l.final_amount, p.po_date FROM pur_po_line l JOIN pur_po p ON p.id=l.po_id
+                WHERE p.status<>'Cancelled' AND l.req_item_id = ANY(%s)""", (ids,)), ["req_item_id", "ordered_qty", "final_amount", "po_date"])
+    isl = z(q("""SELECT a.req_id, a.qty, a.status, t.date, COALESCE(NULLIF(i.unit_price,0), t.unit_price_at_tx, 0) AS price
+                 FROM pur_issue_alloc a JOIN transactions t ON t.id=a.tx_id
+                 LEFT JOIN inventory i ON i.sl_no=t.sl_no AND i.factory_name=t.factory_name
+                 WHERE a.status IN ('Pending','Approved') AND a.req_id = ANY(%s)""", (ids,)), ["req_id", "qty", "status", "date", "price"])
+    return {"lines": lines, "rcvl": rcvl, "po": po, "isl": isl}
+
+
+def _bw_unmatched_receipts(unit):
+    """Supplier receipts with quantity not yet under any requisition (read-only)."""
+    fac = None if unit == "All units" else unit
+    w, p = (" AND t.factory_name=%s", (fac,)) if fac else ("", ())
+    df = qdf_c(f"""SELECT t.id, t.date, t.factory_name, t.item_name, t.sl_no, t.qty, COALESCE(t.supplier_name,'') AS supplier_name,
+                   COALESCE(t.challan_no,'') AS challan_no, COALESCE(NULLIF(t.unit_price_at_tx,0), i.unit_price, 0) AS purchase_rate,
+                   COALESCE((SELECT SUM(l.qty) FROM req_receipt_links l WHERE l.tx_id=t.id),0) AS linked
+                   FROM transactions t LEFT JOIN inventory i ON i.sl_no=t.sl_no AND i.factory_name=t.factory_name
+                   WHERE t.trans_type='Supplier. Rec'{w} ORDER BY t.id DESC LIMIT 20000""", p)
+    if df.empty:
+        return df
+    df["qty"] = df["qty"].astype(float)
+    df["nei"] = (df["qty"] - df["linked"].astype(float)).clip(lower=0)
+    df["nei_v"] = df["nei"] * pd.to_numeric(df["purchase_rate"], errors="coerce").fillna(0.0)
+    df["_d"] = df["date"].map(_pur_date)
+    return df[df["nei"] > 1e-9]
+
+
+def _bw_unmatched_issues(unit):
+    """Issue transactions (stock already reduced) whose quantity is not yet allocated to a requisition line (read-only)."""
+    fac = None if unit == "All units" else unit
+    w, p = (" AND t.factory_name=%s", (fac,)) if fac else ("", ())
+    it = ",".join("'" + x + "'" for x in ISSUE_TYPES)
+    df = qdf_c(f"""SELECT t.id, t.date, t.factory_name, t.item_name, COALESCE(t.prod_id,'') AS prod_id, t.sl_no, t.qty, COALESCE(t.req_no,'') AS sr_no,
+                   COALESCE(t.section,'') AS section, COALESCE(NULLIF(i.unit_price,0), t.unit_price_at_tx, 0) AS price,
+                   COALESCE((SELECT SUM(a.qty) FROM pur_issue_alloc a WHERE a.tx_id=t.id AND a.status IN ('Pending','Approved')),0) AS alloc
+                   FROM transactions t LEFT JOIN inventory i ON i.sl_no=t.sl_no AND i.factory_name=t.factory_name
+                   WHERE t.trans_type IN ({it}){w} ORDER BY t.id DESC LIMIT 20000""", p)
+    if df.empty:
+        return df
+    df["qty"] = df["qty"].astype(float)
+    df["nei"] = (df["qty"] - df["alloc"].astype(float)).clip(lower=0)
+    df["nei_v"] = df["nei"] * df["price"].astype(float)
+    df["_d"] = df["date"].map(_pur_date)
+    return df[df["nei"] > 1e-9]
+
+
+@tx
+def pur_ia_submit(tx_id, req_id, qty, reason):
+    """Links part of an EXISTING issue to a requisition line. Never touches stock / the issue row itself."""
+    if not _pur_can("po"):
+        st.error("Permission nei (Purchase Officer / Manager).")
+        return False
+    if not (reason or "").strip():
+        st.error("Correction-er karon likhun.")
+        return False
+    qty = float(qty or 0)
+    if qty <= 0:
+        st.error("Qty 0-er beshi hote hobe.")
+        return False
+    t = q("SELECT qty, factory_name, trans_type FROM transactions WHERE id=%s FOR UPDATE", (int(tx_id),))
+    r = q("SELECT factory_name, req_no, COALESCE(budget_month,'') AS bm, req_date FROM requisition_tracking WHERE id=%s", (int(req_id),))
+    if not t or not r or t[0]["trans_type"] not in ISSUE_TYPES:
+        st.error("Issue transaction ba requisition line paoa jayni.")
+        return False
+    if t[0]["factory_name"] != r[0]["factory_name"]:
+        st.error("Issue ar requisition alada unit-er - link kora jabe na.")
+        return False
+    used = float(q("SELECT COALESCE(SUM(qty),0) AS s FROM pur_issue_alloc WHERE tx_id=%s AND status IN ('Pending','Approved')", (int(tx_id),))[0]["s"])
+    if qty > float(t[0]["qty"]) - used + 1e-9:
+        st.error(f"Ei issue-er baki unallocated qty {max(float(t[0]['qty']) - used, 0):g} - tar beshi dhora jabe na.")
+        return False
+    mgr = _pur_role() == "Store Manager"
+    status = "Approved" if mgr else "Pending"
+    aid = run("""INSERT INTO pur_issue_alloc (tx_id, req_id, qty, status, reason, created_by, created_at, decided_by, decided_at)
+                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+              (int(tx_id), int(req_id), qty, status, reason.strip(), _pur_user(), _pur_now(), _pur_user() if mgr else "", _pur_now() if mgr else ""))[0][0]
+    bmv = _req_bm_date(r[0]["bm"], r[0]["req_date"])
+    _pur_log("issue_alloc", aid, "create", "", f"issue tx {tx_id} qty {qty:g} -> req {r[0]['req_no']} (budget {bmv.strftime('%b-%Y') if bmv else '-'}) [{status}] {reason.strip()}")
+    return aid
+
+
+@tx
+def pur_ia_decide(aid, decision, note):
+    if _pur_role() != "Store Manager":
+        st.error("Shudhu Store Manager approve / reject korte pare.")
+        return False
+    a = q("SELECT status, tx_id, req_id, qty FROM pur_issue_alloc WHERE id=%s FOR UPDATE", (int(aid),))
+    if not a or a[0]["status"] != "Pending":
+        st.error("Ei allocation ar Pending nei.")
+        return False
+    run("UPDATE pur_issue_alloc SET status=%s, decided_by=%s, decided_at=%s, decision_note=%s WHERE id=%s",
+        (decision, _pur_user(), _pur_now(), (note or "").strip(), int(aid)))
+    _pur_log("issue_alloc", aid, "status", "Pending", f"{decision} {(note or '').strip()}")
+    return True
+
+
+@tx
+def pur_ia_cancel(aid, reason):
+    if _pur_role() != "Store Manager":
+        st.error("Shudhu Store Manager allocation cancel korte pare.")
+        return False
+    if not (reason or "").strip():
+        st.error("Cancel-er karon likhun.")
+        return False
+    a = q("SELECT status FROM pur_issue_alloc WHERE id=%s FOR UPDATE", (int(aid),))
+    if not a or a[0]["status"] not in ("Pending", "Approved"):
+        st.error("Ei allocation cancel kora jabe na.")
+        return False
+    run("UPDATE pur_issue_alloc SET status='Cancelled', decided_by=%s, decided_at=%s, decision_note=%s WHERE id=%s", (_pur_user(), _pur_now(), reason.strip(), int(aid)))
+    _pur_log("issue_alloc", aid, "status", a[0]["status"], f"Cancelled {reason.strip()}")
+    return True
+
+
+def _bw_stock_value(lines, unit):
+    """Current store stock of the items on these requisition lines (from inventory, NOT purchase minus issue)."""
+    if lines.empty:
+        return 0.0
+    fac = None if unit == "All units" else unit
+    w, p = (" AND factory_name=%s", (fac,)) if fac else ("", ())
+    key = lambda v: " ".join(str(v or "").lower().split())
+    inv = q_c(f"SELECT sl_no, factory_name, prod_id, item_name, COALESCE(size,'') AS size, current_stock, unit_price FROM inventory WHERE 1=1{w}", p)
+    by_code = {(i["factory_name"], key(i["prod_id"])): i for i in inv if not is_blank_code(i["prod_id"])}
+    by_name = {(i["factory_name"], key(i["item_name"]), key(i["size"])): i for i in inv}
+    seen, tot = set(), 0.0
+    for r in lines.to_dict("records"):
+        it = by_code.get((r["Unit"], key(r["Code"]))) or by_name.get((r["Unit"], key(r["Item"]), key(r["Size"])))
+        if it and (it["factory_name"], it["sl_no"]) not in seen:
+            seen.add((it["factory_name"], it["sl_no"]))
+            tot += float(it["current_stock"] or 0) * float(it["unit_price"] or 0)
+    return tot
+
+
+def _bw_filters(unit):
+    c = st.columns([1.3, 1.1, 2.6])
+    cur = pd.Timestamp(local_now().date().replace(day=1)).to_period("M")
+    months = [cur + k for k in (3, 2, 1, 0)] + [cur - i for i in range(1, 19)]
+    bm = c[0].selectbox("📅 Requisition Budget Month", months, index=2, key="bw_bm", format_func=lambda x: x.strftime("%B %Y"))
+    custom = c[1].checkbox("Actual date range", key="bw_custom", help="Purchase / receipt / issue-er ACTUAL date range diye chhoto korun")
+    win = None
+    if custom:
+        rg = c[2].date_input("Actual transaction date (from - to)", value=((bm - 2).start_time.date(), bm.end_time.date()), key="bw_rng")
+        if isinstance(rg, (tuple, list)) and len(rg) == 2:
+            win = (rg[0], rg[1])
+    else:
+        c[2].caption(f"Budget Month = requisition kon mase-r budget-er. Purchase / Receipt / Issue-er **actual** mash alada dekhano hoy. ({_bw_ml(bm - 3)} theke {_bw_ml(bm + 1)} porjonto unmatched dekhabe.)")
+    return bm, win
+
+
+def _pur_budget_wise(unit):
+    _bw_ensure()
+    st.markdown("#### 📅 Budget-Wise Purchase & Issue Analysis")
+    bm, win = _bw_filters(unit)
+    sub = lazy_tab_select(["📊 Dashboard", "🧾 Requisition / Item-wise", "🍽 Issue → Budget allocation", "🔗 Unlinked receipts", "📜 Audit"], "lz_bw")
+    D = _bw_load(unit, bm)
+    if D is None:
+        st.info("Ei unit-e kono requisition nei.")
+        return
+    if D["lines"].empty and sub in (0, 1):
+        st.info(f"{_bw_ml(bm)} Budget-e kono requisition nei. (Requisition-er Budget month Value Match / Budget Control theke thik korte paren.)")
+    R = _bw_calc(D["lines"], D["rcvl"], D["po"], D["isl"], bm, win) if not D["lines"].empty else None
+    wlo = win[0] if win else (bm - 3).start_time.date()
+    whi = win[1] if win else (bm + 1).end_time.date()
+    if sub == 0 and R is not None:
+        k = R["k"]
+        r1 = st.columns(5)
+        r1[0].metric("Total Requisition ৳", _pur_money(k["req"]), delta=f"{D['lines']['Req No'].nunique()} requisition", delta_color="off")
+        r1[1].metric("Approved Requisition ৳", _pur_money(k["appr"]), delta="audit approved qty", delta_color="off")
+        r1[2].metric("Purchase (PO) ৳", _pur_money(k["po"]), delta="PO-te order hoyeche", delta_color="off")
+        r1[3].metric("Received ৳", _pur_money(k["rec"]), delta="store-e ashche", delta_color="off")
+        r1[4].metric("Issue ৳ (approved)", _pur_money(k["iss"]), delta=f"+{_pur_money(k['iss_pend'])} approval baki" if k["iss_pend"] else None, delta_color="off")
+        um_r, um_i = _bw_unmatched_receipts(unit), _bw_unmatched_issues(unit)
+        if not um_r.empty:
+            um_r = um_r[um_r["_d"].map(lambda d: _bw_in((wlo, whi), d))]
+        if not um_i.empty:
+            um_i = um_i[um_i["_d"].map(lambda d: _bw_in((wlo, whi), d))]
+        r2 = st.columns(5)
+        r2[0].metric("Remaining Requisition ৳", _pur_money(k["remain"]), delta="Approved/Req − Received", delta_color="off")
+        r2[1].metric("Pending Purchase ৳ (PO baki)", _pur_money(k["po_baki"]))
+        r2[2].metric("Store stock ৳ (ei item-gulor)", _pur_money(_bw_stock_value(D["lines"], unit)), delta="inventory theke", delta_color="off")
+        r2[3].metric("Requisition-chhara Receipt ৳", _pur_money(float(um_r["nei_v"].sum()) if len(um_r) else 0.0), delta=f"{len(um_r)} line", delta_color="off")
+        r2[4].metric("Unmatched Issue ৳", _pur_money(float(um_i["nei_v"].sum()) if len(um_i) else 0.0), delta=f"{len(um_i)} line", delta_color="off")
+        st.markdown(f"**📆 Month-wise: {_bw_ml(bm)} Budget-er opor kon mase kto**")
+        mx = R["matrix"]
+        show = mx.drop(columns=["_m"]).copy()
+        tot = {"Budget Month": _bw_ml(bm), "Actual Month": "Total", "Phase": "", **{c: float(mx[c].sum()) for c in mx.columns if c.endswith("৳") or "৳" in c}}
+        show = pd.concat([show, pd.DataFrame([tot])], ignore_index=True)
+        show.insert(3, "Requisition ৳", [None] * (len(show) - 1) + [k["req"]])
+        nf = {c: st.column_config.NumberColumn(format="%.0f") for c in show.columns if "৳" in c}
+        st.dataframe(show, hide_index=True, use_container_width=True, column_config=nf)
+        export_buttons(show, f"budget_wise_{bm.strftime('%Y_%m')}", f"Budget-Wise Purchase & Issue - {_bw_ml(bm)}")
+        st.markdown("**↔ Ager mas vs Budget mas vs Cumulative**")
+        cmp_ = _bw_compare(mx, bm)
+        st.dataframe(cmp_, hide_index=True, use_container_width=True, column_config={c: st.column_config.NumberColumn(format="%.0f") for c in cmp_.columns if "৳" in c})
+        if k["legacy"] > 0:
+            st.caption(f"ℹ️ Received-er {_pur_money(k['legacy'])} purono data - receipt record nei, tai requisition-er received date-er mase dhora hoyeche.")
+        st.caption("**Hishab-er niyom:** Requisition ৳ = Req Qty × rate (Est → PO → Inventory, Budget Control-er moto). Purchase ৳ = PO line amount (PO date-er mas). "
+                   "Received ৳ = requisition-e dhora receipt qty × rate (receipt date-er mas). Issue ৳ = **approved** allocation qty × inventory rate (issue date-er mas). "
+                   "Store stock ৳ = inventory-er current stock, Purchase − Issue na. Allocation na thakle ৳ 0 / 'Unmatched' - kono ongko banano hoy na.")
+    elif sub == 1 and R is not None:
+        ln = R["lines"].copy()
+        f1, f2, f3, f4 = st.columns([1.4, 2, 1.2, 1.2])
+        reqs_ = f1.multiselect("Requisition No", sorted(ln["Req No"].unique()), key="bw_f_req")
+        txt = f2.text_input("Item code / naam", key="bw_f_item").strip().lower()
+        depts = f3.multiselect("Department", sorted({str(x) for x in ln["Dept"] if str(x).strip()}), key="bw_f_dept")
+        stt = f4.selectbox("Status", ["All", "Pending receive", "Partly received", "Fully received", "Closed"], key="bw_f_st")
+        if reqs_:
+            ln = ln[ln["Req No"].isin(reqs_)]
+        if txt:
+            ln = ln[(ln["Item"].astype(str).str.lower().str.contains(txt, regex=False)) | (ln["Code"].astype(str).str.lower().str.contains(txt, regex=False))]
+        if depts:
+            ln = ln[ln["Dept"].isin(depts)]
+        ln["Status"] = ln.apply(lambda r: "Closed" if r["Closed"] else "Fully received" if r["Pending receive Qty"] <= 1e-9 else "Partly received" if r["Rec Qty"] > 0 else "Pending receive", axis=1)
+        if stt != "All":
+            ln = ln[ln["Status"] == stt]
+        out = ln[["Req No", "Code", "Item", "Size", "Dept", "Req Qty", "Req ৳", "PO Qty", "PO ৳", "Rcv Qty", "Rcv ৳", "Issue Qty", "Issue ৳", "Issue Qty (pending)",
+                  "Pending receive Qty", "Status", "Unit"]].copy()
+        out.insert(1, "Budget Month", _bw_ml(bm))
+        out.columns = ["Requisition No", "Budget Month", "Item Code", "Item Name", "Size", "Dept", "Req Qty", "Req ৳", "Purchase Qty", "Purchase ৳", "Received Qty",
+                       "Received ৳", "Issue Qty", "Issue ৳", "Issue Qty (approval baki)", "Balance (Req - Received)", "Status", "Unit"]
+        st.dataframe(out, hide_index=True, use_container_width=True, height=460,
+                     column_config={c: st.column_config.NumberColumn(format="%.0f") for c in out.columns if "৳" in c})
+        export_buttons(out, f"budget_items_{bm.strftime('%Y_%m')}", f"Requisition / item-wise - {_bw_ml(bm)} Budget")
+        with st.expander("🚚 Receipt detail (supplier / challan / actual date)"):
+            rc = D["rcvl"].copy()
+            if rc.empty:
+                st.caption("Ei budget-e receipt-record-wala kono receipt nei.")
+            else:
+                rc = rc.merge(D["lines"][["ID", "Req No", "Item"]], left_on="req_id", right_on="ID", how="left").drop(columns=["ID", "req_id"])
+                rc["Receipt Month"] = rc["date"].map(lambda s: _bw_ml(_bw_per(_pur_date(s))))
+                rc = rc[["Req No", "Item", "date", "Receipt Month", "supplier", "challan", "qty"]]
+                rc.columns = ["Requisition No", "Item", "Receipt Date", "Receipt Month", "Supplier", "Challan", "Qty"]
+                sf = st.multiselect("Supplier", sorted({x for x in rc["Supplier"] if x}), key="bw_f_sup")
+                if sf:
+                    rc = rc[rc["Supplier"].isin(sf)]
+                st.dataframe(rc, hide_index=True, use_container_width=True)
+                export_buttons(rc, f"budget_receipts_{bm.strftime('%Y_%m')}", f"Receipt detail - {_bw_ml(bm)} Budget")
+    elif sub == 2:
+        _bw_issue_alloc_ui(unit, bm)
+    elif sub == 3:
+        um = _bw_unmatched_receipts(unit)
+        if not um.empty:
+            um = um[um["_d"].map(lambda d: _bw_in((wlo, whi), d))]
+        st.markdown(f"**Requisition-e dhora nei emon receipt** ({wlo.strftime(DATE_FMT)} - {whi.strftime(DATE_FMT)})")
+        if um.empty:
+            st.success("Ei somoye requisition-chhara kono receipt nei.")
+        else:
+            v = um.rename(columns={"nei": "nei_q"}).copy()
+            trk = _pr_req_tracking(v[["id", "date", "item_name", "qty", "supplier_name", "challan_no", "sl_no", "factory_name", "purchase_rate"]])
+            trk = trk[trk["Requisition-e nei"] > 1e-9].drop(columns=["Age (days)"])
+            st.dataframe(trk, hide_index=True, use_container_width=True, height=min(80 + 35 * len(trk), 480), column_config={"Nei-er ৳": st.column_config.NumberColumn(format="%.0f")})
+            export_buttons(trk, "unlinked_receipts", "Requisition-e nei emon receipt")
+        st.caption("Ekhane shudhu dekha-r jonno. Thik korte: 🧾 Requisition Issue → 🧩 Receive FIX (number baki), ba '🔓 Requisition-e item-er naam alada?', "
+                   "ba '🔁 Purono receipt-er requisition thik korun'. Requisition-er Budget month bodlate: Budget Control / Value Match-er move option. "
+                   "Eigulo shudhu requisition link / budget month bodlay - stock ba receipt date na.")
+    elif sub == 4:
+        rows = q("""SELECT at, username, entity, entity_id, field, old_value, new_value FROM pur_audit
+                    WHERE entity='issue_alloc' OR (entity='requisition_line' AND field='budget_month') ORDER BY id DESC LIMIT 500""")
+        if not rows:
+            st.info("Ekhono kono budget / issue allocation correction nei.")
+        else:
+            adf = pd.DataFrame(rows)
+            adf.columns = ["Time", "User", "Entity", "ID", "Field", "Old", "New / Note"]
+            st.dataframe(adf, hide_index=True, use_container_width=True, height=460)
+            export_buttons(adf, "budget_allocation_audit", "Budget allocation audit")
+
+
+def _bw_issue_alloc_ui(unit, bm):
+    mgr = _pur_role() == "Store Manager"
+    st.caption("Store Issue transaction **bodlay na** - stock, date, qty, value jemon chhilo temon thakbe. Ekhane shudhu bole deya hoy oi issue kon requisition (ar tar Budget month)-er. "
+               "Prokito requisition jana na gele **Unmatched** rakhun - anuman korben na.")
+    pend = q("""SELECT a.id, a.qty, a.reason, a.created_by, a.created_at, t.date, t.item_name, t.qty AS issue_qty, r.req_no, COALESCE(r.budget_month,'') AS bm, r.req_date
+                FROM pur_issue_alloc a JOIN transactions t ON t.id=a.tx_id LEFT JOIN requisition_tracking r ON r.id=a.req_id
+                WHERE a.status='Pending' ORDER BY a.id""")
+    if pend:
+        st.markdown(f"**⏳ Store Manager approval-er opekkhay ({len(pend)})**")
+        pdf = pd.DataFrame([{"ID": r["id"], "Issue Date": r["date"], "Item": r["item_name"], "Allocate Qty": float(r["qty"]), "Issue Qty": float(r["issue_qty"]), "Requisition": r["req_no"],
+                             "Budget Month": _bw_ml(_bw_per(_req_bm_date(r["bm"], r["req_date"]))), "Karon": r["reason"], "By": r["created_by"], "At": r["created_at"]} for r in pend])
+        st.dataframe(pdf, hide_index=True, use_container_width=True)
+        if mgr:
+            c = st.columns([1.2, 2.4, 1, 1])
+            aid = c[0].selectbox("Allocation ID", [int(x) for x in pdf["ID"]], key="bw_dec_id")
+            note = c[1].text_input("Remark", key="bw_dec_note")
+            if c[2].button("✅ Approve", key="bw_dec_ok", type="primary"):
+                if pur_ia_decide(aid, "Approved", note):
+                    done("Allocation approve hoyeche.")
+            if c[3].button("✖ Reject", key="bw_dec_no"):
+                if pur_ia_decide(aid, "Rejected", note):
+                    done("Allocation reject hoyeche.")
+        else:
+            st.caption("Approve / reject shudhu Store Manager korte pare.")
+    st.markdown("**➕ Notun allocation**")
+    if not _pur_can("po"):
+        st.info("Allocation submit korte Purchase Officer / Manager permission lagbe.")
+        return
+    um = _bw_unmatched_issues(unit)
+    if um.empty:
+        st.success("Sob issue-i kono requisition-e allocate kora ache (ba kono issue nei).")
+        return
+    c = st.columns([1.3, 2])
+    mths = sorted({_bw_per(d) for d in um["_d"] if d is not None}, reverse=True)
+    mm = c[0].selectbox("Actual Issue Month", ["All"] + mths, key="bw_ia_m", format_func=lambda x: x if isinstance(x, str) else _bw_ml(x))
+    txt = c[1].text_input("Item / SR No / Section", key="bw_ia_txt").strip().lower()
+    v = um
+    if mm != "All":
+        v = v[v["_d"].map(lambda d: d is not None and _bw_per(d) == mm)]
+    if txt:
+        v = v[v[["item_name", "prod_id", "sr_no", "section"]].astype(str).apply(lambda s: s.str.lower().str.contains(txt, regex=False)).any(axis=1)]
+    v = v.head(300)
+    if v.empty:
+        st.info("Ei filter-e unmatched issue nei.")
+        return
+    show = v[["id", "date", "factory_name", "item_name", "qty", "alloc", "nei", "nei_v", "sr_no", "section"]].copy()
+    show.columns = ["Issue ID", "Issue Date", "Unit", "Item", "Issue Qty", "Allocated", "Unallocated Qty", "Unallocated ৳", "SR No", "Section"]
+    st.dataframe(show, hide_index=True, use_container_width=True, height=300, column_config={"Unallocated ৳": st.column_config.NumberColumn(format="%.0f")})
+    export_buttons(show, "unmatched_issues", "Unmatched issues")
+    rows = {int(r["id"]): r for r in v.to_dict("records")}
+    iid = st.selectbox("Issue transaction", list(rows), key="bw_ia_id",
+                       format_func=lambda i: f"ID {i} | {rows[i]['date']} | {rows[i]['item_name']} | unallocated {rows[i]['nei']:g}")
+    it = rows[iid]
+    cand = _pur_vm_lines(it["factory_name"])
+    if cand.empty:
+        st.info("Ei unit-e requisition nei.")
+        return
+    key = lambda s: " ".join(str(s or "").lower().split())
+    _code_ok = key(it["prod_id"]) != ""
+    same = cand[((cand["Code"].map(key) == key(it["prod_id"])) if _code_ok else False) | (cand["Item"].map(key) == key(it["item_name"]))]
+    allr = st.checkbox("Shob requisition dekhan (item match na holeo)", key="bw_ia_all")
+    pool = cand if allr else same
+    if pool.empty:
+        st.warning("Ei item-er kono requisition line paoa jayni. Upore 'Shob requisition dekhan' tick korun, na hole Unmatched rakhun.")
+        return
+    used = {int(r["req_id"]): float(r["s"]) for r in q("SELECT req_id, SUM(qty) AS s FROM pur_issue_alloc WHERE status IN ('Pending','Approved') GROUP BY req_id")}
+    pool = pool.sort_values(["BM", "Req No"], ascending=False).head(200)
+    lines_ = {int(r["ID"]): r for r in pool.to_dict("records")}
+    rid = st.selectbox("Requisition line", list(lines_), key="bw_ia_req",
+                       format_func=lambda i: f"{lines_[i]['Req No']} | Budget {lines_[i]['BM'].strftime('%b-%Y')} | {lines_[i]['Item']} | Req {lines_[i]['Req Qty']:g} · Rec {lines_[i]['Rec Qty']:g} · Issue-allocated {used.get(i, 0):g}")
+    sel = lines_[rid]
+    d_iss = _pur_date(it["date"])
+    st.info(f"Issue: **{_bw_ml(_bw_per(d_iss))}** (actual issue month)  →  Requisition Budget: **{sel['BM'].strftime('%B %Y')}**. Dui-ta alada mas thakte pare - eita swabhabik.")
+    qn = st.number_input("Koto qty ei requisition-e dhorben", min_value=0.0, max_value=float(it["nei"]), value=float(it["nei"]), step=1.0, key=f"bw_ia_q_{iid}_{rid}")
+    reason = st.text_input("Correction-er karon / proman", key="bw_ia_reason")
+    lbl = "✅ Allocate korun" if mgr else "📨 Store Manager approval-er jonno pathan"
+    if st.button(lbl, type="primary", key="bw_ia_go", disabled=qn <= 0):
+        if pur_ia_submit(iid, rid, qn, reason):
+            done("Allocation save hoyeche." if mgr else "Allocation Store Manager approval-er jonno pathano hoyeche.")
+    if mgr:
+        with st.expander("↩ Allocation cancel (Store Manager)"):
+            cid = st.number_input("Allocation ID", min_value=0, step=1, key="bw_cx_id")
+            cr = st.text_input("Cancel-er karon", key="bw_cx_reason")
+            if st.button("Cancel allocation", key="bw_cx_go"):
+                if pur_ia_cancel(int(cid), cr):
+                    done("Allocation cancel hoyeche.")
+
+
 def tab_purchase():
     st.markdown(_SCX_CSS + _PUR_CSS, unsafe_allow_html=True)
     try:
@@ -40866,12 +41343,14 @@ def tab_purchase():
         labels = ["📊 Dashboard", "📥 Requisition Inbox", "🔎 Purchase Tracking", "🧾 Purchase Orders", "🏢 Suppliers", "⚖ Quotations", "✅ Approvals", "📦 Material Receiving"]
         if role == "Store Manager" or _pur_can("flow"):
             labels.append("⚙ Settings")
-        labels += ["💰 Budget Status", "🧭 Manager Desk", "🏆 Budget Control (Premium)", "🔁 Value Match & Rate Fix", "📒 Budget Trail (Audit)"]
+        labels += ["💰 Budget Status", "🧭 Manager Desk", "🏆 Budget Control (Premium)", "📅 Budget-Wise Analysis", "🔁 Value Match & Rate Fix", "📒 Budget Trail (Audit)"]
         sec = lazy_tab_select(labels, "lz_pur")
         if labels[sec] == "📒 Budget Trail (Audit)":
             _pur_audit_trail(unit)
         elif labels[sec] == "🏆 Budget Control (Premium)":
             _pur_budget_control(unit)
+        elif labels[sec] == "📅 Budget-Wise Analysis":
+            _pur_budget_wise(unit)
         elif labels[sec] == "🔁 Value Match & Rate Fix":
             _pur_value_match(unit)
         elif labels[sec] == "🧭 Manager Desk":
