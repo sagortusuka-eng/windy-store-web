@@ -14059,7 +14059,7 @@ def _overdue_data(fac):
     """Counts + short lists for the dashboard panel. Tiny queries, cached by the normal data-version cache."""
     today = pd.Timestamp(local_now().date())
     fsql, fp = fw(fac)
-    res = {"hb_n": None, "hb_df": None, "rp_n": None, "rp_df": None, "min_n": None, "dead_n": None, "dead_val": None}
+    res = {"hb_n": None, "hb_df": None, "rp_n": None, "rp_df": None, "min_n": None, "dead_n": None, "dead_val": None, "sm_n": None, "sm_df": None, "sm_pcs": 0.0}
     try:
         run_once_per_process("hold_bill_table", ensure_hold_bill_table)
         hb = qdf_c(f"""SELECT id, factory_name, received_date, challan_no, supplier_name, item_name, COALESCE(qty,0) AS qty
@@ -14080,6 +14080,13 @@ def _overdue_data(fac):
     except Exception:
         pass
     try:
+        sm = _sm_df(*fw(fac, "o."))
+        if not sm.empty:
+            sm = sm[(sm["balance"] > 1e-9) & sm["days"].map(lambda x: x is not None and not pd.isna(x) and x > SM_OVERDUE_DAYS)].sort_values("days", ascending=False)
+        res["sm_n"], res["sm_df"], res["sm_pcs"] = len(sm), sm, (float(sm["balance"].sum()) if len(sm) else 0.0)
+    except Exception:
+        pass
+    try:
         res["min_n"] = int(q_c(f"SELECT COUNT(*) AS n FROM inventory WHERE COALESCE(min_stock,0)>0 AND COALESCE(current_stock,0)<=COALESCE(min_stock,0){fsql}", fp)[0]["n"] or 0)
     except Exception:
         pass
@@ -14091,27 +14098,31 @@ def render_overdue_alert_panel(stamp=None):
     d = _overdue_data(FAC)
     fac_key = "ALL" if (not FAC or "CONSOLIDATED" in FAC) else FAC
     cards = [
-        (f"Hold Bill {HB_OVERDUE_DAYS} দিনের বেশি Open", d["hb_n"], "টি", "Solved করা বাকি", NAV_HOLD_BILL, "Hold Bill খুলুন →"),
-        (f"Repair/Return {_RPX_OVERDUE_DAYS} দিনের বেশি বাকি", d["rp_n"], "টি", "Gate Pass-এ বাইরে, ফেরত আসেনি", "🛠 Repair & Returns", "Repair & Returns খুলুন →"),
-        ("Minimum stock-এ / নিচে", d["min_n"], "আইটেম", "Item-এ min stock দেওয়া আছে, স্টক তার সমান বা কম", NAV_STOCK_COVER, "Stock Cover খুলুন →"),
+        ("🗂 " + f"Hold Bill {HB_OVERDUE_DAYS} দিনের বেশি Open", d["hb_n"], "টি", "Solved করা বাকি", NAV_HOLD_BILL, "Hold Bill খুলুন →"),
+        ("🛠 " + f"Repair/Return {_RPX_OVERDUE_DAYS} দিনের বেশি বাকি", d["rp_n"], "টি", "Gate Pass-এ বাইরে, ফেরত আসেনি", "🛠 Repair & Returns", "Repair & Returns খুলুন →"),
+        ("🧵 " + f"Sample {SM_OVERDUE_DAYS} দিনের বেশি ফেরত বাকি", d["sm_n"], "টি",
+         (f"{_px_q(d['sm_pcs'])} pcs ফেরত আসেনি (Returnable)" if d["sm_n"] else "Returnable sample ফেরত আসা বাকি নেই"), NAV_SAMPLE, "Sample IN/OUT খুলুন →"),
+        ("📦 " + "Minimum stock-এ / নিচে", d["min_n"], "আইটেম", "Item-এ min stock দেওয়া আছে, স্টক তার সমান বা কম", NAV_STOCK_COVER, "Stock Cover খুলুন →"),
     ]
-    cols = st.columns(4, gap="small")
+    cols = st.columns(5, gap="small")
     total = 0
-    for i, (col, (title, n, unit, hint, page, btn)) in enumerate(zip(cols[:3], cards)):
+    for i, (col, (title, n, unit, hint, page, btn)) in enumerate(zip(cols[:4], cards)):
         with col:
             with st.container(border=True):
                 shown = "—" if n is None else f"{int(n):,}"
                 color = "#94A3B8" if n is None else ("#16A34A" if int(n) == 0 else "#DC2626")
                 total += int(n or 0)
+                st.markdown('<div style="height:4px;border-radius:4px;margin:0 0 8px;background:linear-gradient(90deg,#07142F,#13367F 60%,#C9A24B);"></div>', unsafe_allow_html=True)
                 st.markdown(f'<div style="font-size:11.5px;font-weight:800;color:#64748B;">{html_lib.escape(title)}</div>'
                             f'<div style="font-size:34px;font-weight:800;color:{color};line-height:1.2;">{shown}'
                             f'<span style="font-size:13px;color:#64748B;font-weight:600;"> {unit}</span></div>'
                             f'<div style="font-size:12px;color:#64748B;margin-bottom:6px;">{html_lib.escape(hint)}</div>', unsafe_allow_html=True)
                 st.button(btn if (n is None or int(n) > 0) else "খুলুন →", key=f"od_go_{i}", on_click=go_page, args=(page, None),
                           use_container_width=True, type="primary" if (n is not None and int(n) > 0) else "secondary")
-    with cols[3]:
+    with cols[4]:
         with st.container(border=True):
-            st.markdown('<div style="font-size:11.5px;font-weight:800;color:#64748B;">Dead stock (১৮০ দিন+ Issue নেই)</div>', unsafe_allow_html=True)
+            st.markdown('<div style="height:4px;border-radius:4px;margin:0 0 8px;background:linear-gradient(90deg,#07142F,#13367F 60%,#C9A24B);"></div>', unsafe_allow_html=True)
+            st.markdown('<div style="font-size:11.5px;font-weight:800;color:#64748B;">💤 Dead stock (১৮০ দিন+ Issue নেই)</div>', unsafe_allow_html=True)
             if st.toggle("হিসাব দেখান", key="od_dead_on", help="Tick dile tobei hisab hoy - dashboard druto thake."):
                 try:
                     b = _slow_stock_base(fac_key, local_now().strftime("%Y-%m-%d"))
@@ -14137,6 +14148,13 @@ def render_overdue_alert_panel(stamp=None):
         with st.expander(f"🗂 Overdue Hold Bill ({len(hb)})"):
             sh = hb.head(30).rename(columns={"factory_name": "Unit", "received_date": "Received", "challan_no": "Challan", "supplier_name": "Supplier",
                                              "item_name": "Item", "qty": "Qty", "days": "Din"}).drop(columns=["id"])
+            st.dataframe(sh, hide_index=True, use_container_width=True, height=min(60 + 35 * len(sh), 320))
+    smd = d.get("sm_df")
+    if smd is not None and not smd.empty:
+        with st.expander(f"🧵 Sample ফেরত বাকি - {SM_OVERDUE_DAYS} দিনের বেশি ({len(smd)} entry · {_px_q(float(smd['balance'].sum()))} pcs)"):
+            sh = smd.head(30)[["factory_name", "gate_pass_no", "entry_date", "description", "to_party", "carried_by", "qty", "returned", "balance", "days"]].rename(columns={
+                "factory_name": "Unit", "gate_pass_no": "Gate Pass", "entry_date": "Out Date", "description": "Description", "to_party": "To", "carried_by": "Carried by",
+                "qty": "Out Qty", "returned": "Ferot", "balance": "Baki (pcs)", "days": "Din"})
             st.dataframe(sh, hide_index=True, use_container_width=True, height=min(60 + 35 * len(sh), 320))
     if rp is not None and not rp.empty:
         with st.expander(f"🛠 Overdue Repair / Return ({len(rp)})"):
@@ -25577,6 +25595,583 @@ def rp_subcon(P):
     return blocks, _scx_notes(), _scx_doc_kpis(df if len(df) else pd.DataFrame({"qty": [], "total": [], "paid": [], "pending": [], "subcon_name": [], "rate_status": []}))
 
 
+# ============================================================
+#  SAMPLE IN/OUT (new page, ADDITIVE ONLY): garment samples sent out of the factory (gate pass, carried by, to whom) and, for
+#  RETURNABLE samples, the pieces that come back. Shows how many pcs are still not returned. Own two tables only
+#  (sample_io, sample_io_returns): inventory, stock and every existing transaction are never touched.
+# ============================================================
+NAV_SAMPLE = "🧵 Sample IN/OUT"
+SM_TYPES = ["Returnable", "Non-returnable"]
+SM_OVERDUE_DAYS = 15
+SM_STATUS = ["All", "Returnable - Not returned", "Returnable - Partly returned", "Returnable - Fully returned", "Non-returnable", "Closed (not expected back)"]
+
+
+def ensure_sample_io_tables():
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""CREATE TABLE IF NOT EXISTS sample_io (
+                id SERIAL PRIMARY KEY, factory_name TEXT, entry_date TEXT, gate_pass_no TEXT, description TEXT, qty REAL DEFAULT 0,
+                carried_by TEXT, to_party TEXT, return_type TEXT, out_time TEXT, remarks TEXT, status TEXT DEFAULT 'Open',
+                closed_note TEXT, closed_by TEXT, closed_at TEXT, created_by TEXT, created_at TEXT)""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS sample_io_returns (
+                id SERIAL PRIMARY KEY, out_id INTEGER, factory_name TEXT, return_date TEXT, qty REAL DEFAULT 0, received_by TEXT,
+                remarks TEXT, created_by TEXT, created_at TEXT)""")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_sample_io_fac ON sample_io (factory_name)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_sample_io_ret_out ON sample_io_returns (out_id)")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _sm_ready():
+    run_once_per_process("sample_io_tables_v1", ensure_sample_io_tables)
+
+
+def _sm_t(x):
+    return "" if x is None or (isinstance(x, float) and pd.isna(x)) else str(x).strip()
+
+
+def _sm_prep(df):
+    """Adds balance (pcs not returned - only for open Returnable samples), days outside and a plain Status text."""
+    cols = ["id", "factory_name", "entry_date", "gate_pass_no", "description", "qty", "returned", "balance", "carried_by", "to_party", "return_type",
+            "out_time", "remarks", "status", "closed_note", "days", "_d", "Status"]
+    if df is None or df.empty:
+        return pd.DataFrame(columns=cols)
+    d = df.copy()
+    for c in ("gate_pass_no", "description", "carried_by", "to_party", "return_type", "out_time", "remarks", "status", "closed_note"):
+        d[c] = d[c].fillna("").astype(str) if c in d else ""
+    d["qty"] = pd.to_numeric(d["qty"], errors="coerce").fillna(0.0)
+    d["returned"] = pd.to_numeric(d["returned"], errors="coerce").fillna(0.0)
+    d["_d"] = d["entry_date"].map(parse_date)
+    ret, closed = d["return_type"] == "Returnable", d["status"] == "Closed"
+    d["balance"] = (d["qty"] - d["returned"]).clip(lower=0).where(ret & ~closed, 0.0)
+    today = local_now().date()
+    d["days"] = d["_d"].map(lambda x: (today - x.date()).days if x is not None and not pd.isna(x) else None)
+
+    def stt(r):
+        if r["return_type"] != "Returnable":
+            return "Non-returnable"
+        if r["status"] == "Closed":
+            return "Closed (not expected back)"
+        if r["balance"] <= 1e-9:
+            return "Fully returned"
+        return "Partly returned" if r["returned"] > 1e-9 else "Not returned"
+    d["Status"] = d.apply(stt, axis=1)
+    return d
+
+
+def _sm_df(where="", params=()):
+    _sm_ready()
+    df = qdf_c(f"""SELECT o.*, COALESCE((SELECT SUM(r.qty) FROM sample_io_returns r WHERE r.out_id=o.id),0) AS returned
+                   FROM sample_io o WHERE 1=1{where} ORDER BY o.id""", tuple(params))
+    return _sm_prep(df)
+
+
+def _sm_sort(d):
+    return d.assign(_s=d["_d"].map(lambda x: x if x is not None and not pd.isna(x) else datetime.max)).sort_values(["_s", "id"]).drop(columns=["_s"])
+
+
+def _sm_status_filter(d, status):
+    if d.empty or status in (None, "All"):
+        return d
+    if status == "Non-returnable":
+        return d[d["Status"] == "Non-returnable"]
+    if status.startswith("Returnable - "):
+        return d[(d["return_type"] == "Returnable") & (d["Status"] == status.replace("Returnable - ", ""))]
+    return d[d["Status"] == status]
+
+
+# ---------------------------------------------------------------- pasted Excel sheet -> grid rows
+def _sm_parse_date(s):
+    s = _sm_t(s)
+    for f in ("%d.%m.%y", "%d.%m.%Y", "%d-%m-%y", "%d-%m-%Y", "%d/%m/%Y", "%d/%m/%y", "%d-%b-%Y", "%d-%b-%y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, f).date()
+        except ValueError:
+            pass
+    return None
+
+
+def _sm_parse_paste(text, default_type=None):
+    """Rows copied from Excel (tab separated). Header row is recognised by its words; otherwise the usual sheet order is used:
+    SL, Date, Gate Pass, Description, Qty, Carried by, To, Returnable/Non-returnable, Out Time, Remarks."""
+    lines = [l for l in (text or "").replace("\r", "").split("\n") if l.strip()]
+    order = ["sl", "date", "gate", "desc", "qty", "by", "to", "type", "time", "remarks"]
+    idx = {k: i for i, k in enumerate(order)}
+    out = []
+    for ln in lines:
+        cells = [c.strip() for c in (ln.split("\t") if "\t" in ln else re.split(r"\s{2,}", ln))]
+        low = " ".join(cells).lower()
+        if "gate" in low and ("desc" in low or "qty" in low):
+            idx = {}
+            for i, c in enumerate(cells):
+                c = c.lower()
+                for k, words in (("sl", ("sl",)), ("date", ("date",)), ("gate", ("gate",)), ("desc", ("description",)), ("qty", ("qty", "quantity")),
+                                 ("by", ("carried",)), ("to", ("to (", "to(", "factory name", "party")), ("type", ("returnable", "nonreturnable")),
+                                 ("time", ("out time", "time")), ("remarks", ("remark",))):
+                    if k not in idx and any(w in c for w in words) and not (k == "to" and c.startswith("tot")):
+                        idx[k] = i
+            continue
+        if low.startswith("total") or len(cells) < 5:
+            continue
+        g = lambda k: cells[idx[k]] if k in idx and idx[k] < len(cells) else ""
+        try:
+            qty = float(re.sub(r"[^\d.]", "", g("qty")) or 0)
+        except ValueError:
+            qty = 0.0
+        dt_ = _sm_parse_date(g("date"))
+        if qty <= 0 or dt_ is None:
+            continue
+        tp = g("type").lower()
+        typ = "Non-returnable" if "non" in tp else ("Returnable" if "return" in tp else (default_type or None))
+        tm = g("time").replace(".", ":") if re.fullmatch(r"\d{1,2}\.\d{2}", g("time")) else g("time")
+        out.append({"Date": dt_, "Gate Pass No": g("gate"), "Description": g("desc"), "Qty (Pcs)": qty, "Carried by": g("by"), "To (Factory / Party)": g("to"),
+                    "Type": typ, "Out Time": tm, "Remarks": g("remarks")})
+    return pd.DataFrame(out, columns=SM_GRID_COLS)
+
+
+SM_GRID_COLS = ["Date", "Gate Pass No", "Description", "Qty (Pcs)", "Carried by", "To (Factory / Party)", "Type", "Out Time", "Remarks"]
+
+
+# ---------------------------------------------------------------- writes (each one all-or-nothing)
+@tx
+def sample_out_save(fac, rows, allow_dup=False):
+    """rows = clean dicts. Nothing else (stock / inventory / transactions) is touched."""
+    if not rows:
+        return 0
+    user = st.session_state.get("user", "")
+    now_s = local_now().strftime("%d-%b-%Y %I:%M %p")
+    n = 0
+    for r in rows:
+        if not allow_dup:
+            dup = q("""SELECT id FROM sample_io WHERE factory_name=%s AND entry_date=%s AND LOWER(gate_pass_no)=LOWER(%s) AND LOWER(description)=LOWER(%s)
+                       AND qty=%s AND LOWER(to_party)=LOWER(%s) LIMIT 1""", (fac, r["date"], r["gate"], r["desc"], r["qty"], r["to"]))
+            if dup:
+                st.error(f"Duplicate: Gate Pass {r['gate']} · {r['desc']} · {r['qty']:g} pcs ({r['date']}) agei save kora ache.")
+                raise ValueError("duplicate sample entry")
+        run("""INSERT INTO sample_io (factory_name, entry_date, gate_pass_no, description, qty, carried_by, to_party, return_type, out_time, remarks,
+                                      status, created_by, created_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'Open',%s,%s)""",
+            (fac, r["date"], r["gate"], r["desc"], r["qty"], r["by"], r["to"], r["type"], r["time"], r["remarks"], user, now_s))
+        n += 1
+    audit("SAMPLE_OUT", f"{fac}: {n} sample entr{'y' if n == 1 else 'ies'}, {sum(r['qty'] for r in rows):g} pcs")
+    return n
+
+
+@tx
+def sample_in_save(out_id, date_s, qty, by, remarks):
+    o = q("SELECT * FROM sample_io WHERE id=%s FOR UPDATE", (int(out_id),))
+    if not o:
+        st.error("Sample entry paoa jayni - page refresh korun.")
+        return False
+    o = o[0]
+    if o["return_type"] != "Returnable" or o["status"] == "Closed":
+        st.error("Ei sample Returnable noy ba already close kora.")
+        return False
+    got = float(q("SELECT COALESCE(SUM(qty),0) AS s FROM sample_io_returns WHERE out_id=%s", (int(out_id),))[0]["s"])
+    left = float(o["qty"] or 0) - got
+    qty = float(qty or 0)
+    if qty <= 0 or qty > left + 1e-9:
+        st.error(f"Ferot qty 0-r beshi ar baki ({left:g}) pcs-er beshi hote parbe na.")
+        return False
+    run("""INSERT INTO sample_io_returns (out_id, factory_name, return_date, qty, received_by, remarks, created_by, created_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (int(out_id), o["factory_name"], date_s, qty, by or "", remarks or "", st.session_state.get("user", ""), local_now().strftime("%d-%b-%Y %I:%M %p")))
+    audit("SAMPLE_IN", f"{o['factory_name']}: GP {o['gate_pass_no']} ({o['description']}, {o['to_party']}) {qty:g} pcs ferot; baki {left - qty:g}")
+    return True
+
+
+def _sm_mgr():
+    if st.session_state.get("role") != "Store Manager":
+        st.error("Shudhu Store Manager korte pare.")
+        return False
+    return True
+
+
+@tx
+def sample_out_edit(out_id, f, reason):
+    if not _sm_mgr():
+        return False
+    if not (reason or "").strip():
+        st.error("Karon likhun.")
+        return False
+    o = q("SELECT * FROM sample_io WHERE id=%s FOR UPDATE", (int(out_id),))
+    if not o:
+        return False
+    got = float(q("SELECT COALESCE(SUM(qty),0) AS s FROM sample_io_returns WHERE out_id=%s", (int(out_id),))[0]["s"])
+    if f["qty"] < got - 1e-9:
+        st.error(f"Qty ferot-asha {got:g} pcs-er cheye kom kora jabe na.")
+        return False
+    if f["type"] == "Non-returnable" and got > 0:
+        st.error("Ferot entry thakle Non-returnable kora jabe na - age ferot entry muchhe din.")
+        return False
+    run("""UPDATE sample_io SET entry_date=%s, gate_pass_no=%s, description=%s, qty=%s, carried_by=%s, to_party=%s, return_type=%s, out_time=%s, remarks=%s
+           WHERE id=%s""", (f["date"], f["gate"], f["desc"], f["qty"], f["by"], f["to"], f["type"], f["time"], f["remarks"], int(out_id)))
+    audit("SAMPLE_EDIT", f"{o[0]['factory_name']}: sample #{out_id} GP {o[0]['gate_pass_no']} edited. Karon: {reason.strip()}")
+    return True
+
+
+@tx
+def sample_out_delete(out_id, reason):
+    if not _sm_mgr():
+        return False
+    if not (reason or "").strip():
+        st.error("Karon likhun.")
+        return False
+    o = q("SELECT * FROM sample_io WHERE id=%s FOR UPDATE", (int(out_id),))
+    if not o:
+        return False
+    run("DELETE FROM sample_io_returns WHERE out_id=%s", (int(out_id),))
+    run("DELETE FROM sample_io WHERE id=%s", (int(out_id),))
+    audit("SAMPLE_DELETE", f"{o[0]['factory_name']}: sample #{out_id} GP {o[0]['gate_pass_no']} ({o[0]['description']}, {o[0]['qty']:g} pcs) deleted. Karon: {reason.strip()}")
+    return True
+
+
+@tx
+def sample_in_delete(ret_id, reason):
+    if not _sm_mgr():
+        return False
+    if not (reason or "").strip():
+        st.error("Karon likhun.")
+        return False
+    r = q("SELECT * FROM sample_io_returns WHERE id=%s FOR UPDATE", (int(ret_id),))
+    if not r:
+        return False
+    run("DELETE FROM sample_io_returns WHERE id=%s", (int(ret_id),))
+    audit("SAMPLE_IN_DELETE", f"{r[0]['factory_name']}: ferot entry #{ret_id} ({r[0]['qty']:g} pcs, {r[0]['return_date']}) deleted. Karon: {reason.strip()}")
+    return True
+
+
+@tx
+def sample_close(out_id, close, note):
+    """Store Manager: balance is not expected back any more (close) / open it again."""
+    if not _sm_mgr():
+        return False
+    if close and not (note or "").strip():
+        st.error("Karon likhun.")
+        return False
+    o = q("SELECT * FROM sample_io WHERE id=%s FOR UPDATE", (int(out_id),))
+    if not o or o[0]["return_type"] != "Returnable":
+        return False
+    run("UPDATE sample_io SET status=%s, closed_note=%s, closed_by=%s, closed_at=%s WHERE id=%s",
+        ("Closed" if close else "Open", (note or "").strip() if close else "", st.session_state.get("user", ""), local_now().strftime("%d-%b-%Y %I:%M %p"), int(out_id)))
+    audit("SAMPLE_CLOSE" if close else "SAMPLE_REOPEN", f"{o[0]['factory_name']}: sample #{out_id} GP {o[0]['gate_pass_no']} {('closed: ' + note.strip()) if close else 'reopened'}")
+    return True
+
+
+# ---------------------------------------------------------------- Reports page entry
+def rp_sample_io(P):
+    df = _sm_df(" AND o.factory_name = ANY(%s)", (list(P["units"]),))
+    if not df.empty:
+        df = period_filter_df(df, "entry_date", P["d1"], P["d2"])
+        if P.get("item"):
+            k = str(P["item"])
+            df = df[df["description"].str.contains(k, case=False, regex=False) | df["to_party"].str.contains(k, case=False, regex=False)]
+        df = _sm_status_filter(df, P.get("status"))
+    cols = [("SL", "i"), ("Date", "d"), ("Gate Pass No", "t"), ("Description", "t"), ("Out Qty (Pcs)", "q"), ("Returned (Pcs)", "q"), ("NOT Returned (Pcs)", "q"),
+            ("Carried By", "t"), ("To (Factory / Party)", "t"), ("Returnable / Non-returnable", "t"), ("Out Time", "t"), ("Remarks", "t")]
+    pcols = [("To (Factory / Party)", "t"), ("Entries", "i"), ("Out (Pcs)", "q"), ("Returned (Pcs)", "q"), ("NOT Returned (Pcs)", "q"), ("Oldest (days)", "i")]
+
+    def build(u):
+        d = df[df["factory_name"] == u] if not df.empty else df
+        if d.empty:
+            return []
+        d = _sm_sort(d)
+        rows = [[n, r.entry_date, r.gate_pass_no, r.description, float(r.qty), float(r.returned) if r.return_type == "Returnable" else None,
+                 float(r.balance) if r.return_type == "Returnable" else None, r.carried_by, r.to_party, r.return_type, r.out_time, r.remarks]
+                for n, r in enumerate(d.itertuples(), 1)]
+        ret = d[d["return_type"] == "Returnable"]
+        tot = [f"TOTAL - {u} ({len(d)} entries)", None, None, None, float(d["qty"].sum()), float(ret["returned"].sum()), float(ret["balance"].sum()), None, None, None, None, None]
+        secs = [_rp_sec(cols, rows, tot, heading=f"SAMPLE IN/OUT - {u}",
+                        note="NOT Returned = Out qty - pieces received back (Returnable samples only). Non-returnable samples are not expected back.")]
+        pend = d[d["balance"] > 1e-9]
+        if not pend.empty:
+            prow = []
+            for k, g in pend.groupby("to_party", sort=True):
+                old = pd.to_numeric(g["days"], errors="coerce").max()
+                prow.append([k or "(not written)", len(g), float(g["qty"].sum()), float(g["returned"].sum()), float(g["balance"].sum()), None if pd.isna(old) else int(old)])
+            ptot = [f"TOTAL - {u}", int(len(pend)), float(pend["qty"].sum()), float(pend["returned"].sum()), float(pend["balance"].sum()), None]
+            secs.append(_rp_sec(pcols, prow, ptot, heading=f"RETURNABLE SAMPLES NOT YET RETURNED (party-wise) - {u}"))
+        return secs
+    return _rp_blocks(P, build), ["Sample IN/OUT: Returnable samples show how many pieces are still not returned; Non-returnable are listed for the record."]
+
+
+# ---------------------------------------------------------------- page
+def _sm_top_cards(d):
+    now = local_now()
+    mon = d[d["_d"].map(lambda x: x is not None and not pd.isna(x) and x.year == now.year and x.month == now.month)] if not d.empty else d
+    pend = d[d["balance"] > 1e-9] if not d.empty else d
+    over = pend[pend["days"].map(lambda x: x is not None and not pd.isna(x) and x > SM_OVERDUE_DAYS)] if not pend.empty else pend
+    st.markdown(_px_kpis([
+        (f"{now.strftime('%B')} OUT", f"{_px_q(float(mon['qty'].sum())) if len(mon) else 0} pcs", f"{len(mon)} entry", "#13367F"),
+        ("Returnable (ei mas)", f"{_px_q(float(mon[mon['return_type'] == 'Returnable']['qty'].sum())) if len(mon) else 0} pcs", "ferot asar kotha", "#0F766E"),
+        ("Non-returnable (ei mas)", f"{_px_q(float(mon[mon['return_type'] != 'Returnable']['qty'].sum())) if len(mon) else 0} pcs", "ferot lagbe na", "#6B7280"),
+        ("⚠ Ferot ashe ni (mot)", f"{_px_q(float(pend['balance'].sum())) if len(pend) else 0} pcs", f"{len(pend)} entry", "#B45309"),
+        (f"{SM_OVERDUE_DAYS} diner beshi baki", f"{_px_q(float(over['balance'].sum())) if len(over) else 0} pcs", f"{len(over)} entry", "#B91C1C"),
+    ]), unsafe_allow_html=True)
+
+
+def _sm_entry():
+    if is_cons_view:
+        st.info("ওপর থেকে একটি Factory বাছুন (CONSOLIDATED view-এ entry করা যায় না)।")
+        return
+    fac = FAC
+    st.caption("Factory theke jei sample pcs bairer kothao gelo segulo ekhane likhun. **Returnable / Non-returnable** proti line-e bachte hobe. "
+               "Onek line ekshathe likhte pare, ba Excel sheet copy kore paste korte paren.")
+    gen = st.session_state.get("smx_gen", 0)
+    d0 = st.date_input("Default tarikh (jei line-e tarikh khali thakbe)", value=local_now().date(), key=f"smx_d0_{gen}")
+    with st.expander("📋 Purono Excel sheet paste korun (Date, Gate Pass, Description, Qty, Carried by, To, Returnable/Non, Out Time, Remarks)"):
+        txt = st.text_area("Excel theke row-gulo copy kore ekhane paste korun (header sho)", key=f"smx_paste_{gen}", height=130)
+        dt_ = st.selectbox("Type khali thakle dhorbo", ["— nijei bachbo —"] + SM_TYPES, key=f"smx_pdef_{gen}")
+        if st.button("⬇ Grid-e anun", key=f"smx_pgo_{gen}", disabled=not (txt or "").strip()):
+            sd = _sm_parse_paste(txt, None if dt_.startswith("—") else dt_)
+            if sd.empty:
+                st.warning("Kono valid row paoa jayni (tarikh o qty thakte hobe).")
+            else:
+                st.session_state[f"smx_seed_{gen}"] = sd
+                st.rerun()
+    seed = st.session_state.get(f"smx_seed_{gen}")
+    base = seed if seed is not None else pd.DataFrame([{"Date": d0, "Gate Pass No": "", "Description": "", "Qty (Pcs)": None, "Carried by": "", "To (Factory / Party)": "",
+                                                       "Type": None, "Out Time": "", "Remarks": ""}], columns=SM_GRID_COLS)
+    hist = _sm_df(" AND o.factory_name=%s", (fac,))
+    if not hist.empty:
+        sg = lambda c: ", ".join(hist[c][hist[c] != ""].value_counts().head(8).index)
+        st.caption(f"💡 Agey bebohar: Description — {sg('description')} · To — {sg('to_party')} · Carried by — {sg('carried_by')}")
+    ed = st.data_editor(base, num_rows="dynamic", hide_index=True, use_container_width=True, key=f"smx_grid_{gen}_{'s' if seed is not None else 'n'}",
+                        column_config={"Date": st.column_config.DateColumn("Date", format="DD-MMM-YYYY"),
+                                       "Qty (Pcs)": st.column_config.NumberColumn("Qty (Pcs)", min_value=0.0, step=1.0),
+                                       "Type": st.column_config.SelectboxColumn("Returnable / Non-returnable", options=SM_TYPES)})
+    clean, bad = [], []
+    for i, r in enumerate(ed.to_dict("records"), 1):
+        qty = pd.to_numeric(r.get("Qty (Pcs)"), errors="coerce")
+        if not any(_sm_t(r.get(c)) for c in SM_GRID_COLS[1:] if c != "Qty (Pcs)") and (pd.isna(qty) or qty == 0):
+            continue
+        dt = r.get("Date")
+        dt = d0 if dt is None or (not isinstance(dt, (date, datetime)) and pd.isna(dt)) else (dt.date() if isinstance(dt, datetime) else dt)
+        miss = [n for n, ok in (("Gate Pass", _sm_t(r.get("Gate Pass No"))), ("Description", _sm_t(r.get("Description"))), ("Qty", qty if not pd.isna(qty) and qty > 0 else ""),
+                                ("To", _sm_t(r.get("To (Factory / Party)"))), ("Returnable/Non-returnable", _sm_t(r.get("Type")))) if not ok]
+        if miss:
+            bad.append(f"Line {i}: {', '.join(miss)} lagbe")
+            continue
+        clean.append({"date": dt.strftime(DATE_FMT), "gate": _sm_t(r["Gate Pass No"]), "desc": _sm_t(r["Description"]), "qty": float(qty), "by": _sm_t(r.get("Carried by")),
+                      "to": _sm_t(r["To (Factory / Party)"]), "type": _sm_t(r["Type"]), "time": _sm_t(r.get("Out Time")), "remarks": _sm_t(r.get("Remarks"))})
+    for b in bad[:8]:
+        st.warning("⚠ " + b)
+    if clean:
+        ret = sum(c["qty"] for c in clean if c["type"] == "Returnable")
+        st.caption(f"✅ {len(clean)} line ready · mot {sum(c['qty'] for c in clean):g} pcs (Returnable {ret:g} · Non-returnable {sum(c['qty'] for c in clean) - ret:g})")
+    dup = st.checkbox("Duplicate hole-o save korbo", key=f"smx_dup_{gen}")
+    if st.button(f"💾 {len(clean)} line Sample OUT save korun", type="primary", disabled=not clean or bool(bad), key=f"smx_save_{gen}"):
+        if guard():
+            try:
+                n = sample_out_save(fac, clean, dup)
+            except ValueError:
+                n = 0
+            if n:
+                st.session_state["smx_gen"] = gen + 1
+                done(f"{n} sample entry save hoyeche.")
+
+
+def _sm_in():
+    d = _sm_df(*fw(FAC, "o."))
+    pend = d[d["balance"] > 1e-9] if not d.empty else d
+    if pend.empty:
+        st.success("🎉 Kono Returnable sample ferot-er jonno baki nei.")
+        return
+    st.caption("Ferot asha Returnable sample-er pcs ekhane likhun. Ek gate pass-er sample ek-bare ba kisti-te ferot ashte pare.")
+    c = st.columns([2, 1.2])
+    key_ = c[0].text_input("🔍 Party / Gate Pass / Description", key="smx_in_q").strip().lower()
+    if key_:
+        pend = pend[pend[["to_party", "gate_pass_no", "description"]].apply(lambda s: s.str.lower().str.contains(key_, regex=False)).any(axis=1)]
+    pend = _sm_sort(pend)
+    if pend.empty:
+        st.info("Mil-ala entry nei.")
+        return
+    view = pend[["id", "entry_date", "gate_pass_no", "description", "qty", "returned", "balance", "to_party", "carried_by", "days"]].copy()
+    view.columns = ["ID", "Date", "Gate Pass", "Description", "Out Qty", "Ferot", "Baki (Not returned)", "To", "Carried by", "Din holo"]
+    st.dataframe(view, hide_index=True, use_container_width=True, height=min(80 + 35 * len(view), 300))
+    rows = {int(r["id"]): r for r in pend.to_dict("records")}
+    oid = st.selectbox("Kon sample ferot elo?", list(rows), key="smx_in_pick",
+                       format_func=lambda i: f"GP {rows[i]['gate_pass_no']} · {rows[i]['entry_date']} · {rows[i]['description']} · {rows[i]['to_party']} · out {rows[i]['qty']:g} · baki {rows[i]['balance']:g}")
+    o = rows[oid]
+    c2 = st.columns([1, 1, 1.2, 2])
+    rd = c2[0].date_input("Ferot-er tarikh", value=local_now().date(), key=f"smx_in_d_{oid}")
+    rq = c2[1].number_input("Koto pcs ferot", min_value=0.0, max_value=float(o["balance"]), value=float(o["balance"]), step=1.0, key=f"smx_in_q_{oid}")
+    by = c2[2].text_input("Ke bujhe nilo", value=st.session_state.get("user", ""), key=f"smx_in_by_{oid}")
+    rm = c2[3].text_input("Remarks", key=f"smx_in_rm_{oid}")
+    if st.button("↩ Sample IN save korun", type="primary", key="smx_in_go", disabled=rq <= 0):
+        if guard() and sample_in_save(oid, rd.strftime(DATE_FMT), rq, by, rm):
+            done(f"{rq:g} pcs ferot hishabe save hoyeche. Baki {o['balance'] - rq:g} pcs.")
+    h = q("SELECT id, return_date, qty, received_by, remarks FROM sample_io_returns WHERE out_id=%s ORDER BY id", (int(oid),))
+    if h:
+        st.caption("Ei sample-er ager ferot:")
+        st.dataframe(pd.DataFrame(h).rename(columns={"id": "ID", "return_date": "Date", "qty": "Pcs", "received_by": "Received by", "remarks": "Remarks"}),
+                     hide_index=True, use_container_width=True)
+
+
+def _sm_filtered(key):
+    d1, d2, lbl = report_period(key, default="এই মাস")
+    d = _sm_df(*fw(FAC, "o."))
+    if not d.empty:
+        d = period_filter_df(d, "entry_date", d1, d2)
+    c = st.columns([1.6, 1.6, 2])
+    parties = sorted({x for x in d["to_party"] if x}) if not d.empty else []
+    pf = c[0].multiselect("To (Factory / Party)", parties, key=f"{key}_pf")
+    sf = c[1].selectbox("Status", SM_STATUS, key=f"{key}_sf")
+    tx_ = c[2].text_input("🔍 Description / Gate Pass / Carried by", key=f"{key}_tx").strip().lower()
+    if not d.empty:
+        if pf:
+            d = d[d["to_party"].isin(pf)]
+        d = _sm_status_filter(d, sf)
+        if tx_:
+            d = d[d[["description", "gate_pass_no", "carried_by"]].apply(lambda s: s.str.lower().str.contains(tx_, regex=False)).any(axis=1)]
+    return _sm_sort(d) if not d.empty else d, lbl
+
+
+def _sm_register():
+    d, lbl = _sm_filtered("smxr")
+    if d.empty:
+        st.info("Ei filter-e kono sample entry nei.")
+        return
+    v = d[["entry_date", "gate_pass_no", "description", "qty", "returned", "balance", "carried_by", "to_party", "return_type", "out_time", "Status", "days", "remarks", "id"]].copy()
+    v.insert(0, "SL", range(1, len(v) + 1))
+    v.loc[v["return_type"] != "Returnable", ["returned", "balance"]] = None
+    v.columns = ["SL", "Date", "Gate Pass No", "Description", "Out Qty (Pcs)", "Returned", "NOT Returned", "Carried by", "To (Factory / Party)", "Returnable / Non", "Out Time", "Status", "Din", "Remarks", "ID"]
+    st.dataframe(v, hide_index=True, use_container_width=True, height=min(90 + 35 * len(v), 520))
+    st.caption(f"{len(v)} entry · Out {_px_q(float(d['qty'].sum()))} pcs · Not returned {_px_q(float(d['balance'].sum()))} pcs")
+    export_buttons(v, "sample_in_out_register", f"Sample IN/OUT Register - {lbl}")
+
+
+def _sm_report():
+    d, lbl = _sm_filtered("smxp")
+    if d.empty:
+        st.info("Ei somoy / filter-e kono sample entry nei.")
+        return
+    ret = d[d["return_type"] == "Returnable"]
+    k = st.columns(5)
+    k[0].metric("Mot OUT", f"{_px_q(float(d['qty'].sum()))} pcs", delta=f"{len(d)} entry", delta_color="off")
+    k[1].metric("Returnable", f"{_px_q(float(ret['qty'].sum()))} pcs")
+    k[2].metric("Ferot eseche", f"{_px_q(float(ret['returned'].sum()))} pcs")
+    k[3].metric("⚠ Ferot ashe ni", f"{_px_q(float(ret['balance'].sum()))} pcs", delta=f"{int((ret['balance'] > 1e-9).sum())} entry", delta_color="off")
+    k[4].metric("Non-returnable", f"{_px_q(float(d[d['return_type'] != 'Returnable']['qty'].sum()))} pcs")
+    st.markdown(f"**📄 Monthly Production Sample IN/OUT Report - {lbl}**  ·  {FAC}")
+    sheet = d[["entry_date", "gate_pass_no", "description", "qty", "returned", "balance", "carried_by", "to_party", "return_type", "out_time", "remarks"]].copy()
+    sheet.loc[sheet["return_type"] != "Returnable", ["returned", "balance"]] = None
+    sheet.insert(0, "SL NO", range(1, len(sheet) + 1))
+    sheet.columns = ["SL NO", "Date", "Gate Pass No", "Description", "Delivery Qty (Out) Pcs", "Returned Pcs", "NOT Returned Pcs", "Carried by", "To (Factory name)",
+                     "Returnable / Non-returnable", "Out Time", "Remarks"]
+    tot = {c: None for c in sheet.columns}
+    tot.update({"SL NO": "Total", "Delivery Qty (Out) Pcs": float(d["qty"].sum()), "Returned Pcs": float(ret["returned"].sum()), "NOT Returned Pcs": float(ret["balance"].sum())})
+    sheet_t = pd.concat([sheet, pd.DataFrame([tot])], ignore_index=True)
+    st.dataframe(sheet_t, hide_index=True, use_container_width=True, height=min(90 + 35 * len(sheet_t), 520))
+    export_buttons(sheet_t, "sample_in_out_report", f"Monthly Production Sample IN/OUT Report - {FAC} - {lbl}")
+    pend = d[d["balance"] > 1e-9]
+    st.markdown("**⚠ Returnable sample - ferot ashe ni (party-wise)**")
+    if pend.empty:
+        st.success("Sob Returnable sample ferot eseche.")
+    else:
+        pw = (pend.groupby("to_party", sort=True).agg(**{"Entries": ("id", "count"), "Out (Pcs)": ("qty", "sum"), "Returned (Pcs)": ("returned", "sum"),
+                                                          "NOT Returned (Pcs)": ("balance", "sum"), "Oldest (days)": ("days", "max")}).reset_index())
+        pw = pw.rename(columns={"to_party": "To (Factory / Party)"}).sort_values("NOT Returned (Pcs)", ascending=False)
+        pw.loc[len(pw)] = ["Total", int(pw["Entries"].sum()), float(pw["Out (Pcs)"].sum()), float(pw["Returned (Pcs)"].sum()), float(pw["NOT Returned (Pcs)"].sum()), None]
+        st.dataframe(pw, hide_index=True, use_container_width=True)
+        export_buttons(pw, "sample_not_returned_partywise", f"Sample NOT returned (party-wise) - {FAC} - {lbl}")
+        pl = pend[["entry_date", "gate_pass_no", "description", "to_party", "carried_by", "qty", "returned", "balance", "days"]].copy()
+        pl.columns = ["Date", "Gate Pass No", "Description", "To", "Carried by", "Out Qty", "Returned", "NOT Returned", "Din holo"]
+        with st.expander("📋 Entry-wise: ki ki ferot ashe ni"):
+            st.dataframe(pl.sort_values("Din holo", ascending=False), hide_index=True, use_container_width=True)
+            export_buttons(pl, "sample_not_returned_entries", f"Sample NOT returned (entry-wise) - {FAC} - {lbl}")
+    dw = (d.groupby("description", sort=True).agg(**{"Entries": ("id", "count"), "Out (Pcs)": ("qty", "sum"), "NOT Returned (Pcs)": ("balance", "sum")}).reset_index()
+          .rename(columns={"description": "Description"}))
+    with st.expander("🧵 Description-wise (DLP / TSP / TLP ...)"):
+        st.dataframe(dw, hide_index=True, use_container_width=True)
+    pty = (d.groupby("to_party", sort=True).agg(**{"Entries": ("id", "count"), "Out (Pcs)": ("qty", "sum"), "NOT Returned (Pcs)": ("balance", "sum")}).reset_index()
+           .rename(columns={"to_party": "To (Factory / Party)"}))
+    with st.expander("🏭 Party-wise (sob)"):
+        st.dataframe(pty, hide_index=True, use_container_width=True)
+
+
+def _sm_manage():
+    if st.session_state.get("role") != "Store Manager":
+        st.info("Edit / delete / close shudhu Store Manager korte pare.")
+        return
+    d = _sm_sort(_sm_df(*fw(FAC, "o.")))
+    if d.empty:
+        st.info("Sample entry nei.")
+        return
+    rows = {int(r["id"]): r for r in d.tail(300).to_dict("records")}
+    oid = st.selectbox("Sample entry", list(reversed(list(rows))), key="smx_m_pick",
+                       format_func=lambda i: f"#{i} · {rows[i]['entry_date']} · GP {rows[i]['gate_pass_no']} · {rows[i]['description']} · {rows[i]['to_party']} · {rows[i]['qty']:g} pcs · {rows[i]['Status']}")
+    o = rows[oid]
+    why = st.text_input("Karon (edit / delete / close-er jonno lagbe)", key=f"smx_m_why_{oid}")
+    with st.expander("✏ Edit"):
+        c = st.columns(3)
+        nd = c[0].date_input("Date", value=(o["_d"].date() if o["_d"] is not None else local_now().date()), key=f"smx_e_d_{oid}")
+        gp = c[1].text_input("Gate Pass No", o["gate_pass_no"], key=f"smx_e_g_{oid}")
+        ds = c[2].text_input("Description", o["description"], key=f"smx_e_ds_{oid}")
+        c = st.columns(4)
+        nq = c[0].number_input("Qty (Pcs)", 0.0, value=float(o["qty"]), step=1.0, key=f"smx_e_q_{oid}")
+        cb = c[1].text_input("Carried by", o["carried_by"], key=f"smx_e_cb_{oid}")
+        tp = c[2].text_input("To", o["to_party"], key=f"smx_e_to_{oid}")
+        ty = c[3].selectbox("Type", SM_TYPES, index=SM_TYPES.index(o["return_type"]) if o["return_type"] in SM_TYPES else 0, key=f"smx_e_ty_{oid}")
+        c = st.columns(2)
+        ot = c[0].text_input("Out Time", o["out_time"], key=f"smx_e_ot_{oid}")
+        rm = c[1].text_input("Remarks", o["remarks"], key=f"smx_e_rm_{oid}")
+        if st.button("💾 Edit save", key=f"smx_e_go_{oid}", disabled=not why.strip() or nq <= 0):
+            if guard() and sample_out_edit(oid, {"date": nd.strftime(DATE_FMT), "gate": gp.strip(), "desc": ds.strip(), "qty": float(nq), "by": cb.strip(), "to": tp.strip(),
+                                                  "type": ty, "time": ot.strip(), "remarks": rm.strip()}, why):
+                done("Edit save hoyeche.")
+    h = q("SELECT id, return_date, qty, received_by FROM sample_io_returns WHERE out_id=%s ORDER BY id", (int(oid),))
+    if h:
+        with st.expander(f"↩ Ferot entry ({len(h)})"):
+            hm = {int(x["id"]): x for x in h}
+            rid = st.selectbox("Ferot entry", list(hm), key=f"smx_r_pick_{oid}", format_func=lambda i: f"#{i} · {hm[i]['return_date']} · {float(hm[i]['qty']):g} pcs · {hm[i]['received_by'] or '-'}")
+            if st.button("🗑 Ei ferot entry muchhe din", key=f"smx_r_del_{oid}", disabled=not why.strip()):
+                if guard() and sample_in_delete(rid, why):
+                    done("Ferot entry muchha hoyeche.")
+    c = st.columns(3)
+    if o["return_type"] == "Returnable":
+        if o["status"] != "Closed":
+            if c[0].button("🔒 Baki ar ferot ashbe na (Close)", key=f"smx_c_{oid}", disabled=not why.strip()):
+                if guard() and sample_close(oid, True, why):
+                    done("Close kora hoyeche.")
+        elif c[0].button("🔓 Abar open korun", key=f"smx_o_{oid}"):
+            if guard() and sample_close(oid, False, ""):
+                done("Abar open hoyeche.")
+    if c[2].button("🗑 Puro entry delete", key=f"smx_d_{oid}", disabled=not why.strip()):
+        if guard() and sample_out_delete(oid, why):
+            done("Entry delete hoyeche.")
+
+
+def tab_sample_io():
+    st.markdown(_px_css("smx"), unsafe_allow_html=True)
+    st.markdown(_px_hero("🧵", "Sample IN/OUT", "Factory theke koto pcs sample kar kache gelo - Returnable naki Non-returnable, ar koto pcs ferot ashe ni"), unsafe_allow_html=True)
+    try:
+        _sm_ready()
+    except Exception as e:
+        st.error(f"Sample table setup failed: {e}")
+        return
+    with st.container(key="smx_root"):
+        try:
+            _sm_top_cards(_sm_df(*fw(FAC, "o.")))
+        except Exception as e:
+            st.warning(f"Summary load kora jayni: {e}")
+        sec = lazy_tab_select(["➕ Sample OUT (entry)", "↩ Sample IN (ferot)", "📋 Register", "📊 Report", "🛠 Edit / Close (Manager)"], "lz_smx")
+        if sec == 0:
+            st.markdown(_px_band("➕ Sample OUT", "Gate Pass → Description → Qty → Kar kache → Returnable / Non-returnable"), unsafe_allow_html=True)
+            with st.container(key="smx_entry"):
+                _sm_entry()
+        elif sec == 1:
+            st.markdown(_px_band("↩ Sample IN (ferot)", "Returnable sample-er pcs ferot ashle ekhane likhun"), unsafe_allow_html=True)
+            _sm_in()
+        elif sec == 2:
+            _sm_register()
+        elif sec == 3:
+            _sm_report()
+        else:
+            _sm_manage()
+
+
 RP_REGISTRY = [
     dict(key="stock", label="Current Stock Report", type="Stock Report", dates=False, flt=("pcat", "bcat", "item", "status"), orient="P", fn=rp_current_stock, status=RP_STOCK_STATUS),
     dict(key="stockqv", label="Stock Quantity and Stock Value Report", type="Stock Report (ERP vs Physical)", dates=False, flt=("pcat", "bcat", "item", "status"), orient="L", fn=rp_stock_qty_value, status=RP_STOCK_STATUS),
@@ -25611,6 +26206,8 @@ RP_REGISTRY = [
          type="Management Report - Issued Value (Tk)", dates=True, flt=("section", "bcat", "itemwise"), orient="L", fn=rp_section_category),
     dict(key="repairret", label="Repair & Returns Report (Management)", title="REPAIR & RETURNS REPORT - GATE PASS, REPAIR, WARRANTY & RETURN",
          type="Repair & Returns Management Report", dates=True, flt=("item", "status"), orient="L", fn=rp_repair_returns, status=RP_REPAIR_STATUS),
+    dict(key="sampleio", label="Sample IN/OUT Report (Returnable / Non-returnable)", title="SAMPLE IN/OUT REPORT - OUT, RETURNED & NOT RETURNED PCS",
+         type="Sample IN/OUT Report", dates=True, flt=("item", "status"), orient="L", fn=rp_sample_io, status=SM_STATUS),
     dict(key="subcon", label="Sub-Contract Chemical Report (Gate Pass, Bill & Payment)", title="SUB-CONTRACT CHEMICAL REPORT - GATE PASS, BILL & PAYMENT",
          type="Sub-Contract Chemical Management Report", dates=True, flt=("subcon", "status"), orient="L", fn=rp_subcon,
          status=["All", "Rate Pending", "Unpaid", "Partially Paid", "Paid", "Unpriced"]),
@@ -32783,6 +33380,8 @@ if NAV_PUR not in TAB_NAMES:
 NAV_AUDIT_MGMT = "🛡 Audit Management"        # Audit Management System: registered BEFORE the main_nav guard below, else a click is reset to Dashboard
 if NAV_AUDIT_MGMT not in TAB_NAMES:
     TAB_NAMES.append(NAV_AUDIT_MGMT)
+if NAV_SAMPLE not in TAB_NAMES:          # Sample IN/OUT: dispatched by name below (like Purchase / Audit Management)
+    TAB_NAMES.append(NAV_SAMPLE)
 if st.session_state.get(NAV_KEY) not in TAB_NAMES:
     st.session_state[NAV_KEY] = TAB_NAMES[0]  # Dashboard is the first page for new sessions.
 
@@ -44054,6 +44653,7 @@ NAV_GROUPS = [
         ("Physical Count", NAV_PHYSICAL),
         ("Issued Items Stock Check", NAV_ISC),
         ("Repair & Returns", "🛠 Repair & Returns"),
+        ("Sample IN/OUT", NAV_SAMPLE),
         ("Gate Pass In", NAV_GATE_PASS),
         ("Hold Bill in Store", NAV_HOLD_BILL),
         ("Warranty", NAV_WARRANTY),
@@ -44313,6 +44913,8 @@ else:
         tab_purchase()
     elif active_tab == NAV_AUDIT_MGMT:
         tab_audit_mgmt()
+    elif active_tab == NAV_SAMPLE:
+        tab_sample_io()
     else:
         RENDERERS[TAB_NAMES.index(active_tab)]()
 render_session_cookie_js()
