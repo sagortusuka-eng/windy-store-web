@@ -4761,6 +4761,8 @@ def tab_transactions():
 
             if ttype == "Supplier. Rec":
                 _tx_quick_add_item(g)
+                st.warning("⚠ Ekhane requisition select kora jay na (purono open requisition age auto dhora hobe, na thakle Receive FIX-e jabe). "
+                           "Requisition bhalo kore select korte **Daily Issue Slip & Receipt Entry**-te receive korun.")
 
             qc, dc = st.columns(2)
             qty = qc.number_input("Physical Stock" if ttype == OPENING_TYPE else "Quantity",
@@ -9914,7 +9916,7 @@ def req_budget_month_box(rows):
 
 
 @tx
-def req_fix_received(changes, reason):
+def req_fix_received(changes, reason, rec_date=None):
     """changes = [(requisition line id, new actual received qty)]. Only the requisition's received qty changes - stock / transactions are never touched."""
     if not changes:
         return None
@@ -9924,7 +9926,9 @@ def req_fix_received(changes, reason):
     today_s = local_now().strftime(DATE_FMT)
     for rid, nq in changes:
         rid, nq = int(rid), float(nq)
-        if nq > 0:
+        if nq > 0 and rec_date:
+            run("UPDATE requisition_tracking SET actual_received_qty=%s, received_date=%s WHERE id=%s", (nq, rec_date, rid))
+        elif nq > 0:
             run("UPDATE requisition_tracking SET actual_received_qty=%s, received_date=COALESCE(NULLIF(received_date,''),%s) WHERE id=%s", (nq, today_s, rid))
         else:
             run("UPDATE requisition_tracking SET actual_received_qty=%s WHERE id=%s", (nq, rid))
@@ -10880,9 +10884,238 @@ def req_timeline_view():
                "PO ar handover-er tarikh requisition record theke.")
 
 
+# ---------------------------------------------------------------- Month-wise Requisition (Premium)
+# Budget month chart -> pick a month -> see which requisitions have a Budget month and which do not -> fix right there.
+# Reuses the existing safe tools only (req_set_budget_month, rcv_fix_apply, rcv_relink, req_fix_received, pur_bc_close_lines):
+# nothing here creates / edits a receipt or changes stock.
+_RMP_START_DEFAULT = "2026-12"      # software requisition tracking starts from this Budget month (changeable in the page)
+
+
+def _rmp_frame():
+    _req_bm_ensure()
+    _pur_ensure_safe()
+    rows = load_requisitions()
+    raw = {int(x["id"]): x["bm"] for x in q_c(f"SELECT id, COALESCE(budget_month,'') AS bm FROM requisition_tracking WHERE 1=1{FSQL}", FP)}
+    closed = {int(x["req_item_id"]) for x in q_c("SELECT req_item_id FROM pur_inbox WHERE COALESCE(closed_at,'')<>''")}
+    out = []
+    for r in rows:
+        rid = int(r["id"])
+        bm_raw = str(raw.get(rid, "") or "").strip()
+        bd = _req_bm_date(bm_raw, r["req_date"])
+        cl = rid in closed
+        out.append({"ID": rid, "Unit": r["factory_name"], "Req No": str(r["req_no"]), "Dept": r.get("department") or "", "Req Date": r["req_date"],
+                    "Item": r["item_name"], "Size": r.get("size") or "", "Code": r.get("prod_id") or "", "Req Qty": float(r["req_qty"] or 0),
+                    "Base": float(r["base"] or 0), "Received": float(r["rec_qty"] or 0), "Closed": cl,
+                    "Pending": 0.0 if cl else float(r["pending"] or 0), "Status": r["calc_status"],
+                    "BM": pd.Period(bd, "M") if bd else None, "BMset": bool(re.fullmatch(r"\d{4}-\d{2}", bm_raw))})
+    return pd.DataFrame(out)
+
+
+def req_month_premium():
+    df = _rmp_frame()
+    if df.empty:
+        st.info("Requisition nei.")
+        return
+    can_edit = st.session_state.get("role") not in READ_ONLY_ROLES
+    cur = pd.Timestamp(local_now().date().replace(day=1)).to_period("M")
+    sopts = [cur + k for k in (3, 2, 1, 0)] + [cur - i for i in range(1, 19)]
+    dflt = next((i for i, m in enumerate(sopts) if m.strftime("%Y-%m") == _RMP_START_DEFAULT), 0)
+    st.markdown("#### 🗓 Month-wise Requisition · Budget month dhore dekhun, instant thik korun")
+    c0 = st.columns([1.4, 3])
+    start = c0[0].selectbox("🚦 Software tracking shuru (Budget month)", sopts, index=dflt, key="rmp_start", format_func=lambda x: x.strftime("%B %Y"))
+    c0[1].caption("Ei mas theke software-er requisition onujayi Purchase / Receive track hoy. Er **age**-r mas-er requisition-er mal jegulo already receive hoye geche "
+                  "segulo 'Manual milan' diye boshiye din - full receive hole Purchase Management-eo 'Completed' hoye pending theke soriye jabe.")
+    d = df[df["BM"].notna()]
+    per = (d.groupby(["BM", "Unit", "Req No"], sort=True)
+           .agg(**{"unset": ("BMset", lambda s: bool((~s).any())), "Lines": ("ID", "count"), "PQty": ("Pending", "sum"),
+                   "PLines": ("Pending", lambda s: int((s > 1e-9).sum()))}).reset_index())
+    ms = (per.groupby("BM", sort=True)
+          .agg(**{"Requisition": ("Req No", "count"), "Budget month nei": ("unset", "sum"), "Lines": ("Lines", "sum"),
+                  "Pending lines": ("PLines", "sum"), "Pending qty": ("PQty", "sum")}).reset_index())
+    ms["Budget month dhora"] = ms["Requisition"] - ms["Budget month nei"]
+    ms["Zone"] = ms["BM"].map(lambda m: "🕰 Purono (manual milan)" if m < start else "✅ Software tracking")
+    # ---- 1) month chart
+    st.markdown("**📊 Kon month-e koita requisition (Budget month onujayi)**")
+    ch = ms.set_index(ms["BM"].map(lambda m: m.strftime("%Y-%m")))[["Budget month dhora", "Budget month nei"]]
+    ch.columns = ["Budget month dhora", "Budget month nei (req date theke dhora)"]
+    st.bar_chart(ch)
+    tbl = ms.assign(Month=ms["BM"].map(lambda m: m.strftime("%B %Y")))[["Month", "Zone", "Requisition", "Budget month dhora", "Budget month nei", "Lines", "Pending lines", "Pending qty"]]
+    st.dataframe(tbl.iloc[::-1], hide_index=True, use_container_width=True, height=min(80 + 35 * len(tbl), 320),
+                 column_config={"Pending qty": st.column_config.NumberColumn(format="%.0f")})
+    months = list(ms["BM"])
+    pref = start if start in months else months[-1]
+    sel = st.selectbox("📆 Month bachun (bhitore dhukben)", list(reversed(months)), index=list(reversed(months)).index(pref), key="rmp_m",
+                       format_func=lambda m: f"{m.strftime('%B %Y')} · {int(ms.loc[ms['BM'] == m, 'Requisition'].iloc[0])} requisition"
+                                             + (f" · ⚠ {int(ms.loc[ms['BM'] == m, 'Budget month nei'].iloc[0])} budget month nei" if int(ms.loc[ms['BM'] == m, 'Budget month nei'].iloc[0]) else ""))
+    mdf = df[df["BM"] == sel].copy()
+    old_zone = sel < start
+    # ---- 2) selected month
+    reqs = (mdf.groupby(["Unit", "Req No"], sort=False)
+            .agg(**{"Req Date": ("Req Date", "first"), "Dept": ("Dept", "first"), "Lines": ("ID", "count"), "Req Qty": ("Req Qty", "sum"),
+                    "Received": ("Received", "sum"), "Pending qty": ("Pending", "sum"),
+                    "Pending lines": ("Pending", lambda s: int((s > 1e-9).sum())), "all_set": ("BMset", "all")}).reset_index())
+    k = st.columns(5)
+    k[0].metric(f"{sel.strftime('%B %Y')} requisition", len(reqs))
+    k[1].metric("Line", len(mdf))
+    k[2].metric("⚠ Budget month nei", int((~reqs["all_set"]).sum()), delta="req date theke dhora" if (~reqs["all_set"]).any() else None, delta_color="off")
+    k[3].metric("⏳ Pending line", int(reqs["Pending lines"].sum()))
+    k[4].metric("🧩 Receive FIX-e pending receipt", _rcv_fix_open_count())
+    if old_zone:
+        st.info(f"🕰 {sel.strftime('%B %Y')} software tracking shuru-r ({start.strftime('%B %Y')}) age-r month. Jegulo already receive hoye geche segulo niche "
+                f"**✍ Manual milan** diye boshan, ba receipt thakle **🔗 Receipt link** korun.")
+    flt = st.radio("Dekhan", ["Sob", "⚠ Budget month nei", "⏳ Pending ache"], horizontal=True, key="rmp_flt", label_visibility="collapsed")
+    show = reqs
+    if flt.startswith("⚠"):
+        show = show[~show["all_set"]]
+    elif flt.startswith("⏳"):
+        show = show[show["Pending lines"] > 0]
+    out = show.copy()
+    out["Budget month"] = out["all_set"].map(lambda ok: f"✔ {sel.strftime('%b-%Y')} (dhora)" if ok else f"⚠ nei - req date theke {sel.strftime('%b-%Y')}")
+    out["Status"] = out["Pending lines"].map(lambda n: "✅ Complete" if n == 0 else f"⏳ {n} line pending")
+    out = out[["Unit", "Req No", "Req Date", "Dept", "Lines", "Req Qty", "Received", "Pending qty", "Budget month", "Status"]]
+    st.dataframe(out, hide_index=True, use_container_width=True, height=min(80 + 35 * max(len(out), 1), 420),
+                 column_config={c: st.column_config.NumberColumn(format="%.0f") for c in ("Req Qty", "Received", "Pending qty")})
+    export_buttons(out, f"requisition_{sel.strftime('%Y_%m')}", f"Requisition - {sel.strftime('%B %Y')} Budget")
+    with st.expander("🔎 Requisition-er bhitor-er line (item-wise)"):
+        rsel = st.selectbox("Requisition", [f"{r['Unit']} · {r['Req No']}" for r in reqs.to_dict("records")], key="rmp_rsel") if len(reqs) else None
+        if rsel:
+            u, n = rsel.split(" · ", 1)
+            ld = mdf[(mdf["Unit"] == u) & (mdf["Req No"] == n)][["Code", "Item", "Size", "Req Qty", "Base", "Received", "Pending", "Status", "BMset"]].copy()
+            ld["Budget month"] = ld.pop("BMset").map(lambda ok: "✔ dhora" if ok else "⚠ nei")
+            ld.columns = ["Item Code", "Item", "Size", "Req Qty", "Approved/Base", "Received", "Pending", "Status", "Budget month"]
+            st.dataframe(ld, hide_index=True, use_container_width=True)
+    # ---- 3) instant fixes
+    st.markdown("**🛠 Instant somadhan**")
+    if not can_edit:
+        st.info("Ei role shudhu dekhte pare - thik korte Purchase / Store officer login korun.")
+        return
+    tabs = ["📆 Budget month dhorun", "🔗 Already received - receipt link", "✍ Manual milan (receipt record nei)", "🧹 Pending theke soriye din"]
+    fx = lazy_tab_select(tabs, "lz_rmp_fix")
+    pl = mdf[mdf["Pending"] > 1e-9]
+    if fx == 0:
+        opts = {f"{r['Unit']} · {r['Req No']}": (r["Unit"], r["Req No"]) for r in reqs.to_dict("records")}
+        unset = [lbl for lbl, (u, n) in opts.items() if not bool(reqs[(reqs["Unit"] == u) & (reqs["Req No"] == n)]["all_set"].iloc[0])]
+        st.caption("Jei requisition-er Budget month dhora nei (software requisition date-er mas dhorche), segulo ekhane thik mas-e dhorun. "
+                   "Jemon 15 December-e kora requisition January-er budget-er hole **January 2027** bachun.")
+        pick = st.multiselect("Requisition", list(opts), default=unset, key="rmp_bm_pick")
+        tgt = st.selectbox("Kon Budget month-e dhorben?", sopts, index=[m for m in sopts].index(sel) if sel in sopts else 0, key="rmp_bm_tgt", format_func=lambda x: x.strftime("%B %Y"))
+        ids = [int(i) for lbl in pick for i in mdf[(mdf["Unit"] == opts[lbl][0]) & (mdf["Req No"] == opts[lbl][1])]["ID"]]
+        st.caption(f"{len(pick)} requisition · {len(ids)} line → {tgt.strftime('%B %Y')} Budget. (Shudhu Budget month bodlay - stock / receipt na.)")
+        if st.button(f"📆 {tgt.strftime('%B %Y')} Budget-e dhorun", type="primary", disabled=not ids, key="rmp_bm_go"):
+            if guard() and req_set_budget_month(ids, tgt.strftime("%Y-%m")):
+                done(f"{len(ids)} line {tgt.strftime('%B %Y')}-er Budget-e dhora hoyeche.")
+    elif fx == 1:
+        if pl.empty:
+            st.success("Ei month-e kono pending line nei.")
+            return
+        lines_ = {int(r["ID"]): r for r in pl.to_dict("records")}
+        lid = st.selectbox("Pending line", list(lines_), key="rmp_ln",
+                           format_func=lambda i: f"{lines_[i]['Req No']} · {lines_[i]['Item']} {lines_[i]['Size']} · pending {lines_[i]['Pending']:g}")
+        ln = lines_[lid]
+        fac = ln["Unit"]
+        key5 = norm_name(ln["Item"])[:5]
+        allr = st.checkbox("Naam na mille-o shob open receipt dekhan", key="rmp_all_fx")
+        fixes = q("SELECT id, tx_id, rec_date, challan_no, supplier_name, item_name, COALESCE(size,'') AS size, COALESCE(prod_id,'') AS prod_id, remaining_qty "
+                  "FROM receipt_req_fix WHERE status='Open' AND factory_name=%s ORDER BY id DESC LIMIT 300", (fac,))
+        if not allr:
+            fixes = [f for f in fixes if (ln["Code"] and not is_blank_code(ln["Code"]) and f["prod_id"] == ln["Code"]) or (key5 and norm_name(f["item_name"])[:5] == key5)]
+        if fixes:
+            fm = {int(f["id"]): f for f in fixes}
+            fid = st.selectbox("🧩 Receive FIX-e pending receipt", list(fm), key="rmp_fx_pick",
+                               format_func=lambda i: f"{fm[i]['rec_date']} · {fm[i]['item_name']} {fm[i]['size']} · challan {fm[i]['challan_no'] or '-'} · {fm[i]['supplier_name'] or '-'} · baki {float(fm[i]['remaining_qty']):g}")
+            mx = min(float(fm[fid]["remaining_qty"]), float(ln["Pending"]))
+            tq = st.number_input("Koto qty ei requisition-e dhorben", 0.0, mx, mx, key=f"rmp_fx_q_{fid}_{lid}")
+            cpl = st.checkbox("Line puro receive hole Purchase Management-eo 'Completed' kore din", value=True, key="rmp_fx_close")
+            if st.button("🔗 Ei requisition line-e receive dhorun", type="primary", key="rmp_fx_go", disabled=tq <= 0):
+                if guard() and rcv_fix_apply(fid, lid, tq, "Month-wise Premium"):
+                    msg = "Receipt requisition-e link hoyeche."
+                    if cpl and tq >= float(ln["Pending"]) - 1e-9 and not pur_bc_close_lines([lid], "Month-wise Premium: receipt link kore full receive"):
+                        msg += " ⚠ Purchase Management-e Complete kora jayni (Purchase Manager / Head lagbe)."
+                    done(msg)
+        else:
+            st.caption("Ei item-er kono open Receive FIX receipt nei.")
+        # old receipts that were never linked and never reached the Receive FIX list
+        inv = q("SELECT sl_no, prod_id, item_name, COALESCE(size,'') AS size FROM inventory WHERE factory_name=%s", (fac,))
+        sls = []
+        for i in inv:
+            try:
+                if _req_line_matches(i, {"prod_id": ln["Code"], "item_name": ln["Item"], "size": ln["Size"]}):
+                    sls.append(int(i["sl_no"]))
+            except Exception:
+                pass
+        old = q("""SELECT t.id, t.date, t.qty, COALESCE(t.supplier_name,'') AS sup, COALESCE(t.challan_no,'') AS ch, t.item_name FROM transactions t
+                   WHERE t.factory_name=%s AND t.trans_type='Supplier. Rec' AND t.sl_no = ANY(%s)
+                   AND NOT EXISTS (SELECT 1 FROM req_receipt_links k WHERE k.tx_id=t.id)
+                   AND NOT EXISTS (SELECT 1 FROM receipt_req_fix f WHERE f.tx_id=t.id) ORDER BY t.id DESC LIMIT 100""", (fac, sls)) if sls else []
+        if old:
+            st.markdown("**🕰 Purono receipt (kono link nei, Receive FIX list-eo nei)**")
+            om = {int(o["id"]): o for o in old}
+            oid = st.selectbox("Purono receipt", list(om), key="rmp_old_pick",
+                               format_func=lambda i: f"TX-{i} · {om[i]['date']} · {om[i]['item_name']} · challan {om[i]['ch'] or '-'} · {om[i]['sup'] or '-'} · qty {float(om[i]['qty']):g}")
+            oq = st.number_input("Qty", 0.0, min(float(om[oid]["qty"]), float(ln["Pending"])), min(float(om[oid]["qty"]), float(ln["Pending"])), key=f"rmp_old_q_{oid}_{lid}")
+            why = st.text_input("Karon (Store Manager)", key="rmp_old_why")
+            if st.session_state.get("role") != "Store Manager":
+                st.caption("Purono receipt link korte Store Manager login lagbe.")
+            elif st.button("🔗 Purono receipt-ta ei requisition-e link korun", key="rmp_old_go", disabled=oq <= 0 or not why.strip()):
+                if guard() and rcv_relink(fac, oid, {lid: oq}, why):
+                    msg = "Purono receipt link hoyeche (stock bodlayni)."
+                    if st.session_state.get("rmp_fx_close", True) and oq >= float(ln["Pending"]) - 1e-9 and not pur_bc_close_lines([lid], "Month-wise Premium: purono receipt link kore full receive"):
+                        msg += " ⚠ Purchase Management-e Complete kora jayni (Purchase Manager / Head lagbe)."
+                    done(msg)
+    elif fx == 2:
+        if pl.empty:
+            st.success("Ei month-e kono pending line nei.")
+            return
+        st.caption("Jegulo asole already receive hoye geche (jemon October / November-e) kintu requisition-e receive dhora nei: 'Full received' tick din, ba actual qty likhun. "
+                   "**Stock / receipt bodlay na** - shudhu requisition-er Received qty. Full receive hoa line-gulo niche tick dile Purchase Management-eo 'Completed' hobe.")
+        ed = pl[["ID", "Req No", "Item", "Size", "Base", "Received"]].copy()
+        ed["Full received?"] = False
+        ed["Actual received (manual)"] = ed["Received"]
+        res = st.data_editor(ed, hide_index=True, use_container_width=True, key=f"rmp_ed_{sel.strftime('%Y%m')}", height=min(80 + 35 * len(ed), 420),
+                             disabled=["ID", "Req No", "Item", "Size", "Base", "Received"],
+                             column_config={"Full received?": st.column_config.CheckboxColumn("✔ Full received"),
+                                            "Actual received (manual)": st.column_config.NumberColumn(min_value=0.0)})
+        rd = st.date_input("Receive prai kobe hoyechilo (mash-wise hishab-er jonno)", value=(sel.start_time - pd.Timedelta(days=1)).date(), key="rmp_rd")
+        why = st.text_input("Karon (jemon: November-e receive, receipt entry hoyni)", key="rmp_man_why")
+        cpl = st.checkbox("Full receive hoa line-gulo Purchase Management-eo 'Completed' kore din (pending theke soriye jabe)", value=True, key="rmp_man_close")
+        ch = []
+        for r in res.to_dict("records"):
+            new = float(r["Base"]) if r["Full received?"] else min(float(r["Actual received (manual)"] or 0), float(r["Base"]))
+            if abs(new - float(r["Received"])) > 1e-9:
+                ch.append((int(r["ID"]), new))
+        if st.button(f"💾 {len(ch)} line-er received milie din", type="primary", disabled=not ch or not why.strip(), key="rmp_man_go"):
+            if guard() and can_set_audit_qty() and req_fix_received(ch, why.strip(), rec_date=rd.strftime(DATE_FMT)):
+                msg = f"{len(ch)} line milano hoyeche."
+                bmap = {int(r["ID"]): float(r["Base"]) for r in res.to_dict("records")}
+                full = [i for i, n in ch if n >= bmap.get(i, 1e18) - 1e-9]
+                if cpl and full:
+                    msg += (f" {len(full)} line Purchase Management-eo Completed." if pur_bc_close_lines(full, "Month-wise Premium manual milan: " + why.strip())
+                            else " ⚠ Purchase Management-e Complete kora jayni (Purchase Manager / Head lagbe).")
+                done(msg)
+    else:
+        if pl.empty:
+            st.success("Ei month-e kono pending line nei.")
+            return
+        st.caption("Ei line-gulo ar kena lagbe na / onno bhabe milano hoyeche: Purchase pending list theke soriye dei (Close). Karon lagbe. (Purchase Manager / Head)")
+        cm = {int(r["ID"]): r for r in pl.to_dict("records")}
+        cs = st.multiselect("Line", list(cm), key="rmp_cl", format_func=lambda i: f"{cm[i]['Req No']} · {cm[i]['Item']} {cm[i]['Size']} · pending {cm[i]['Pending']:g}")
+        why = st.text_input("Karon", key="rmp_cl_why")
+        if st.button(f"🧹 {len(cs)} line close korun", disabled=not cs or not why.strip(), key="rmp_cl_go"):
+            if guard() and pur_bc_close_lines(cs, why):
+                done(f"{len(cs)} line close hoyeche.")
+
+
 def tab_requisition():
     _lbls = ["📋 Requisition list", "🎯 Req Tracker (Premium)", "🧾 Audit Reconciliation (item search)", "🏷 Department Report", "⏱ Approval Timeline"]
-    _top = _lbls[lazy_tab_select(_lbls, "lz_reqtop")]
+    _PM = "🗓 Month-wise (Premium)"
+    _disp = [_lbls[0], _PM] + _lbls[1:]
+    _top = _disp[lazy_tab_select(_disp, "lz_reqtop")]
+    if _top == _PM:
+        try:
+            req_month_premium()
+        except Exception as e:
+            st.error(f"Month-wise Premium load kora jayni: {e}")
+        return
     if _top == _lbls[4]:
         try:
             req_timeline_view()
@@ -20518,7 +20751,11 @@ def _rr_line_req_ui(fac, gen, ln, qty):
                 t = min(qty, o["pend"])
                 msg = f"✅ {o['req_no']} (Budget {o['bm']}) te +{t:g}" + (f" · ⚠ {qty - t:g} qty Receive FIX-e jabe" if qty > o["pend"] + 1e-9 else "")
     if msg:
-        st.caption(msg)
+        if "Receive FIX" in msg and "⚠" in msg:
+            st.warning(msg)
+            st.caption("👆 Doya kore upore requisition select korun. Na korle ei qty **Receive FIX** tab-e pending thakbe, pore set korte hobe.")
+        else:
+            st.caption(msg)
     bad = bool(bmap) and bc == PH
     if bad:
         st.caption("⚠ Budget category bachai korun.")
