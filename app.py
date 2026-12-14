@@ -30378,6 +30378,9 @@ def ensure_wr_schema2():
         with conn.cursor() as cur:
             cur.execute("ALTER TABLE warranty_records ADD COLUMN IF NOT EXISTS serial_no TEXT DEFAULT ''")
             cur.execute("ALTER TABLE warranty_records ADD COLUMN IF NOT EXISTS claimed_qty REAL DEFAULT 0")
+            cur.execute("ALTER TABLE warranty_records ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'Inventory'")
+            cur.execute("ALTER TABLE warranty_records ADD COLUMN IF NOT EXISTS asset_receipt_id INTEGER")
+            cur.execute("CREATE INDEX IF NOT EXISTS ix_warranty_asset_rc ON warranty_records(asset_receipt_id)")
         conn.commit()
     except Exception:
         conn.rollback()
@@ -30386,9 +30389,9 @@ def ensure_wr_schema2():
 
 def wr_schema2():
     ext_schema()
-    if not st.session_state.get("_wr_schema2_ready"):
-        run_once_per_process("wr_schema_v2", ensure_wr_schema2)
-        st.session_state["_wr_schema2_ready"] = True
+    if not st.session_state.get("_wr_schema3_ready"):
+        run_once_per_process("wr_schema_v3", ensure_wr_schema2)
+        st.session_state["_wr_schema3_ready"] = True
 
 
 def _wr_status(cs, dl):
@@ -34470,6 +34473,11 @@ def asset_delete_receipt(rid, fac, label):
     n = run("SELECT COUNT(*) FROM asset_erp_issues WHERE receipt_id=%s", (rid,))[0][0]
     if n:
         raise ValueError("ERP issue record আছে — আগে ERP record মুছুন।")
+    try:
+        if run("SELECT 1 FROM information_schema.columns WHERE table_name='warranty_records' AND column_name='asset_receipt_id'"):
+            run("DELETE FROM warranty_records WHERE factory_name=%s AND asset_receipt_id=%s", (fac, rid))
+    except Exception:
+        pass
     run("DELETE FROM asset_receipts WHERE id=%s AND factory_name=%s", (rid, fac))
     audit("ASSET_RECEIPT_DELETE", f"{fac}: [AR#{rid}] deleted ({label})")
     return True
@@ -34812,6 +34820,94 @@ def _as_dashboard(rc, iss):
         _as_details(row, iss)
 
 
+# ---------------------------------------------------------------- Asset Item -> Warranty (ADDITIVE)
+# An asset receipt can be put into the 🛡 Warranty register. Such lots carry sl_no = NULL (asset SL numbers are a different series from
+# inventory SL numbers), so the inventory-based issue alerts / claim matching never confuse them. Linked by warranty_records.asset_receipt_id.
+@tx
+def wr_add_asset(fac, recs):
+    user = st.session_state.get("user", "")
+    n = 0
+    for r in recs:
+        if run("SELECT 1 FROM warranty_records WHERE factory_name=%s AND asset_receipt_id=%s", (fac, r["rid"])):
+            continue      # already in warranty -> never duplicate
+        run("""INSERT INTO warranty_records (factory_name, sl_no, prod_id, item_name, size, qty, supplier, challan, tx_id, purchase_date,
+               warranty_days, expiry_date, notes, serial_no, source, asset_receipt_id, entered_by, created_at)
+               VALUES (%s,NULL,'',%s,%s,%s,%s,%s,NULL,%s,%s,%s,%s,%s,'Asset',%s,%s,%s)""",
+            (fac, r["item"], "", r["qty"], r["supplier"], r["challan"], r["pdate"], r["days"], r["expiry"],
+             f"🏷 Asset Item (SL {r['sl']})", r["serial"], r["rid"], user, _now_s()))
+        n += 1
+    if n:
+        audit("WARRANTY_ADD", f"{fac}: {n} asset item(s) added to warranty: " + ", ".join(f"[AR#{r['rid']}] {r['item']} x{r['qty']:g} till {r['expiry']}" for r in recs[:10]))
+    return {"n": n}
+
+
+def _as_wr_ids(units):
+    """set of asset_receipt ids that already have a warranty lot."""
+    try:
+        wr_schema2()
+        return {int(r["asset_receipt_id"]) for r in q_c("SELECT asset_receipt_id FROM warranty_records WHERE factory_name = ANY(%s) "
+                                                        "AND asset_receipt_id IS NOT NULL", (list(units),))}
+    except Exception:
+        return set()
+
+
+def _as_wr_rec(r, wq, val, unit, serial):
+    """r = asset receipt row (dict/Series). Purchase date = Received Date."""
+    d0 = r["received_date"].date() if pd.notna(r["received_date"]) else local_now().date()
+    exp = _add_months(d0, val) if unit == "মাস" else d0 + timedelta(days=val)
+    return {"rid": int(r["id"]), "sl": int(r["sl_no"]), "item": r["item_name"], "qty": float(wq), "supplier": r["supplier"], "challan": r["invoice_no"],
+            "pdate": d0.strftime(DATE_FMT), "days": (exp - d0).days, "expiry": exp.strftime(DATE_FMT), "serial": (serial or "").strip()}
+
+
+def _as_wr_panel(fac, rc, wset):
+    """Add already-received asset items to Warranty (tick the ones that carry warranty)."""
+    if st.session_state.get("role") in NEW_RO_ROLES:
+        return
+    mine = rc[(rc["factory_name"] == fac) & (~rc["id"].isin(wset))]
+    with st.expander(f"🛡 Warranty-তে যোগ করুন — Asset Item ({len(mine)}টি বাকি)"):
+        if mine.empty:
+            st.info("সব Asset Item-ই Warranty-তে যোগ করা আছে, অথবা কোনো receive এন্ট্রি নেই।")
+            return
+        c1, c2, c3 = st.columns([1, 1, 2])
+        dval = int(c1.number_input("ডিফল্ট মেয়াদ", min_value=1, value=6, step=1, key="as_wr_dval"))
+        dunit = c2.selectbox("ডিফল্ট একক", ["মাস", "দিন"], key="as_wr_dunit")
+        allt = c3.checkbox("সবগুলোতেই ওয়ারেন্টি আছে (শুরুতে সব টিক)", key="as_wr_allt")
+        rows = list(mine.itertuples())
+        df = pd.DataFrame([{"Warranty": bool(allt), "SL": int(r.sl_no), "Asset Item": r.item_name, "Supplier": r.supplier or "-",
+                            "Invoice / Challan": r.invoice_no or "-", "Received": r.received_date.strftime(DATE_FMT) if pd.notna(r.received_date) else "-",
+                            "Qty": float(r.qty), "Warranty Qty": float(r.qty), "মেয়াদ": dval, "একক": dunit, "Serial / নোট": ""} for r in rows])
+        st.caption("✅ যে Asset Item-এ supplier ওয়ারেন্টি দিয়েছে শুধু সেগুলো টিক দিন। ওয়ারেন্টি শুরু = Received Date।")
+        ed = st.data_editor(df, key=f"as_wr_ed_{dval}_{dunit}_{int(bool(allt))}_{len(rows)}", hide_index=True, use_container_width=True,
+                            disabled=["SL", "Asset Item", "Supplier", "Invoice / Challan", "Received", "Qty"],
+                            column_config={"Warranty": st.column_config.CheckboxColumn("🛡 Warranty?", default=False),
+                                           "Qty": st.column_config.NumberColumn("Received Qty", format="%g"),
+                                           "Warranty Qty": st.column_config.NumberColumn("Warranty Qty", min_value=0.0, format="%g"),
+                                           "মেয়াদ": st.column_config.NumberColumn("মেয়াদ", min_value=1, step=1, format="%d"),
+                                           "একক": st.column_config.SelectboxColumn("একক", options=["মাস", "দিন"])})
+        ticked = [i for i in range(len(ed)) if bool(ed.iloc[i]["Warranty"])]
+        st.markdown(f"টিক করা: **{len(ticked)}** / {len(rows)}")
+        if st.button("💾 Warranty-তে যোগ করুন", type="primary", key="as_wr_save", disabled=not ticked) and guard():
+            recs, errs = [], []
+            for i in ticked:
+                r, x = mine.iloc[i], ed.iloc[i]
+                try:
+                    wq, val, unit = float(x["Warranty Qty"]), int(x["মেয়াদ"]), str(x["একক"])
+                except Exception:
+                    errs.append(f"SL {r['sl_no']} {r['item_name']}: মেয়াদ / Qty সংখ্যা দিন")
+                    continue
+                if wq <= 0 or wq > float(r["qty"]) + 1e-9:
+                    errs.append(f"SL {r['sl_no']} {r['item_name']}: Warranty Qty ০-এর বেশি ও Received Qty ({float(r['qty']):g})-এর মধ্যে হতে হবে")
+                elif val < 1:
+                    errs.append(f"SL {r['sl_no']} {r['item_name']}: মেয়াদ ১ বা বেশি দিন")
+                else:
+                    recs.append(_as_wr_rec(r, wq, val, unit, x["Serial / নোট"]))
+            if errs:
+                for m in errs:
+                    st.error(m)
+            elif wr_add_asset(fac, recs):
+                done(f"✅ {len(recs)}টি Asset Item Warranty-তে যোগ হয়েছে — 🛡 Warranty পেজে দেখুন।")
+
+
 # ---------------------------------------------------------------- Receiving entry
 def _as_receiving_view(units, fac, is_mgr, rc, iss):
     _as_head("Asset Item Receiving Entry", "Physical receiving in the factory. ERP issue is recorded separately (🔗 ERP Issue Tracking).", "Receiving Entry")
@@ -34841,6 +34937,14 @@ def _as_receiving_view(units, fac, is_mgr, rc, iss):
             rsec = _as_pick("Responsible Section (optional)", secs, K("rsec"), host=c10)
             rdept = _as_pick("Responsible Department (optional)", DEPARTMENTS, K("rdept"), host=c11)
             rem = st.text_input("Remarks", key=K("rem"))
+            wr_on = st.checkbox("🛡 এই Asset Item-এ Warranty আছে — Warranty-তে যোগ করুন", key=K("wr"))
+            wr_q, wr_v, wr_u, wr_s = qty, 6, "মাস", ""
+            if wr_on:
+                w1, w2, w3, w4 = st.columns([1, 1, 1, 1.4])
+                wr_q = w1.number_input("Warranty Qty", min_value=0.0, value=float(qty), step=1.0, key=K("wrq"))
+                wr_v = int(w2.number_input("মেয়াদ", min_value=1, value=6, step=1, key=K("wrv")))
+                wr_u = w3.selectbox("একক", ["মাস", "দিন"], key=K("wru"))
+                wr_s = w4.text_input("Serial / নোট", key=K("wrs"))
             if st.button("💾 Save asset receiving", type="primary", key=K("save")) and guard():
                 err = ""
                 if not item.strip():
@@ -34853,6 +34957,8 @@ def _as_receiving_view(units, fac, is_mgr, rc, iss):
                     err = "Unit Rate ০-এর বেশি হতে হবে।"
                 elif not inv.strip():
                     err = "Invoice / Challan Number লিখুন।"
+                elif wr_on and (wr_q <= 0 or wr_q > qty + 1e-9):
+                    err = f"Warranty Qty ০-এর বেশি ও Received Quantity ({qty:g})-এর মধ্যে হতে হবে।"
                 elif not rc.empty and ((rc["factory_name"] == fac) & (rc["invoice_no"].str.lower() == inv.strip().lower())
                                        & (rc["item_name"].str.lower() == item.strip().lower())
                                        & (rc["supplier"].str.lower() == supplier.strip().lower())).any():
@@ -34864,8 +34970,21 @@ def _as_receiving_view(units, fac, is_mgr, rc, iss):
                                                  "date": rdate, "supplier": supplier.strip(), "invoice": inv.strip(), "pref": pref.strip(),
                                                  "remarks": rem.strip(), "sec": rsec, "dept": rdept})
                     if sl:
+                        wmsg = ""
+                        if wr_on:
+                            try:
+                                wr_schema2()
+                                nr_ = q("SELECT id, sl_no, item_name, supplier, invoice_no, received_date, qty FROM asset_receipts "
+                                        "WHERE factory_name=%s AND sl_no=%s ORDER BY id DESC LIMIT 1", (fac, int(sl)))
+                                if nr_:
+                                    rr = dict(nr_[0])
+                                    rr["received_date"] = pd.Timestamp(rr["received_date"])
+                                    wr_add_asset(fac, [_as_wr_rec(rr, wr_q, wr_v, wr_u, wr_s)])
+                                    wmsg = f" · 🛡 Warranty-তে যোগ হয়েছে ({wr_v} {wr_u})"
+                            except Exception as ex:
+                                st.warning(f"Asset save হয়েছে, কিন্তু Warranty-তে যোগ হয়নি ({ex}) — নিচের '🛡 Warranty-তে যোগ করুন' থেকে যোগ করুন।")
                         st.session_state["as_rc_gen"] = gen + 1
-                        done(f"✅ Asset receiving saved — SL {sl}: {_as_fmt(qty * rate, cur)}")
+                        done(f"✅ Asset receiving saved — SL {sl}: {_as_fmt(qty * rate, cur)}{wmsg}")
     st.markdown('<div class="mcx-h" style="margin-top:14px">Received asset items</div>', unsafe_allow_html=True)
     if rc.empty:
         st.info("এখনো কোনো receive এন্ট্রি নেই।")
@@ -34877,13 +34996,18 @@ def _as_receiving_view(units, fac, is_mgr, rc, iss):
         return
     st.markdown(f'<div class="mcx-kpi navy" style="max-width:420px;margin-bottom:10px"><div class="mcx-ic">💰</div><div><div class="l">Total received · {html_lib.escape(plabel)}</div>'
                 f'{_as_money_html(d, "total_value")}<div class="s">{len(d)} item(s)</div></div></div>', unsafe_allow_html=True)
+    wset = _as_wr_ids(units)
     tbl = pd.DataFrame({"SL No.": d["sl_show"], "Item Name": d["item_name"], "Description": d["description"], "Received Qty": d["qty"],
                         "Unit Rate": d["unit_rate"], "Currency": d["currency"], "Total Received Value": d["total_value"].round(2),
                         "Received Date": d["received_date"].dt.strftime(DATE_FMT), "Supplier": d["supplier"], "Invoice / Challan": d["invoice_no"],
-                        "Purchase Ref": d["purchase_ref"], "ERP Status": d["status"].map(AS_BADGE), "Remarks": d["remarks"], "Entered by": d["created_by"]})
+                        "Purchase Ref": d["purchase_ref"], "ERP Status": d["status"].map(AS_BADGE),
+                        "🛡 Warranty": d["id"].map(lambda x: "🛡 আছে" if int(x) in wset else "—"), "Remarks": d["remarks"], "Entered by": d["created_by"]})
     st.dataframe(tbl, hide_index=True, use_container_width=True, height=min(90 + 35 * len(tbl), 520))
     export_buttons(tbl, "asset_receiving", f"Asset receiving ({plabel})")
-    if is_cons_view or not is_mgr:
+    if is_cons_view:
+        return
+    _as_wr_panel(fac, rc, wset)
+    if not is_mgr:
         return
     mine = rc[rc["factory_name"] == fac]
     if mine.empty:
