@@ -18162,8 +18162,28 @@ def _ri_item_trail_ui(fac, pairs, key="itr"):
     _ri_item_trail(fac, opts[pick])
 
 
+@tx
+def ri_set_line_machines(fac, sr, changes, why):
+    """changes = [(transaction id, old machine_id or None, new machine_id or None, label)]. Only the M/C tag of an issued line changes -
+    stock, qty, rate, date are never touched. The M/C cost reports follow automatically."""
+    n = 0
+    names = {int(m["id"]): mc_label(m) for m in mc_list(fac, active_only=False)}
+    for tid, old, new, lab in changes:
+        r = run("UPDATE transactions SET machine_id=%s WHERE id=%s AND factory_name=%s AND req_no=%s AND trans_type = ANY(%s) RETURNING id",
+                (new, int(tid), fac, sr, list(ISSUE_TYPES)))
+        if r:
+            n += 1
+            audit("REQUISITION_MC_FIX", f"{fac}: SR {sr} line [{lab}] M/C {names.get(old, 'none') if old else 'none'} -> "
+                                        f"{names.get(new, 'none') if new else 'none'} by {st.session_state.get('user', '')} - {why}")
+    return n
+
+
 def _ri_sr_center():
     st.markdown(_RQ_CSS, unsafe_allow_html=True)
+    try:
+        mc_schema()      # makes sure transactions.machine_id exists (SR Center shows / fixes the M/C of every issued line)
+    except Exception:
+        pass
     fac = FAC
     can_write = bool(st.session_state.get("user")) and st.session_state.get("role") not in READ_ONLY_ROLES
     st.markdown("##### 🧰 SR Center — SR number likhun, ki issue hoyeche ar ki hoy ni dekhun, ekhanei thik korun")
@@ -18184,8 +18204,10 @@ def _ri_sr_center():
         return
     sr = c2.selectbox("SR select", names, key="src_pick")
     iss = q("""SELECT t.id, t.sl_no, t.prod_id, t.item_name, COALESCE(i.size,'') AS size, t.qty, COALESCE(t.notes,'') AS notes, t.date,
-                      COALESCE(t.section,'') AS section, t.officer_name, t.trans_type
+                      COALESCE(t.section,'') AS section, t.officer_name, t.trans_type, t.machine_id,
+                      COALESCE(m.mc_no,'') AS mc_no, COALESCE(m.machine_no,'') AS machine_no
                FROM transactions t LEFT JOIN inventory i ON i.factory_name=t.factory_name AND i.sl_no=t.sl_no
+               LEFT JOIN machines m ON m.id=t.machine_id
                WHERE t.factory_name=%s AND t.req_no=%s AND t.trans_type = ANY(%s) ORDER BY t.id""", (fac, sr, list(ISSUE_TYPES)))
     pend = _ri_pending_rows(fac, sr)
     sec = (iss[0]["section"] if iss else (pend[0]["section"] if pend else "")) or "-"
@@ -18209,6 +18231,7 @@ def _ri_sr_center():
     if iss:
         st.markdown('<div class="rq-h2">✅ Issue hoyeche</div>', unsafe_allow_html=True)
         st.dataframe(pd.DataFrame([{"Item": r["item_name"], "Size": r["size"], "ERP Code": r["prod_id"], "Qty": float(r["qty"] or 0),
+                                    "M/C No": (r["mc_no"] + (f" · {r['machine_no']}" if r["machine_no"] else "")) if r["machine_id"] else "— (দেওয়া হয়নি)",
                                     "Date": r["date"], "Auto-transfer": "🔁 Yes" if "Auto-transferred" in r["notes"] else "",
                                     "Issued by": r["officer_name"]} for r in iss]),
                      hide_index=True, use_container_width=True, height=min(80 + 36 * len(iss), 340))
@@ -18219,7 +18242,7 @@ def _ri_sr_center():
                                     "Status": ("✅ Stock ashche" if r["stock"] >= r["left"] - 1e-9 else
                                                ("🔁 Onno unit-e stock ache" if r["xok"] else ("🔗 Onno item-e stock ache (Link korun)" if r.get("alts") else "⛔ Stock nei")))} for r in pend]),
                      hide_index=True, use_container_width=True, height=min(80 + 36 * len(pend), 300))
-    t = lazy_tab_select(["⏳ Pending issue korun", "➕ Notun item add korun", "✏️ Issued line thik korun", "🔎 Item details (stock trail)"], "lz_src")
+    t = lazy_tab_select(["⏳ Pending issue korun", "➕ Notun item add korun", "✏️ Issued line thik korun", "⚙️ M/C Number thik korun", "🔎 Item details (stock trail)"], "lz_src")
     slip_d = parse_date(sdate_s)
     slip_date = slip_d.date() if slip_d else date.today()
     if t == 0:
@@ -18359,6 +18382,56 @@ def _ri_sr_center():
                         done(f"✅ {who}, SR {sr}: {n_edit} qty bodlano, {n_del} line bad.")
                     elif n_edit or n_del:
                         st.rerun()
+    elif t == 3:
+        if not iss:
+            st.info("Ei SR-e kono issued line nei.")
+        else:
+            machines = mc_list(fac, active_only=False)
+            if not machines:
+                st.info("Ei unit-e ekhono kono machine add kora hoy ni — ⚙️ Machine Cost → 🛠 মেশিন তালিকা theke age machine add korun.")
+            else:
+                st.caption("⚙️ Issue-er shomoy M/C Number deya na hole ba vul hole ekhane thik korun. Shudhu M/C tag bodlay — stock, qty, rate kichhu bodlay na; "
+                           "Machine Cost report ager-i moto nijei update hoy.")
+                NONE = "— M/C nei —"
+                labs = {mc_label(m) + ("" if m.get("active", True) else " (inactive)"): int(m["id"]) for m in machines}
+                byid = {v: k for k, v in labs.items()}
+                bulk_on = st.checkbox("🔁 Sob line-e ekoi M/C boshan", key=f"srmc_bulk_{sr}")
+                bulk_pick = st.selectbox("M/C (sob line-er jonno)", [NONE] + list(labs), key=f"srmc_bulkp_{sr}") if bulk_on else None
+                changes = []
+                h = st.columns([3.0, 1.2, 3.2])
+                for col, tt in zip(h, ["Item", "Qty", "M/C Number"]):
+                    col.caption(tt)
+                for ln in iss:
+                    tid = int(ln["id"])
+                    cur_m = int(ln["machine_id"]) if ln["machine_id"] else None
+                    cc = st.columns([3.0, 1.2, 3.2])
+                    cc[0].write(ln["item_name"] + (f" [{ln['size']}]" if ln["size"] else ""))
+                    cc[1].write(f"{float(ln['qty'] or 0):g}")
+                    opts = [NONE] + list(labs)
+                    if bulk_on:
+                        new_m = labs.get(bulk_pick)
+                        cc[2].write(bulk_pick if bulk_pick else NONE)
+                    else:
+                        idx = opts.index(byid[cur_m]) if cur_m in byid else 0
+                        pk = cc[2].selectbox("M/C", opts, index=idx, key=f"srmc_{tid}_{cur_m or 0}", label_visibility="collapsed")
+                        new_m = labs.get(pk)
+                    if new_m != cur_m:
+                        changes.append((tid, cur_m, new_m, f"{ln['item_name']} x {float(ln['qty'] or 0):g}"))
+                if changes:
+                    st.info(f"✏️ {len(changes)}টি line-এর M/C বদলাবে।")
+                why_m = st.text_input("Karon likhun (jemon: issue-er shomoy M/C dewa hoy ni) *", key=f"srmc_why_{sr}").strip()
+                if st.button("💾 M/C Save korun", type="primary", key=f"srmc_save_{sr}", disabled=not can_write):
+                    if not changes:
+                        st.info("Kono poriborton nei.")
+                    elif len(why_m) < 3:
+                        st.error("Karon likhun (kom-pokkhe 3 akkhor).")
+                    elif guard():
+                        n_ = ri_set_line_machines(fac, sr, changes, why_m)
+                        if n_:
+                            who = st.session_state.get("user", "")
+                            st.session_state["ri_saved"] = {"user": who, "sr": sr, "kind": "fix", "time": local_now().strftime("%d-%b-%Y %I:%M %p"),
+                                                            "detail": f"{n_} line-er M/C thik kora hoyeche"}
+                            done(f"✅ {who}, SR {sr}: {n_} line-er M/C Number save hoyeche.")
     else:
         _pairs, _seen = [], set()
         for r in pend + iss:
