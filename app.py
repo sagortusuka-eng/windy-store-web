@@ -30706,6 +30706,16 @@ def _wr_view_claims2(units, w):
         _wr_claim_editor(w, "wrc_")
 
 
+def _wr_req_cell(lst, show_unit=False):
+    """HTML cell: pending requisitions that look like this warranty item (>=60% name match)."""
+    if not lst:
+        return "—"
+    e = html_lib.escape
+    lst = sorted(lst, key=lambda x: -x[4])
+    out = [f"<span class='rpx-chip'>Req {e(str(x[1]))} · {x[3]:g} pcs · {x[4] * 100:.0f}%</span>" for x in lst[:4]]
+    return " ".join(out) + (f" <span class='rpx-chip'>+{len(lst) - 4}</span>" if len(lst) > 4 else "")
+
+
 def _wr_view_lots(units, w):
     e = html_lib.escape
     st.markdown(_px_band("📦 Lot-ভিত্তিক ট্র্যাকিং", "কোন Challan-এর কোন item, কতটুকুতে ওয়ারেন্টি, ক্রয়ের পর কতবার ইস্যু হয়েছে"), unsafe_allow_html=True)
@@ -30727,8 +30737,9 @@ def _wr_view_lots(units, w):
     stats = _wr_issue_stats(units, v)
     show_unit = len(units) > 1
     heads = (["Unit"] if show_unit else []) + ["Item", "Challan", "Supplier", "Warranty Qty", "ক্রয়", "ওয়ারেন্টি শেষ", "বাকি (দিন)", "অবস্থা",
-                                               "ক্রয়ের পর ইস্যু", "দাবির Qty", "আদায় (৳)", "Serial / নোট"]
+                                               "ক্রয়ের পর ইস্যু", "দাবির Qty", "আদায় (৳)", "Serial / নোট", "📥 পেন্ডিং Requisition"]
     rows, export = [], []
+    reqmap = _wr_pending_req_map(units, v)
     for r in v.to_dict("records"):
         s = stats.get(int(r["id"]), {})
         dl = r["days_left"]
@@ -30738,14 +30749,16 @@ def _wr_view_lots(units, w):
         rows.append(([f"<span class='rpx-chip'>{e(short_fac(str(r['factory_name'])))}</span>"] if show_unit else [])
                     + [f"<b>{e(str(r['item_name']))}</b> <span class='rpx-chip'>{e(str(r['size'] or '-'))}</span>", f"<span class='rpx-code'>{e(str(r['challan'] or '-'))}</span>",
                        e(str(r["supplier"] or "-")), f"{float(r['qty'] or 0):g}", e(str(r["purchase_date"])), e(str(r["expiry_date"])), dl_html,
-                       _wr_pill(r["stat"]), e(iss), f"{float(r.get('claimed_qty') or 0):g}", f"{float(r['claim_amount'] or 0):,.0f}", e(note)])
+                       _wr_pill(r["stat"]), e(iss), f"{float(r.get('claimed_qty') or 0):g}", f"{float(r['claim_amount'] or 0):,.0f}", e(note),
+                       _wr_req_cell(reqmap.get(int(r["id"]), []), show_unit)])
         export.append(([short_fac(str(r["factory_name"]))] if show_unit else [])
                       + [r["item_name"], r["size"], r["challan"], r["supplier"], r["qty"], r["purchase_date"], r["expiry_date"],
-                         None if pd.isna(dl) else int(dl), r["stat"], s.get("n", 0), r.get("claimed_qty") or 0, r["claim_amount"], note])
+                         None if pd.isna(dl) else int(dl), r["stat"], s.get("n", 0), r.get("claimed_qty") or 0, r["claim_amount"], note,
+                         "; ".join(f"{x[1]} ({x[3]:g}, {x[4] * 100:.0f}%)" for x in reqmap.get(int(r["id"]), []))])
     st.markdown(_wr_tbl(heads, rows, num={i for i, h in enumerate(heads) if h in ("Warranty Qty", "বাকি (দিন)", "দাবির Qty", "আদায় (৳)")}),
                 unsafe_allow_html=True)
     export_buttons(pd.DataFrame(export, columns=(["Unit"] if show_unit else []) + ["Item", "Size", "Challan", "Supplier", "Warranty Qty", "Purchase", "Expiry",
-                                                                                  "Days left", "Status", "Issues since purchase", "Claimed Qty", "Amount", "Note"]),
+                                                                                  "Days left", "Status", "Issues since purchase", "Claimed Qty", "Amount", "Note", "Pending Requisition"]),
                    "warranty_register", "Warranty register")
     if len(units) == 1:
         _wr_claim_editor(w, "wrl_")
@@ -30794,55 +30807,122 @@ def wr_tag_req_lines(fac, tags):
     return True
 
 
+WR_NAME_MATCH = 0.60      # requisition item name vs warranty item name: >= 60% similar is treated as "same kind of item"
+
+
+def _wr_norm_name(*parts):
+    s = " ".join(str(x or "") for x in parts).lower()
+    return " ".join(re.findall(r"\w+(?:\.\d+)?", s))
+
+
+def _wr_name_sim(a, b):
+    """0..1 similarity of two normalised item names (best of character match and shared-word match)."""
+    if not a or not b:
+        return 0.0
+    ta, tb = set(a.split()), set(b.split())
+    j = len(ta & tb) / len(ta | tb) if (ta | tb) else 0.0
+    import difflib
+    sm = difflib.SequenceMatcher(None, a, b)
+    if sm.real_quick_ratio() < WR_NAME_MATCH or sm.quick_ratio() < WR_NAME_MATCH:
+        return j
+    return max(sm.ratio(), j)
+
+
+def _wr_pending_req_map(units, w):
+    """{warranty lot id: [(factory, req_no, req_date, req_qty, pct)]} - pending requisition lines whose item name is >=60% like the lot's item."""
+    out = {}
+    try:
+        if w is None or w.empty:
+            return out
+        reqs = q_c("""SELECT factory_name, req_no, req_date, item_name, COALESCE(size,'') AS size, COALESCE(req_qty,0) AS rq
+                      FROM requisition_tracking WHERE factory_name = ANY(%s) AND COALESCE(actual_received_qty,0) < COALESCE(req_qty,0)""", (list(units),))
+        rn = [(r, _wr_norm_name(r["item_name"]), _wr_norm_name(r["item_name"], r["size"])) for r in reqs]
+        for lo in w.to_dict("records"):
+            l1, l2 = _wr_norm_name(lo["item_name"]), _wr_norm_name(lo["item_name"], lo.get("size"))
+            for r, r1, r2 in rn:
+                if r["factory_name"] != lo["factory_name"]:
+                    continue
+                sc = max(_wr_name_sim(r1, l1), _wr_name_sim(r2, l2))
+                if sc >= WR_NAME_MATCH:
+                    out.setdefault(int(lo["id"]), []).append((r["factory_name"], r["req_no"], r["req_date"], float(r["rq"] or 0), sc))
+    except Exception:
+        pass
+    return out
+
+
 def _wr_req_findings(fac, items, want_mid=None):
-    """items = [(key, sl_no, name, size, req_qty)] -> {key: {level, lines, lots, name, size, qty}}.
+    """items = [(key, sl_no or 0, name, size, req_qty)] -> {key: {level, lines, lots, name, size, qty}}.
+    A requisition item is linked to warranty lots by (a) the same inventory SL, or (b) item name >= 60% similar (also catches Asset Item lots).
     Only items that have a warranty lot are returned. want_mid = {key: machine_id the requisition is for}."""
     wr_req_schema()
     mc_schema()
     want_mid = want_mid or {}
-    sls = sorted({int(x[1]) for x in items if x[1]})
-    if not sls:
+    if not items:
         return {}
-    lots_raw = q_c("SELECT id, sl_no, supplier, challan, purchase_date, expiry_date, qty, claim_status FROM warranty_records "
-                   "WHERE factory_name=%s AND sl_no = ANY(%s)", (fac, sls))
+    lots_raw = q_c("SELECT id, sl_no, item_name, COALESCE(size,'') AS size, supplier, challan, purchase_date, expiry_date, qty, claim_status, "
+                   "COALESCE(source,'Inventory') AS source FROM warranty_records WHERE factory_name=%s", (fac,))
     if not lots_raw:
         return {}
     today = local_now().date()
-    lots = {}
+    plist = []
     for lo in lots_raw:
         p, e_ = parse_date(lo["purchase_date"]), parse_date(lo["expiry_date"])
         if p and e_:
-            lots.setdefault(int(lo["sl_no"]), []).append((p.date(), e_.date(), lo))
-    if not lots:
+            plist.append((p.date(), e_.date(), lo, _wr_norm_name(lo["item_name"]), _wr_norm_name(lo["item_name"], lo["size"])))
+    if not plist:
         return {}
-    mh = {}
-    for r in q_c("""SELECT t.sl_no, t.date, COALESCE(t.qty,0) AS qty, t.machine_id, m.mc_no, COALESCE(m.machine_no,'') AS machine_no,
-                           COALESCE(m.machine_name,'') AS machine_name
-                    FROM transactions t JOIN machines m ON m.id=t.machine_id
-                    WHERE t.factory_name=%s AND t.sl_no = ANY(%s) AND t.machine_id IS NOT NULL AND t.trans_type = ANY(%s)""",
-                 (fac, sorted(lots), list(ISSUE_TYPES))):
-        d = parse_date(r["date"])
-        if d:
-            mh.setdefault(int(r["sl_no"]), []).append((d.date(), r))
-    alld = {}
-    for r in q_c("SELECT sl_no, date FROM transactions WHERE factory_name=%s AND sl_no = ANY(%s) AND trans_type = ANY(%s)",
-                 (fac, sorted(lots), list(ISSUE_TYPES))):
-        d = parse_date(r["date"])
-        if d:
-            alld.setdefault(int(r["sl_no"]), []).append(d.date())
-    stock = {int(r["sl_no"]): float(r["s"] or 0) for r in q_c(
-        "SELECT sl_no, COALESCE(current_stock,0) AS s FROM inventory WHERE factory_name=%s AND sl_no = ANY(%s)", (fac, sorted(lots)))}
-    out = {}
+    matched, slset = {}, {}
     for key, sl, name, size, rq in items:
         sl = int(sl or 0)
-        if sl not in lots:
+        n1, n2 = _wr_norm_name(name), _wr_norm_name(name, size)
+        ls = []
+        for p, e_, lo, l1, l2 in plist:
+            if sl and lo["sl_no"] is not None and int(lo["sl_no"]) == sl:
+                ls.append((p, e_, lo, 1.0))
+                continue
+            sc = max(_wr_name_sim(n1, l1), _wr_name_sim(n2, l2))
+            if sc >= WR_NAME_MATCH:
+                ls.append((p, e_, lo, sc))
+        if ls:
+            matched[key] = ls
+            slset[key] = ({sl} if sl else set()) | {int(x[2]["sl_no"]) for x in ls if x[2]["sl_no"] is not None}
+    if not matched:
+        return {}
+    allsl = sorted(set().union(*slset.values()))
+    mh, alld, stock = {}, {}, {}
+    if allsl:
+        for r in q_c("""SELECT t.sl_no, t.date, COALESCE(t.qty,0) AS qty, t.machine_id, m.mc_no, COALESCE(m.machine_no,'') AS machine_no,
+                               COALESCE(m.machine_name,'') AS machine_name
+                        FROM transactions t JOIN machines m ON m.id=t.machine_id
+                        WHERE t.factory_name=%s AND t.sl_no = ANY(%s) AND t.machine_id IS NOT NULL AND t.trans_type = ANY(%s)""",
+                     (fac, allsl, list(ISSUE_TYPES))):
+            d = parse_date(r["date"])
+            if d:
+                mh.setdefault(int(r["sl_no"]), []).append((d.date(), r))
+        for r in q_c("SELECT sl_no, date FROM transactions WHERE factory_name=%s AND sl_no = ANY(%s) AND trans_type = ANY(%s)",
+                     (fac, allsl, list(ISSUE_TYPES))):
+            d = parse_date(r["date"])
+            if d:
+                alld.setdefault(int(r["sl_no"]), []).append(d.date())
+        stock = {int(r["sl_no"]): float(r["s"] or 0) for r in q_c(
+            "SELECT sl_no, COALESCE(current_stock,0) AS s FROM inventory WHERE factory_name=%s AND sl_no = ANY(%s)", (fac, allsl))}
+    out = {}
+    for key, sl, name, size, rq in items:
+        if key not in matched:
             continue
-        ls = sorted(lots[sl], key=lambda x: x[0])
+        ls = sorted(matched[key], key=lambda x: x[0])
+        sls_i = slset[key]
         act = [x for x in ls if x[1] >= today and x[2]["claim_status"] not in ("Recovered", "Rejected")]
         txt_, level = [], "expired"
+        # 0) matched by name only (not the same inventory SL) -> say so, the store confirms it is the same kind of item
+        for p_, e2, lo, sc in sorted(ls, key=lambda x: -x[3]):
+            if sc < 1.0:
+                txt_.append(f"🔎 নামের মিল <b>{sc * 100:.0f}%</b> — ওয়ারেন্টিতে আছে «{html_lib.escape(str(lo['item_name']))}»"
+                            + (" (🏷 Asset Item)" if lo.get("source") == "Asset" else "") + " — একই ধরনের মাল কিনা যাচাই করুন")
+                break
         # 1) machine-wise issue that was inside a warranty that is still running -> claim
         hits = {}
-        for d, r in sorted(mh.get(sl, []), key=lambda x: x[0]):
+        for d, r in sorted([x for sl_ in sls_i for x in mh.get(sl_, [])], key=lambda x: x[0]):
             cand = [x for x in ls if x[0] <= d]
             if not cand:
                 continue
@@ -30860,18 +30940,19 @@ def _wr_req_findings(fac, items, want_mid=None):
             level = "watch"
         if act:
             first_p = min(x[0] for x in act)
-            n_all = sum(1 for d in alld.get(sl, []) if d >= first_p)
-            n_tag = sum(1 for d, _ in mh.get(sl, []) if d >= first_p)
+            n_all = sum(1 for sl_ in sls_i for d in alld.get(sl_, []) if d >= first_p)
+            n_tag = sum(1 for sl_ in sls_i for d, _ in mh.get(sl_, []) if d >= first_p)
             if n_all - n_tag > 0:
                 txt_.append(f"ওয়ারেন্টি শুরুর পর {n_all - n_tag} বার machine ট্যাগ ছাড়া ইস্যু হয়েছে — কোন মেশিনে গিয়েছিল জানা নেই, আগে যাচাই করুন")
-            if stock.get(sl, 0) > 0:
-                txt_.append(f"স্টোরে এখনো <b>{stock[sl]:g}</b> pcs stock আছে — নতুন requisition সত্যিই দরকার কিনা দেখুন")
-            if not txt_:
+            stk = sum(stock.get(sl_, 0) for sl_ in sls_i)
+            if stk > 0:
+                txt_.append(f"স্টোরে এখনো <b>{stk:g}</b> pcs stock আছে — নতুন requisition সত্যিই দরকার কিনা দেখুন")
+            if not any("ওয়ারেন্টি" in t_ and "চালু" in t_ for t_ in txt_) and len(txt_) <= 1:
                 txt_.append("এই item-এর ওয়ারেন্টি চালু আছে — কোন মেশিনের জন্য ও কেন লাগছে জেনে নিন")
         else:
             last = ls[-1]
             txt_.append(f"ওয়ারেন্টি শেষ ({last[1]:%d-%b-%Y}) — supplier-এর কাছে claim সম্ভব নয়")
-        lot_txt = " · ".join(f"Challan {x[2].get('challan') or '-'} ({float(x[2]['qty'] or 0):g} pcs, {x[0]:%d-%b-%y} → {x[1]:%d-%b-%y})" for x in ls[-3:])
+        lot_txt = " · ".join(f"{'🏷 ' if x[2].get('source') == 'Asset' else ''}Challan {x[2].get('challan') or '-'} ({float(x[2]['qty'] or 0):g} pcs, {x[0]:%d-%b-%y} → {x[1]:%d-%b-%y})" for x in ls[-3:])
         out[key] = {"level": level, "lines": txt_, "lots": lot_txt, "name": name, "size": size, "qty": rq}
     return out
 
@@ -30894,8 +30975,7 @@ def _wr_req_import_box(fac, ok_rows):
             else:
                 iv = find_inv_for_req(fac, p["code"], p["item"], p.get("size", ""))
                 sl = int(iv["sl_no"]) if iv else 0
-            if sl:
-                items.append((p["line"], sl, p["item"], p.get("size", ""), p["qty"]))
+            items.append((p["line"], sl, p["item"], p.get("size", ""), p["qty"]))      # no inventory SL -> still matched by name (>=60%)
         want = {k: st.session_state.get(f"wr_imp_mc_{k}") for k, *_ in items}
         mcs = {}
         fnd = _wr_req_findings(fac, items, {k: v for k, v in want.items() if v})
@@ -30943,7 +31023,7 @@ def _wr_view_reqcheck(fac):
         return
     inv = {r["prod_id"]: int(r["sl_no"]) for r in q_c("SELECT sl_no, prod_id FROM inventory WHERE factory_name=%s AND prod_id = ANY(%s)",
                                                        (fac, sorted({r["prod_id"] for r in rows if r["prod_id"]})))}
-    items = [(int(r["id"]), inv.get(r["prod_id"], 0), r["item_name"], r["size"], r["req_qty"]) for r in rows if inv.get(r["prod_id"])]
+    items = [(int(r["id"]), inv.get(r["prod_id"], 0), r["item_name"], r["size"], r["req_qty"]) for r in rows]
     want = {int(r["id"]): int(r["machine_id"]) for r in rows if r["machine_id"]}
     fnd = _wr_req_findings(fac, items, want)
     by = {int(r["id"]): r for r in rows}
