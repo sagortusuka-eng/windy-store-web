@@ -33538,6 +33538,9 @@ if NAV_AUDIT_MGMT not in TAB_NAMES:
     TAB_NAMES.append(NAV_AUDIT_MGMT)
 if NAV_SAMPLE not in TAB_NAMES:          # Sample IN/OUT: dispatched by name below (like Purchase / Audit Management)
     TAB_NAMES.append(NAV_SAMPLE)
+NAV_CSO = "🧪 Chemical Cost Saving"          # Chemical Cost Saving & Optimization Dashboard: dispatched by name below (like Purchase / Audit Management)
+if NAV_CSO not in TAB_NAMES:                 # must be registered BEFORE the main_nav guard, else a click on it is reset to Dashboard
+    TAB_NAMES.append(NAV_CSO)
 if st.session_state.get(NAV_KEY) not in TAB_NAMES:
     st.session_state[NAV_KEY] = TAB_NAMES[0]  # Dashboard is the first page for new sessions.
 
@@ -44919,6 +44922,1877 @@ def tab_audit_mgmt():
         st.error(f"Audit page load kora jayni: {ex}")
 
 
+# ============================================================
+#  CHEMICAL COST SAVING & OPTIMIZATION DASHBOARD  (NEW PAGE, ADDITIVE ONLY)
+#  Management view of the money and KG saved by modifying chemical recipes / consumption.
+#  Nothing existing was changed: this page has its OWN tables (cso_chemicals, cso_records, cso_audit), never reads or writes
+#  inventory / transactions / requisition / purchase / stock tables, and never touches stock quantity or stock value.
+#  Speed: the page code runs only while the page is open; section code runs only for the open section (lazy_tab_select);
+#  reads go through qdf_c (cached until a cso_ table is written); Excel / PDF files are built only when a button is clicked.
+#  Permissions: Settings -> Access Control (acl_level for NAV_CSO) decides none / view-only / edit for a person; on top of that
+#  CSO_PERMS below says which ROLE may View / Add / Edit / Delete / Export (Edit and Delete also keep a written audit trail).
+# ============================================================
+import json as _cso_json
+import uuid as _cso_uuid
+from decimal import Decimal as _CsoDec, ROUND_HALF_UP as _CSO_RHU
+
+CSO_SCHEMA_V = 1
+CSO_TITLE = "Chemical Cost Saving & Optimization Dashboard"
+CSO_PERMS = {
+    "view":   ("Store Manager", "Executive", "Store Officer", "Auditor", "Accounts", "Admin"),
+    "add":    ("Store Manager", "Executive", "Store Officer"),
+    "edit":   ("Store Manager", "Executive"),
+    "delete": ("Store Manager", "Executive"),
+    "export": ("Store Manager", "Executive", "Store Officer", "Auditor", "Accounts", "Admin"),
+}
+CSO_MIN_DATE = date(2020, 1, 1)
+CSO_MAX_QTY = 10_000_000.0          # KG - anything above this is almost surely a typing mistake
+CSO_MAX_RATE = 1_000_000.0          # BDT per KG
+CSO_MAX_PCS = 1_000_000_000
+CSO_REMARK_MAX = 500
+CSO_SELECT_PH = "— Select chemical —"
+CSO_NEW_CHEM = "➕ Add a new chemical…"
+
+
+# ---------------------------------------------------------------- tables (new, additive)
+def ensure_cso_tables():
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""CREATE TABLE IF NOT EXISTS cso_chemicals (
+                id SERIAL PRIMARY KEY, chemical_name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
+                created_by TEXT, created_at TEXT)""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS cso_records (
+                id SERIAL PRIMARY KEY, record_uid TEXT NOT NULL UNIQUE, factory_name TEXT NOT NULL, entry_date DATE NOT NULL,
+                chemical_name TEXT NOT NULL,
+                orig_qty DOUBLE PRECISION NOT NULL, mod_qty DOUBLE PRECISION NOT NULL,
+                orig_rate DOUBLE PRECISION NOT NULL, mod_rate DOUBLE PRECISION NOT NULL,
+                qty_diff DOUBLE PRECISION NOT NULL, orig_cost DOUBLE PRECISION NOT NULL, mod_cost DOUBLE PRECISION NOT NULL,
+                cost_diff DOUBLE PRECISION NOT NULL, prod_pcs BIGINT NOT NULL DEFAULT 0, remarks TEXT DEFAULT '',
+                entered_by TEXT NOT NULL, dup_key TEXT NOT NULL UNIQUE,
+                created_by TEXT, created_at TEXT, updated_by TEXT, updated_at TEXT)""")
+            cur.execute("CREATE INDEX IF NOT EXISTS ix_cso_rec_date ON cso_records (entry_date)")
+            cur.execute("CREATE INDEX IF NOT EXISTS ix_cso_rec_chem ON cso_records (factory_name, chemical_name)")
+            cur.execute("""CREATE TABLE IF NOT EXISTS cso_audit (
+                id SERIAL PRIMARY KEY, record_id INTEGER, record_uid TEXT, action TEXT NOT NULL, old_json TEXT, new_json TEXT,
+                reason TEXT DEFAULT '', done_by TEXT, done_role TEXT, done_at TEXT)""")
+            cur.execute("CREATE INDEX IF NOT EXISTS ix_cso_audit_rec ON cso_audit (record_id)")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _cso_ensure():
+    run_once_per_process(f"cso_tables_v{CSO_SCHEMA_V}", ensure_cso_tables)
+
+
+# ---------------------------------------------------------------- small helpers
+def _cso_now():
+    return local_now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _cso_today():
+    return local_now().date()
+
+
+def _cso_esc(v):
+    return html_lib.escape("" if v is None else str(v))
+
+
+def _cso_key(name):
+    return " ".join(str(name or "").split()).lower()
+
+
+def _cso_clean_name(name):
+    return " ".join(str(name or "").split())
+
+
+def _cso_single():
+    return bool(FAC) and "CONSOLIDATED" not in FAC
+
+
+def _cso_units_view():
+    """Units shown on the page: the one picked in the header, or both when 'Consolidated' is picked."""
+    return [FAC] if _cso_single() else list(FACTORIES)
+
+
+def _cso_actor():
+    """(login username, label saved as 'Entered By' = Full name (username))."""
+    u = st.session_state.get("user") or ""
+    label = u
+    try:
+        r = q_c("SELECT COALESCE(full_name,'') AS fn FROM users WHERE username=%s", (u,))
+        if r and str(r[0]["fn"]).strip():
+            label = f"{str(r[0]['fn']).strip()} ({u})"
+    except Exception:
+        pass
+    return u, label
+
+
+def _cso_can(action):
+    """True when the signed-in person may do `action` (view / add / edit / delete / export) on this page."""
+    if not st.session_state.get("user"):
+        return False
+    if st.session_state.get("role") not in CSO_PERMS.get(action, ()):
+        return False
+    try:
+        lv = acl_level(NAV_CSO)
+    except Exception:
+        lv = "none"
+    if lv == "none":
+        return False
+    if action in ("add", "edit", "delete") and lv != "edit":
+        return False
+    return True
+
+
+def _cso_write_block(unit):
+    """Why a write must NOT happen (None = fine). Same unit-lock rule as the rest of the app."""
+    if unit not in FACTORIES:
+        return "Please select a valid unit."
+    if st.session_state.get("role") in UNIT_LOCK_ROLES and unit != st.session_state.get("locked_factory"):
+        return "Please select your unit first - entries can be saved only for your locked unit."
+    return None
+
+
+# ---------------------------------------------------------------- calculation (exact decimal arithmetic)
+def cso_calc(orig_qty, mod_qty, orig_rate, mod_rate):
+    """All figures of one record. Cost difference > 0 = real saving, < 0 = ADDITIONAL COST (never counted as saving)."""
+    d = lambda x: _CsoDec(str(0 if x is None else x))
+    oq, mq, orr, mr = d(orig_qty), d(mod_qty), d(orig_rate), d(mod_rate)
+    qty_diff = (oq - mq).quantize(_CsoDec("0.0001"), rounding=_CSO_RHU)
+    orig_cost = (oq * orr).quantize(_CsoDec("0.01"), rounding=_CSO_RHU)
+    mod_cost = (mq * mr).quantize(_CsoDec("0.01"), rounding=_CSO_RHU)
+    cost_diff = orig_cost - mod_cost
+    status = "Saving" if cost_diff > 0 else ("Additional Cost" if cost_diff < 0 else "No Change")
+    return {"qty_diff": float(qty_diff), "orig_cost": float(orig_cost), "mod_cost": float(mod_cost),
+            "cost_diff": float(cost_diff), "status": status}
+
+
+def cso_validate(entry_date, chem, orig_qty, mod_qty, orig_rate, mod_rate, pcs, remarks, today=None):
+    """List of problems (empty list = OK)."""
+    today = today or _cso_today()
+    errs = []
+    if not isinstance(entry_date, date):
+        errs.append("Entry date is required.")
+    elif entry_date > today:
+        errs.append("Entry date cannot be in the future.")
+    elif entry_date < CSO_MIN_DATE:
+        errs.append(f"Entry date cannot be before {CSO_MIN_DATE:%d-%b-%Y}.")
+    name = _cso_clean_name(chem)
+    if not name or name == CSO_SELECT_PH or name == CSO_NEW_CHEM:
+        errs.append("Chemical name is required.")
+    elif len(name) < 2 or len(name) > 80:
+        errs.append("Chemical name must be 2 to 80 characters.")
+    elif name[0] in "=+-@" or any(ord(ch) < 32 for ch in name):
+        errs.append("Chemical name must start with a letter or number and contain no control characters.")
+    nums = (("Original consumption (KG)", orig_qty, CSO_MAX_QTY), ("Modified consumption (KG)", mod_qty, CSO_MAX_QTY),
+            ("Original cost per KG", orig_rate, CSO_MAX_RATE), ("Modified cost per KG", mod_rate, CSO_MAX_RATE))
+    ok = True
+    for lbl, v, mx in nums:
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            errs.append(f"{lbl} must be a number.")
+            ok = False
+            continue
+        if fv != fv or fv in (float("inf"), float("-inf")):
+            errs.append(f"{lbl} must be a valid number.")
+            ok = False
+        elif fv < 0:
+            errs.append(f"{lbl} cannot be negative.")
+            ok = False
+        elif fv > mx:
+            errs.append(f"{lbl} is too large (maximum {mx:,.0f}). Please check the value.")
+            ok = False
+    if ok:
+        if float(orig_qty) <= 0:
+            errs.append("Original consumption (KG) must be greater than 0.")
+        if float(orig_rate) <= 0:
+            errs.append("Original cost per KG must be greater than 0.")
+        if float(mod_rate) <= 0:
+            errs.append("Modified cost per KG must be greater than 0 (if the chemical was removed, enter its usual rate and 0 KG).")
+    try:
+        p = int(pcs)
+        if p < 0 or p > CSO_MAX_PCS:
+            errs.append("Production quantity (PCS) must be between 0 and 1,000,000,000.")
+    except (TypeError, ValueError):
+        errs.append("Production quantity (PCS) must be a whole number.")
+    r = " ".join(str(remarks or "").split())
+    if len(r) < 3:
+        errs.append("Modification description / remarks is required (at least 3 characters).")
+    elif len(r) > CSO_REMARK_MAX:
+        errs.append(f"Remarks are too long (maximum {CSO_REMARK_MAX} characters).")
+    return errs
+
+
+def _cso_dup_key(unit, entry_date, chem, orig_qty, mod_qty, orig_rate, mod_rate, pcs, remarks):
+    """Same unit + date + chemical + figures + remarks = the same record (blocks a double click / repeated submit)."""
+    s = "|".join([str(unit), entry_date.isoformat(), _cso_key(chem), f"{float(orig_qty):.4f}", f"{float(mod_qty):.4f}",
+                  f"{float(orig_rate):.4f}", f"{float(mod_rate):.4f}", str(int(pcs)), _cso_key(remarks)])
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+_CSO_AUDIT_FIELDS = ("factory_name", "entry_date", "chemical_name", "orig_qty", "mod_qty", "orig_rate", "mod_rate", "qty_diff",
+                     "orig_cost", "mod_cost", "cost_diff", "prod_pcs", "remarks", "entered_by")
+
+
+def _cso_snap(row):
+    return {k: (row.get(k).isoformat() if isinstance(row.get(k), date) else row.get(k)) for k in _CSO_AUDIT_FIELDS}
+
+
+# ---------------------------------------------------------------- writes (every one commits or rolls back as a whole)
+@tx
+def _cso_tx_add(p, calc, uid, dupk, user, label, role, now):
+    key = _cso_key(p["chemical"])
+    ex = q("SELECT chemical_name FROM cso_chemicals WHERE name_key=%s", (key,))
+    name = ex[0]["chemical_name"] if ex else _cso_clean_name(p["chemical"])      # same chemical typed in another case -> keep the saved spelling
+    if not ex:
+        run("INSERT INTO cso_chemicals (chemical_name, name_key, created_by, created_at) VALUES (%s,%s,%s,%s) ON CONFLICT (name_key) DO NOTHING",
+            (name, key, user, now))
+    rows = run("""INSERT INTO cso_records (record_uid, factory_name, entry_date, chemical_name, orig_qty, mod_qty, orig_rate, mod_rate,
+                    qty_diff, orig_cost, mod_cost, cost_diff, prod_pcs, remarks, entered_by, dup_key, created_by, created_at, updated_by, updated_at)
+                  VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (dup_key) DO NOTHING RETURNING id""",
+               (uid, p["unit"], p["date"], name, float(p["orig_qty"]), float(p["mod_qty"]), float(p["orig_rate"]), float(p["mod_rate"]),
+                calc["qty_diff"], calc["orig_cost"], calc["mod_cost"], calc["cost_diff"], int(p["pcs"]), " ".join(str(p["remarks"]).split()),
+                label, dupk, user, now, user, now))
+    if not rows:
+        return {"dup": True}
+    rid = rows[0][0]
+    new = q("SELECT * FROM cso_records WHERE id=%s", (rid,))[0]
+    run("INSERT INTO cso_audit (record_id, record_uid, action, old_json, new_json, reason, done_by, done_role, done_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        (rid, uid, "ADD", None, _cso_json.dumps(_cso_snap(new), default=str), "", user, role, now))
+    return {"id": rid, "uid": uid, "chemical": name}
+
+
+@tx
+def _cso_tx_edit(rid, p, calc, dupk, user, role, now, reason):
+    old = q("SELECT * FROM cso_records WHERE id=%s FOR UPDATE", (rid,))
+    if not old:
+        return {"missing": True}
+    old = old[0]
+    if q("SELECT 1 FROM cso_records WHERE dup_key=%s AND id<>%s", (dupk, rid)):
+        return {"dup": True}
+    key = _cso_key(p["chemical"])
+    ex = q("SELECT chemical_name FROM cso_chemicals WHERE name_key=%s", (key,))
+    name = ex[0]["chemical_name"] if ex else _cso_clean_name(p["chemical"])
+    if not ex:
+        run("INSERT INTO cso_chemicals (chemical_name, name_key, created_by, created_at) VALUES (%s,%s,%s,%s) ON CONFLICT (name_key) DO NOTHING",
+            (name, key, user, now))
+    run("""UPDATE cso_records SET entry_date=%s, chemical_name=%s, orig_qty=%s, mod_qty=%s, orig_rate=%s, mod_rate=%s, qty_diff=%s, orig_cost=%s,
+           mod_cost=%s, cost_diff=%s, prod_pcs=%s, remarks=%s, dup_key=%s, updated_by=%s, updated_at=%s WHERE id=%s""",
+        (p["date"], name, float(p["orig_qty"]), float(p["mod_qty"]), float(p["orig_rate"]), float(p["mod_rate"]), calc["qty_diff"], calc["orig_cost"],
+         calc["mod_cost"], calc["cost_diff"], int(p["pcs"]), " ".join(str(p["remarks"]).split()), dupk, user, now, rid))
+    new = q("SELECT * FROM cso_records WHERE id=%s", (rid,))[0]
+    run("INSERT INTO cso_audit (record_id, record_uid, action, old_json, new_json, reason, done_by, done_role, done_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        (rid, old["record_uid"], "EDIT", _cso_json.dumps(_cso_snap(old), default=str), _cso_json.dumps(_cso_snap(new), default=str), reason, user, role, now))
+    return {"id": rid}
+
+
+@tx
+def _cso_tx_delete(rid, user, role, now, reason):
+    old = q("SELECT * FROM cso_records WHERE id=%s FOR UPDATE", (rid,))
+    if not old:
+        return {"missing": True}
+    old = old[0]
+    run("INSERT INTO cso_audit (record_id, record_uid, action, old_json, new_json, reason, done_by, done_role, done_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        (rid, old["record_uid"], "DELETE", _cso_json.dumps(_cso_snap(old), default=str), None, reason, user, role, now))
+    run("DELETE FROM cso_records WHERE id=%s", (rid,))
+    return {"id": rid}
+
+
+@tx
+def _cso_tx_add_chemical(name, user, role, now):
+    key = _cso_key(name)
+    rows = run("INSERT INTO cso_chemicals (chemical_name, name_key, created_by, created_at) VALUES (%s,%s,%s,%s) ON CONFLICT (name_key) DO NOTHING RETURNING id",
+               (_cso_clean_name(name), key, user, now))
+    if not rows:
+        return {"dup": True}
+    run("INSERT INTO cso_audit (record_id, record_uid, action, old_json, new_json, reason, done_by, done_role, done_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        (None, "", "CHEMICAL_ADD", None, _cso_json.dumps({"chemical_name": _cso_clean_name(name)}), "", user, role, now))
+    return {"id": rows[0][0]}
+
+
+def cso_save_new(p):
+    """Validate -> calculate -> save one new record. Returns (True, info) or (False, [messages])."""
+    if not _cso_can("add"):
+        return False, ["You do not have permission to add records."]
+    blk = _cso_write_block(p.get("unit"))
+    if blk:
+        return False, [blk]
+    errs = cso_validate(p["date"], p["chemical"], p["orig_qty"], p["mod_qty"], p["orig_rate"], p["mod_rate"], p["pcs"], p["remarks"])
+    if errs:
+        return False, errs
+    calc = cso_calc(p["orig_qty"], p["mod_qty"], p["orig_rate"], p["mod_rate"])
+    user, label = _cso_actor()
+    uid = f"CSO-{p['date']:%Y%m%d}-{_cso_uuid.uuid4().hex[:8].upper()}"
+    dupk = _cso_dup_key(p["unit"], p["date"], p["chemical"], p["orig_qty"], p["mod_qty"], p["orig_rate"], p["mod_rate"], p["pcs"], p["remarks"])
+    res = _cso_tx_add(p, calc, uid, dupk, user, label, st.session_state.get("role") or "", _cso_now())
+    if res is None:
+        return False, ["The record could not be saved (see the database message above). Nothing was changed."]
+    if res.get("dup"):
+        return False, ["An identical record (same unit, date, chemical, quantities, rates, production and remarks) is already saved - it was not added twice. "
+                       "If this is a different batch, change the quantity or the remarks."]
+    return True, res
+
+
+def cso_save_edit(rid, p, reason):
+    if not _cso_can("edit"):
+        return False, ["You do not have permission to edit records."]
+    blk = _cso_write_block(p.get("unit"))
+    if blk:
+        return False, [blk]
+    reason = " ".join(str(reason or "").split())
+    errs = cso_validate(p["date"], p["chemical"], p["orig_qty"], p["mod_qty"], p["orig_rate"], p["mod_rate"], p["pcs"], p["remarks"])
+    if len(reason) < 3:
+        errs.append("Reason for the change is required (at least 3 characters).")
+    if errs:
+        return False, errs
+    calc = cso_calc(p["orig_qty"], p["mod_qty"], p["orig_rate"], p["mod_rate"])
+    user, _lbl = _cso_actor()
+    dupk = _cso_dup_key(p["unit"], p["date"], p["chemical"], p["orig_qty"], p["mod_qty"], p["orig_rate"], p["mod_rate"], p["pcs"], p["remarks"])
+    res = _cso_tx_edit(int(rid), p, calc, dupk, user, st.session_state.get("role") or "", _cso_now(), reason)
+    if res is None:
+        return False, ["The change could not be saved (see the database message above). Nothing was changed."]
+    if res.get("missing"):
+        return False, ["This record no longer exists (it may have been deleted by someone else)."]
+    if res.get("dup"):
+        return False, ["Another record with exactly the same values already exists, so this change was not saved."]
+    return True, res
+
+
+def cso_delete(rid, reason):
+    if not _cso_can("delete"):
+        return False, ["You do not have permission to delete records."]
+    reason = " ".join(str(reason or "").split())
+    if len(reason) < 3:
+        return False, ["Reason for deleting is required (at least 3 characters)."]
+    user, _lbl = _cso_actor()
+    res = _cso_tx_delete(int(rid), user, st.session_state.get("role") or "", _cso_now(), reason)
+    if res is None:
+        return False, ["The record could not be deleted (see the database message above). Nothing was changed."]
+    if res.get("missing"):
+        return False, ["This record no longer exists."]
+    return True, res
+
+
+def cso_add_chemical(name):
+    if not _cso_can("add"):
+        return False, ["You do not have permission to add chemical names."]
+    errs = cso_validate(_cso_today(), name, 1, 1, 1, 1, 0, "chemical name check")
+    errs = [e for e in errs if "hemical name" in e]
+    if errs:
+        return False, errs
+    user, _lbl = _cso_actor()
+    res = _cso_tx_add_chemical(name, user, st.session_state.get("role") or "", _cso_now())
+    if res is None:
+        return False, ["The chemical name could not be saved."]
+    if res.get("dup"):
+        return False, ["This chemical name already exists in the list."]
+    return True, res
+
+
+# ---------------------------------------------------------------- reading + aggregating (pandas)
+_CSO_COLS = ["id", "record_uid", "factory_name", "entry_date", "chemical_name", "orig_qty", "mod_qty", "orig_rate", "mod_rate", "qty_diff",
+             "orig_cost", "mod_cost", "cost_diff", "prod_pcs", "remarks", "entered_by", "created_by", "created_at", "updated_by", "updated_at"]
+
+
+def _cso_prepare(rows):
+    """Records -> DataFrame with the derived columns. Saving columns are never negative; a cost increase goes to extra_cost."""
+    df = pd.DataFrame(rows, columns=_CSO_COLS) if rows else pd.DataFrame(columns=_CSO_COLS)
+    df["entry_date"] = pd.to_datetime(df["entry_date"])
+    for c in ("orig_qty", "mod_qty", "orig_rate", "mod_rate", "qty_diff", "orig_cost", "mod_cost", "cost_diff", "prod_pcs"):
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0).astype(float)
+    df["saving_qty"] = df["qty_diff"].clip(lower=0.0)
+    df["saving_amt"] = df["cost_diff"].clip(lower=0.0)
+    df["extra_cost"] = (-df["cost_diff"]).clip(lower=0.0)
+    df["net_amt"] = df["cost_diff"]
+    df["status"] = ["Saving" if v > 0 else ("Additional Cost" if v < 0 else "No Change") for v in df["cost_diff"]]
+    return df
+
+
+def _cso_df(units):
+    """All saved records of the given units (cached until a cso_ table is written)."""
+    if not units:
+        return _cso_prepare([])
+    rows = q_c("SELECT " + ", ".join(_CSO_COLS) + " FROM cso_records WHERE factory_name IN %s ORDER BY entry_date, id", (tuple(units),))
+    return _cso_prepare(rows)
+
+
+def _cso_chem_names():
+    try:
+        return [r["chemical_name"] for r in q_c("SELECT chemical_name FROM cso_chemicals ORDER BY LOWER(chemical_name)")]
+    except Exception:
+        return []
+
+
+def _cso_clip(df, d1=None, d2=None):
+    if df.empty:
+        return df
+    m = pd.Series(True, index=df.index)
+    if d1 is not None:
+        m &= df["entry_date"] >= pd.Timestamp(d1)
+    if d2 is not None:
+        m &= df["entry_date"] <= pd.Timestamp(d2)
+    return df[m]
+
+
+def _cso_sum(df, col):
+    return float(df[col].sum()) if len(df) else 0.0
+
+
+def _cso_month_bounds(d):
+    return date(d.year, d.month, 1), date(d.year, d.month, calendar.monthrange(d.year, d.month)[1])
+
+
+def _cso_daily_frame(df, d1, d2):
+    """One row per calendar day between d1 and d2 (days without entries = 0)."""
+    if d2 < d1:
+        d1, d2 = d2, d1
+    if (d2 - d1).days > 3660:
+        d1 = d2 - timedelta(days=3660)
+    idx = pd.date_range(d1, d2, freq="D")
+    if df.empty:
+        g = pd.DataFrame({"saving_amt": 0.0, "extra_cost": 0.0, "saving_qty": 0.0, "records": 0}, index=idx)
+    else:
+        g = df.groupby(df["entry_date"].dt.normalize()).agg(saving_amt=("saving_amt", "sum"), extra_cost=("extra_cost", "sum"),
+                                                              saving_qty=("saving_qty", "sum"), records=("id", "count"))
+        g = g.reindex(idx, fill_value=0)
+    g.index.name = "date"
+    g = g.reset_index()
+    g["net_amt"] = g["saving_amt"] - g["extra_cost"]
+    return g
+
+
+def _cso_month_key_list(m1, m2):
+    out, y, m = [], m1.year, m1.month
+    while (y, m) <= (m2.year, m2.month):
+        out.append(f"{y:04d}-{m:02d}")
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
+
+
+def _cso_monthly_frame(df):
+    """One row per month from the first to the last record (months without entries = 0)."""
+    cols = ["month", "label", "saving_amt", "extra_cost", "net_amt", "saving_qty", "records"]
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    g = df.groupby(df["entry_date"].dt.strftime("%Y-%m")).agg(saving_amt=("saving_amt", "sum"), extra_cost=("extra_cost", "sum"),
+                                                               saving_qty=("saving_qty", "sum"), records=("id", "count"))
+    keys = _cso_month_key_list(df["entry_date"].min().date(), df["entry_date"].max().date())
+    g = g.reindex(keys, fill_value=0)
+    g.index.name = "month"
+    g = g.reset_index()
+    g["net_amt"] = g["saving_amt"] - g["extra_cost"]
+    g["label"] = [datetime.strptime(k, "%Y-%m").strftime("%b %Y") for k in g["month"]]
+    return g[cols]
+
+
+def _cso_chem_frame(df):
+    """One row per chemical, biggest financial saving first."""
+    cols = ["chemical_name", "records", "orig_qty", "mod_qty", "saving_qty", "saving_amt", "extra_cost", "net_amt", "prod_pcs"]
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    g = df.groupby("chemical_name", as_index=False).agg(records=("id", "count"), orig_qty=("orig_qty", "sum"), mod_qty=("mod_qty", "sum"),
+                                                        saving_qty=("saving_qty", "sum"), saving_amt=("saving_amt", "sum"),
+                                                        extra_cost=("extra_cost", "sum"), net_amt=("net_amt", "sum"), prod_pcs=("prod_pcs", "sum"))
+    return g.sort_values(["saving_amt", "saving_qty", "chemical_name"], ascending=[False, False, True]).reset_index(drop=True)[cols]
+
+
+def cso_forecast(df, today):
+    """Month-to-date actuals + the two projections the brief asks for. Everything here is ESTIMATED, never an actual saving.
+       average daily saving     = month-to-date saving / days elapsed in the month (today counts as a day)
+       next 7 days potential    = average daily saving x 7
+       projected month-end      = average daily saving x calendar days in the month   (= actual so far + average x remaining days)"""
+    m1, m2 = _cso_month_bounds(today)
+    dim = (m2 - m1).days + 1
+    elapsed = today.day
+    remaining = dim - elapsed
+    mdf = _cso_clip(df, m1, today)
+    mtd_amt, mtd_qty, mtd_extra = _cso_sum(mdf, "saving_amt"), _cso_sum(mdf, "saving_qty"), _cso_sum(mdf, "extra_cost")
+    avg_amt, avg_qty = mtd_amt / elapsed, mtd_qty / elapsed
+    out = {"month_start": m1, "month_end": m2, "days_in_month": dim, "days_elapsed": elapsed, "days_remaining": remaining,
+           "mtd_amt": mtd_amt, "mtd_qty": mtd_qty, "mtd_extra": mtd_extra, "mtd_net": mtd_amt - mtd_extra, "mtd_records": int(len(mdf)),
+           "entry_days": int(mdf["entry_date"].dt.normalize().nunique()) if len(mdf) else 0,
+           "avg_amt": avg_amt, "avg_qty": avg_qty, "avg_net": (mtd_amt - mtd_extra) / elapsed,
+           "next7_amt": avg_amt * 7, "next7_qty": avg_qty * 7,
+           "exp_add_amt": avg_amt * remaining, "exp_add_qty": avg_qty * remaining,
+           "proj_amt": avg_amt * dim, "proj_qty": avg_qty * dim, "proj_net": ((mtd_amt - mtd_extra) / elapsed) * dim}
+    cf = _cso_chem_frame(mdf)
+    if len(cf):
+        cf = cf.assign(avg_amt=cf["saving_amt"] / elapsed, avg_qty=cf["saving_qty"] / elapsed)
+        cf["next7_amt"], cf["next7_qty"] = cf["avg_amt"] * 7, cf["avg_qty"] * 7
+        cf["proj_amt"] = cf["avg_amt"] * dim
+    out["chem"] = cf
+    return out
+
+
+def cso_metrics(df, today):
+    """The seven overview cards (all from saved records)."""
+    fc = cso_forecast(df, today)
+    t = _cso_clip(df, today, today)
+    y = _cso_clip(df, today - timedelta(days=1), today - timedelta(days=1))
+    return {"today_amt": _cso_sum(t, "saving_amt"), "today_extra": _cso_sum(t, "extra_cost"), "today_n": int(len(t)),
+            "yest_amt": _cso_sum(y, "saving_amt"), "yest_extra": _cso_sum(y, "extra_cost"),
+            "total_qty": _cso_sum(df, "saving_qty"), "total_amt": _cso_sum(df, "saving_amt"), "total_extra": _cso_sum(df, "extra_cost"),
+            "records": int(len(df)), "fc": fc}
+
+
+def cso_summary(df, d1, d2, today):
+    """Executive summary numbers for a period."""
+    sub = _cso_clip(df, d1, d2)
+    cf = _cso_chem_frame(sub)
+    best = None
+    if len(sub):
+        dd = sub.groupby(sub["entry_date"].dt.normalize()).agg(saving_amt=("saving_amt", "sum"), saving_qty=("saving_qty", "sum"))
+        dd = dd[dd["saving_amt"] > 0]
+        if len(dd):
+            b = dd["saving_amt"].idxmax()
+            best = {"date": b.date(), "amt": float(dd.loc[b, "saving_amt"]), "qty": float(dd.loc[b, "saving_qty"])}
+    if len(sub):
+        start = d1 or sub["entry_date"].min().date()
+        end = d2 or sub["entry_date"].max().date()
+        days = max((end - start).days + 1, 1)
+    else:
+        days = 1
+    return {"sub": sub, "chem": cf, "records": int(len(sub)), "qty": _cso_sum(sub, "saving_qty"), "amt": _cso_sum(sub, "saving_amt"),
+            "extra": _cso_sum(sub, "extra_cost"), "net": _cso_sum(sub, "saving_amt") - _cso_sum(sub, "extra_cost"),
+            "top5": cf.head(5), "best": best, "days": days, "avg_amt": (_cso_sum(sub, "saving_amt") / days) if len(sub) else 0.0,
+            "fc": cso_forecast(df, today)}
+
+
+# ---------------------------------------------------------------- formatting
+def _cso_bdt(v, dec=0):
+    v = float(v or 0)
+    return ("-" if v < 0 and round(abs(v), dec) > 0 else "") + f"BDT {abs(v):,.{dec}f}"
+
+
+def _cso_kg(v, dec=2):
+    return f"{float(v or 0):,.{dec}f} KG"
+
+
+def _cso_dmy(d):
+    try:
+        return pd.Timestamp(d).strftime("%d-%b-%Y")
+    except Exception:
+        return str(d)
+
+
+def _cso_period_pick(key, default="This month"):
+    """Shared period selector -> (d1, d2, label). d1 / d2 = None for 'All time'."""
+    today = _cso_today()
+    opts = ["This month", "Last month", "Last 30 days", "Year to date", "All time", "Custom range"]
+    c = st.columns([1.3, 2.7])
+    sel = c[0].selectbox("📅 Period", opts, index=opts.index(default), key=f"{key}_pp")
+    m1, _m2 = _cso_month_bounds(today)
+    if sel == "This month":
+        d1, d2 = m1, today
+    elif sel == "Last month":
+        d2 = m1 - timedelta(days=1)
+        d1 = date(d2.year, d2.month, 1)
+    elif sel == "Last 30 days":
+        d1, d2 = today - timedelta(days=29), today
+    elif sel == "Year to date":
+        d1, d2 = date(today.year, 1, 1), today
+    elif sel == "All time":
+        d1, d2 = None, None
+    else:
+        r = c[1].date_input("Custom range", value=(m1, today), max_value=today, key=f"{key}_cr")
+        if isinstance(r, (list, tuple)) and len(r) == 2:
+            d1, d2 = r[0], r[1]
+        else:
+            d1, d2 = m1, today
+    label = "All time" if d1 is None else f"{_cso_dmy(d1)} to {_cso_dmy(d2)}"
+    return d1, d2, label
+
+
+def _cso_period_label(df, d1, d2):
+    if d1 is not None:
+        return f"{_cso_dmy(d1)} to {_cso_dmy(d2)}"
+    if len(df):
+        return f"All time ({_cso_dmy(df['entry_date'].min())} to {_cso_dmy(df['entry_date'].max())})"
+    return "All time (no records yet)"
+
+
+# ---------------------------------------------------------------- look & feel (matches the app: navy + gold + teal, white cards)
+_CSO_CSS = """<style>
+.cso-hero{background:linear-gradient(135deg,#0B2447 0%,#102B59 55%,#1D4278 100%);border-radius:16px;padding:18px 24px;color:#fff;margin:0 0 12px;
+  border-left:5px solid #C9A44C;box-shadow:0 8px 22px rgba(16,43,89,.22)}
+.cso-hero .t{font-size:21px;font-weight:800;letter-spacing:.2px}.cso-hero .s{font-size:12.5px;opacity:.88;margin-top:4px}
+.cso-hero .tag{display:inline-block;background:rgba(201,164,76,.18);border:1px solid #C9A44C;color:#F5E3B0;border-radius:999px;padding:2px 10px;font-size:11px;font-weight:700;margin-right:6px}
+.cso-kg{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:12px;margin:2px 0 14px}
+.cso-k{background:#fff;border:1px solid #E2E8F0;border-radius:14px;padding:14px 16px;box-shadow:0 2px 10px rgba(15,23,42,.06);border-top:4px solid var(--c,#102B59)}
+.cso-k .l{font-size:11px;font-weight:800;color:#64748B;text-transform:uppercase;letter-spacing:.5px}
+.cso-k .v{font-size:23px;font-weight:800;color:#0F172A;margin-top:5px;line-height:1.15;font-variant-numeric:tabular-nums}
+.cso-k .s{font-size:12px;color:#64748B;margin-top:5px;line-height:1.35}
+.cso-k.teal{--c:#0F766E}.cso-k.navy{--c:#102B59}.cso-k.gold{--c:#C9A44C}.cso-k.green{--c:#16A34A}.cso-k.red{--c:#DC2626}.cso-k.slate{--c:#64748B}
+.cso-est{display:inline-block;background:#FEF3C7;color:#92400E;border:1px solid #FCD34D;border-radius:6px;padding:0 6px;font-size:10px;font-weight:800;letter-spacing:.4px;margin-left:4px}
+.cso-up{color:#15803D;font-weight:700}.cso-dn{color:#B91C1C;font-weight:700}.cso-flat{color:#64748B;font-weight:700}
+.cso-pill{display:inline-block;border-radius:999px;padding:2px 10px;font-size:11.5px;font-weight:800}
+.cso-pill.sav{background:#DCFCE7;color:#166534}.cso-pill.add{background:#FEE2E2;color:#991B1B}.cso-pill.nil{background:#E2E8F0;color:#475569}
+.cso-box{border-radius:12px;padding:11px 15px;margin:8px 0;font-size:13.5px;border:1px solid}
+.cso-box.info{background:#EFF6FF;border-color:#BFDBFE;color:#1E3A8A}.cso-box.warn{background:#FFFBEB;border-color:#FDE68A;color:#78350F}
+.cso-box.bad{background:#FEF2F2;border-color:#FECACA;color:#7F1D1D}.cso-box.good{background:#F0FDF4;border-color:#BBF7D0;color:#14532D}
+.cso-tbl{width:100%;border-collapse:collapse;font-size:13px;background:#fff;border:1px solid #E2E8F0;border-radius:12px;overflow:hidden;margin:4px 0 10px}
+.cso-tbl th{background:#102B59;color:#fff;text-align:left;padding:9px 12px;font-size:12px;letter-spacing:.3px;white-space:nowrap}
+.cso-tbl th.n,.cso-tbl td.n{text-align:right;font-variant-numeric:tabular-nums}
+.cso-tbl td{padding:8px 12px;border-top:1px solid #EEF2F6;color:#1E293B;vertical-align:top}
+.cso-tbl tr:nth-child(even) td{background:#F8FAFC}
+.cso-tbl tr.tot td{background:#E8EEF7;font-weight:800;border-top:2px solid #102B59}
+.cso-tbl td.neg{color:#B91C1C;font-weight:700}.cso-tbl td.pos{color:#166534;font-weight:700}
+.cso-wrap{overflow-x:auto}
+.cso-sec{font-size:15px;font-weight:800;color:#102B59;margin:14px 0 4px;padding-left:10px;border-left:4px solid #C9A44C}
+.cso-prev{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:6px 0 10px}
+.cso-prev>div{background:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;padding:9px 13px}
+.cso-prev .l{font-size:10.5px;font-weight:800;color:#64748B;text-transform:uppercase;letter-spacing:.5px}
+.cso-prev .v{font-size:17px;font-weight:800;color:#0F172A;margin-top:2px}
+.cso-bar{height:14px;border-radius:999px;background:#E2E8F0;overflow:hidden;margin:8px 0 4px}.cso-bar i{display:block;height:100%;background:linear-gradient(90deg,#0F766E,#14B8A6)}
+.cso-sum{background:#fff;border:1px solid #E2E8F0;border-radius:14px;padding:16px 20px;box-shadow:0 2px 10px rgba(15,23,42,.06)}
+.cso-sum li{margin:5px 0;color:#1E293B;font-size:14px;line-height:1.5}
+</style>"""
+
+
+def _cso_kpi(label, value, sub="", tone="navy", est=False):
+    tag = "<span class='cso-est'>ESTIMATED</span>" if est else ""
+    return (f"<div class='cso-k {tone}'><div class='l'>{_cso_esc(label)}{tag}</div><div class='v'>{value}</div>"
+            f"<div class='s'>{sub}</div></div>")
+
+
+def _cso_kgrid(cards):
+    st.markdown("<div class='cso-kg'>" + "".join(cards) + "</div>", unsafe_allow_html=True)
+
+
+def _cso_box(kind, text):
+    st.markdown(f"<div class='cso-box {kind}'>{text}</div>", unsafe_allow_html=True)
+
+
+def _cso_sec_title(text):
+    st.markdown(f"<div class='cso-sec'>{_cso_esc(text)}</div>", unsafe_allow_html=True)
+
+
+def _cso_pill(status):
+    cls = {"Saving": "sav", "Additional Cost": "add"}.get(status, "nil")
+    return f"<span class='cso-pill {cls}'>{_cso_esc(status)}</span>"
+
+
+def _cso_delta_html(cur, prev):
+    if prev <= 0 and cur <= 0:
+        return "<span class='cso-flat'>No saving yesterday either</span>"
+    if prev <= 0:
+        return f"<span class='cso-up'>▲ {_cso_bdt(cur)} vs yesterday (BDT 0)</span>"
+    p = (cur - prev) / prev * 100
+    if abs(p) < 0.5:
+        return "<span class='cso-flat'>■ Same as yesterday</span>"
+    return (f"<span class='cso-up'>▲ {abs(p):.0f}% vs yesterday</span>" if p > 0 else f"<span class='cso-dn'>▼ {abs(p):.0f}% vs yesterday</span>")
+
+
+def _cso_html_table(cols, rows, total=None, empty="No data to show."):
+    """cols: [(header, key, kind)] kind: t text | n0 whole number | n2 two decimals | net signed (red when negative) | pill status."""
+    if not rows:
+        return f"<div class='cso-box info'>{_cso_esc(empty)}</div>"
+
+    def cell(kind, v):
+        if kind == "pill":
+            return f"<td>{_cso_pill(v)}</td>"
+        if kind in ("n0", "n2", "net"):
+            try:
+                f = float(v or 0)
+            except (TypeError, ValueError):
+                f = 0.0
+            txt = f"{f:,.0f}" if kind in ("n0", "net") else f"{f:,.2f}"
+            cls = ("neg" if f < 0 else ("pos" if f > 0 else "")) if kind == "net" else ""
+            return f"<td class='n {cls}'>{txt}</td>"
+        return f"<td>{_cso_esc(v)}</td>"
+    head = "".join(f"<th class='{'n' if k in ('n0', 'n2', 'net') else ''}'>{_cso_esc(h)}</th>" for h, _k, k in cols)
+    body = "".join("<tr>" + "".join(cell(k, r.get(key)) for _h, key, k in cols) + "</tr>" for r in rows[:400])
+    tot = ""
+    if total:
+        tot = "<tr class='tot'>" + "".join(cell(k, total.get(key, "")) if (k in ("n0", "n2", "net") and key in total) else f"<td>{_cso_esc(total.get(key, ''))}</td>"
+                                           for _h, key, k in cols) + "</tr>"
+    more = f"<div class='cso-box info'>Showing the first 400 of {len(rows)} rows.</div>" if len(rows) > 400 else ""
+    return f"<div class='cso-wrap'><table class='cso-tbl'><tr>{head}</tr>{body}{tot}</table></div>{more}"
+
+
+def _cso_rows(df):
+    """DataFrame -> list of plain dicts (dates as dd-Mon-yyyy)."""
+    out = []
+    for r in df.to_dict("records"):
+        if "entry_date" in r:
+            r["entry_date"] = _cso_dmy(r["entry_date"])
+        if "date" in r:
+            r["date"] = _cso_dmy(r["date"])
+        out.append(r)
+    return out
+
+
+# ================================================================ 1. DASHBOARD OVERVIEW
+def _cso_sec_overview(df):
+    today = _cso_today()
+    m = cso_metrics(df, today)
+    fc = m["fc"]
+    if df.empty:
+        _cso_box("info", "No chemical saving records yet. Open <b>➕ Chemical Saving Entry</b> and add the first record - every card below fills in automatically.")
+    sub_today = _cso_delta_html(m["today_amt"], m["yest_amt"])
+    if m["today_extra"] > 0:
+        sub_today += f"<br><span class='cso-dn'>Additional cost today: {_cso_bdt(m['today_extra'])}</span>"
+    sub_mtd = f"{fc['mtd_records']} record(s) on {fc['entry_days']} day(s)"
+    if fc["mtd_extra"] > 0:
+        sub_mtd += f"<br><span class='cso-dn'>Additional cost {_cso_bdt(fc['mtd_extra'])}</span> · Net {_cso_bdt(fc['mtd_net'])}"
+    _cso_kgrid([
+        _cso_kpi("Today's Chemical Saving", _cso_bdt(m["today_amt"]), sub_today, "teal"),
+        _cso_kpi("Month-to-Date Total Saving", _cso_bdt(fc["mtd_amt"]), sub_mtd, "green"),
+        _cso_kpi("Total Chemical Saving", _cso_kg(m["total_qty"]), f"This month: {_cso_kg(fc['mtd_qty'])}<br>All saved records", "navy"),
+        _cso_kpi("Total Chemical Modification Records", f"{m['records']:,}", f"This month: {fc['mtd_records']:,}<br>All saved records", "slate"),
+        _cso_kpi("Average Daily Saving", _cso_bdt(fc["avg_amt"]), f"MTD saving ÷ {fc['days_elapsed']} day(s) elapsed", "teal"),
+        _cso_kpi("Projected Month-End Saving", _cso_bdt(fc["proj_amt"]), f"Average × {fc['days_in_month']} days in {today:%B}", "gold", est=True),
+        _cso_kpi("Next 7 Days Potential Saving", _cso_bdt(fc["next7_amt"]), "Average daily saving × 7", "gold", est=True),
+    ])
+    if m["total_extra"] > 0:
+        _cso_box("warn", f"⚠ Records with <b>additional cost</b> are NOT counted as savings. Total additional cost recorded so far: <b>{_cso_bdt(m['total_extra'])}</b> "
+                         f"(net result of all records: <b>{_cso_bdt(m['total_amt'] - m['total_extra'])}</b>).")
+    c1, c2 = st.columns(2)
+    with c1:
+        _cso_sec_title("Top chemicals this month (by financial saving)")
+        cf = fc["chem"]
+        rows = [{"n": i + 1, "c": r["chemical_name"], "q": r["saving_qty"], "a": r["saving_amt"]} for i, r in cf.head(5).iterrows()]
+        st.markdown(_cso_html_table([("#", "n", "t"), ("Chemical", "c", "t"), ("Saving Qty (KG)", "q", "n2"), ("Saving (BDT)", "a", "n0")], rows,
+                                    empty="No saving recorded this month yet."), unsafe_allow_html=True)
+    with c2:
+        _cso_sec_title("Latest entries")
+        last = df.sort_values(["entry_date", "id"], ascending=False).head(5)
+        rows = [{"d": _cso_dmy(r["entry_date"]), "c": r["chemical_name"], "a": r["net_amt"], "s": r["status"]} for _i, r in last.iterrows()]
+        st.markdown(_cso_html_table([("Date", "d", "t"), ("Chemical", "c", "t"), ("Result (BDT)", "a", "net"), ("Status", "s", "pill")], rows,
+                                    empty="No entries yet."), unsafe_allow_html=True)
+
+
+# ================================================================ 2. CHEMICAL SAVING ENTRY (add / edit / delete / audit)
+def _cso_preview_html(calc, orig_qty, mod_qty):
+    st_ = calc["status"]
+    if st_ == "Saving":
+        res = f"<span class='cso-up'>Saving {_cso_bdt(calc['cost_diff'], 2)}</span>"
+    elif st_ == "Additional Cost":
+        res = f"<span class='cso-dn'>ADDITIONAL COST {_cso_bdt(abs(calc['cost_diff']), 2)} (not a saving)</span>"
+    else:
+        res = "<span class='cso-flat'>No change in cost</span>"
+    qd = calc["qty_diff"]
+    qtxt = (f"<span class='cso-up'>{_cso_kg(qd)} saved</span>" if qd > 0 else
+            (f"<span class='cso-dn'>{_cso_kg(abs(qd))} MORE consumed</span>" if qd < 0 else "<span class='cso-flat'>No change</span>"))
+    return ("<div class='cso-prev'>"
+            f"<div><div class='l'>Chemical Saving Quantity</div><div class='v'>{qtxt}</div></div>"
+            f"<div><div class='l'>Original Chemical Cost</div><div class='v'>{_cso_bdt(calc['orig_cost'], 2)}</div></div>"
+            f"<div><div class='l'>Modified Chemical Cost</div><div class='v'>{_cso_bdt(calc['mod_cost'], 2)}</div></div>"
+            f"<div><div class='l'>Actual Financial Result</div><div class='v'>{res}</div></div></div>")
+
+
+def _cso_chem_picker(label, key, current=None, allow_new=True):
+    """Searchable dropdown of saved chemicals (type to search) + 'add a new chemical'. Returns the chosen / typed name ('' = none)."""
+    names = _cso_chem_names()
+    opts = [CSO_SELECT_PH] + ([CSO_NEW_CHEM] if allow_new else []) + names
+    idx = opts.index(current) if current in opts else 0
+    pick = st.selectbox(label, opts, index=idx, key=f"{key}_sel", help="Click and type to search the chemicals already saved.")
+    if pick == CSO_NEW_CHEM:
+        return _cso_clean_name(st.text_input("New chemical name", key=f"{key}_new", max_chars=80, placeholder="Type the new chemical name"))
+    return "" if pick == CSO_SELECT_PH else pick
+
+
+def _cso_num(label, key, value, mx, step, fmt="%.2f"):
+    return st.number_input(label, min_value=0.0, max_value=float(mx), value=float(value), step=step, format=fmt, key=key)
+
+
+@_frag
+def _cso_entry_form():
+    if not _cso_can("add"):
+        _cso_box("warn", "🔒 You can view this page but you do not have permission to add records.")
+        return
+    ver = st.session_state.get("cso_form_ver", 0)
+    k = lambda n: f"cso_f{ver}_{n}"
+    today = _cso_today()
+    user, label = _cso_actor()
+    _cso_sec_title("New chemical modification record")
+    c = st.columns([1.1, 1.1, 1.6])
+    if _cso_single():
+        unit = FAC
+        c[0].text_input("Unit", value=FAC, disabled=True, key=k("unit_fixed"))
+    else:
+        unit = c[0].selectbox("Unit", ["— Select unit —"] + list(FACTORIES), key=k("unit"))
+        unit = unit if unit in FACTORIES else None
+    edate = c[1].date_input("Entry Date", value=today, max_value=today, min_value=CSO_MIN_DATE, key=k("date"), format="DD/MM/YYYY")
+    with c[2]:
+        chem = _cso_chem_picker("Chemical Name", k("chem"))
+    r1 = st.columns(2)
+    oq = r1[0].number_input("Original Chemical Consumption (KG)", min_value=0.0, max_value=CSO_MAX_QTY, value=0.0, step=0.5, format="%.2f", key=k("oq"))
+    mq = r1[1].number_input("Modified Chemical Consumption (KG)", min_value=0.0, max_value=CSO_MAX_QTY, value=0.0, step=0.5, format="%.2f", key=k("mq"))
+    r2 = st.columns(2)
+    orr = r2[0].number_input("Original Cost Per KG (BDT)", min_value=0.0, max_value=CSO_MAX_RATE, value=0.0, step=1.0, format="%.2f", key=k("or"))
+    mr = r2[1].number_input("Modified Cost Per KG (BDT)", min_value=0.0, max_value=CSO_MAX_RATE, value=0.0, step=1.0, format="%.2f", key=k("mr"))
+    r3 = st.columns([1, 1])
+    pcs = r3[0].number_input("Production Quantity (PCS)", min_value=0, max_value=CSO_MAX_PCS, value=0, step=100, key=k("pcs"))
+    r3[1].text_input("Entered By", value=label, disabled=True, key=k("by"), help="Filled automatically from your login.")
+    rem = st.text_area("Modification Description / Remarks (required)", max_chars=CSO_REMARK_MAX, height=90, key=k("rem"),
+                       placeholder="What was changed in the recipe / process, and why it saves chemical or cost.")
+    st.caption("Saving quantity, costs and saving amount are calculated for you - nothing to calculate by hand.")
+    calc = cso_calc(oq, mq, orr, mr)
+    if oq > 0 and orr > 0:
+        st.markdown(_cso_preview_html(calc, oq, mq), unsafe_allow_html=True)
+        if calc["status"] == "Additional Cost":
+            _cso_box("bad", "The modified cost is HIGHER than the original cost. This record will be saved as <b>additional cost</b>, not as a saving.")
+    if st.button("💾 Save Chemical Saving Record", type="primary", key=k("save")):
+        p = {"unit": unit, "date": edate, "chemical": chem, "orig_qty": oq, "mod_qty": mq, "orig_rate": orr, "mod_rate": mr, "pcs": pcs, "remarks": rem}
+        if not unit:
+            st.error("Please select the unit.")
+            return
+        ok, res = cso_save_new(p)
+        if ok:
+            st.session_state["cso_form_ver"] = ver + 1
+            done(f"✅ Saved {res['uid']} · {res['chemical']} · "
+                 + (f"saving {_cso_bdt(calc['cost_diff'], 2)}" if calc["status"] == "Saving" else
+                    (f"ADDITIONAL COST {_cso_bdt(abs(calc['cost_diff']), 2)}" if calc["status"] == "Additional Cost" else "no cost change")))
+        else:
+            for e in res:
+                st.error(e)
+
+
+@_frag
+def _cso_chem_admin():
+    if not _cso_can("add"):
+        return
+    with st.expander("➕ Add a chemical name to the list (optional)"):
+        c = st.columns([3, 1])
+        nm = c[0].text_input("Chemical name", key="cso_newchem_only", max_chars=80, label_visibility="collapsed", placeholder="Chemical name")
+        if c[1].button("Add name", key="cso_newchem_btn"):
+            ok, res = cso_add_chemical(nm)
+            if ok:
+                st.success("Chemical name added. It now appears in the Chemical Name dropdown.")
+            else:
+                for e in res:
+                    st.error(e)
+        st.caption("You can also simply choose “➕ Add a new chemical…” inside the entry form - the name is saved with the first record.")
+
+
+def _cso_rec_label(r):
+    sign = "saving" if r["cost_diff"] > 0 else ("additional cost" if r["cost_diff"] < 0 else "no change")
+    return f"{r['record_uid']} · {_cso_dmy(r['entry_date'])} · {r['chemical_name']} · {sign} {abs(r['cost_diff']):,.0f}"
+
+
+def _cso_edit_delete(df):
+    if not (_cso_can("edit") or _cso_can("delete")):
+        _cso_box("warn", "🔒 Only Store Manager / Executive can edit or delete saved records. Past saving records cannot be changed from your account.")
+        return
+    if df.empty:
+        _cso_box("info", "No records to edit yet.")
+        return
+    today = _cso_today()
+    m1, _m2 = _cso_month_bounds(today)
+    c = st.columns([1.3, 1.3, 2])
+    rng = c[0].date_input("Find records from - to", value=(m1, today), max_value=today, key="cso_ed_rng", format="DD/MM/YYYY")
+    d1, d2 = (rng[0], rng[1]) if isinstance(rng, (list, tuple)) and len(rng) == 2 else (m1, today)
+    names = ["All chemicals"] + sorted(df["chemical_name"].unique(), key=str.lower)
+    chem = c[1].selectbox("Chemical", names, key="cso_ed_chem")
+    sub = _cso_clip(df, d1, d2)
+    if chem != "All chemicals":
+        sub = sub[sub["chemical_name"] == chem]
+    sub = sub.sort_values(["entry_date", "id"], ascending=False).head(500)
+    if sub.empty:
+        _cso_box("info", "No records found for this date range / chemical.")
+        return
+    recs = {int(r["id"]): r for r in sub.to_dict("records")}
+    rid = c[2].selectbox("Select the record", list(recs.keys()), format_func=lambda i: _cso_rec_label(recs[i]), key="cso_ed_rec")
+    r = recs[rid]
+    st.markdown(_cso_html_table([("Date", "d", "t"), ("Chemical", "c", "t"), ("Original KG", "oq", "n2"), ("Modified KG", "mq", "n2"), ("Original Rate", "orr", "n2"),
+                                 ("Modified Rate", "mr", "n2"), ("Result (BDT)", "res", "net"), ("Status", "st", "pill")],
+                                [{"d": _cso_dmy(r["entry_date"]), "c": r["chemical_name"], "oq": r["orig_qty"], "mq": r["mod_qty"], "orr": r["orig_rate"],
+                                  "mr": r["mod_rate"], "res": r["cost_diff"], "st": r["status"]}]), unsafe_allow_html=True)
+    st.caption(f"Record {r['record_uid']} · Unit: {r['factory_name']} · Entered by {r['entered_by']} on {r['created_at']}"
+               + (f" · Last changed by {r['updated_by']} on {r['updated_at']}" if r["updated_at"] != r["created_at"] else ""))
+    if _cso_can("edit"):
+        _cso_edit_form(r)
+    else:
+        _cso_box("warn", "🔒 You do not have permission to edit records.")
+    if _cso_can("delete"):
+        _cso_delete_form(r)
+
+
+@_frag
+def _cso_edit_form(r):
+    rid = int(r["id"])
+    k = lambda n: f"cso_e{rid}_{re.sub(r'[^0-9]', '', str(r['updated_at']))}_{n}"
+    today = _cso_today()
+    with st.expander("✏️ Edit this record", expanded=False):
+        c = st.columns([1, 1.6])
+        edate = c[0].date_input("Entry Date", value=r["entry_date"].date(), max_value=today, min_value=CSO_MIN_DATE, key=k("date"), format="DD/MM/YYYY")
+        with c[1]:
+            chem = _cso_chem_picker("Chemical Name", k("chem"), current=r["chemical_name"])
+        r1 = st.columns(2)
+        oq = r1[0].number_input("Original Chemical Consumption (KG)", min_value=0.0, max_value=CSO_MAX_QTY, value=float(r["orig_qty"]), step=0.5, format="%.2f", key=k("oq"))
+        mq = r1[1].number_input("Modified Chemical Consumption (KG)", min_value=0.0, max_value=CSO_MAX_QTY, value=float(r["mod_qty"]), step=0.5, format="%.2f", key=k("mq"))
+        r2 = st.columns(2)
+        orr = r2[0].number_input("Original Cost Per KG (BDT)", min_value=0.0, max_value=CSO_MAX_RATE, value=float(r["orig_rate"]), step=1.0, format="%.2f", key=k("or"))
+        mr = r2[1].number_input("Modified Cost Per KG (BDT)", min_value=0.0, max_value=CSO_MAX_RATE, value=float(r["mod_rate"]), step=1.0, format="%.2f", key=k("mr"))
+        pcs = st.number_input("Production Quantity (PCS)", min_value=0, max_value=CSO_MAX_PCS, value=int(r["prod_pcs"]), step=100, key=k("pcs"))
+        rem = st.text_area("Modification Description / Remarks", value=str(r["remarks"] or ""), max_chars=CSO_REMARK_MAX, height=80, key=k("rem"))
+        calc = cso_calc(oq, mq, orr, mr)
+        if oq > 0 and orr > 0:
+            st.markdown(_cso_preview_html(calc, oq, mq), unsafe_allow_html=True)
+        reason = st.text_input("Reason for this change (required - kept in the audit history)", key=k("why"), max_chars=200)
+        if st.button("💾 Save changes", type="primary", key=k("save")):
+            ok, res = cso_save_edit(rid, {"unit": r["factory_name"], "date": edate, "chemical": chem, "orig_qty": oq, "mod_qty": mq, "orig_rate": orr,
+                                          "mod_rate": mr, "pcs": pcs, "remarks": rem}, reason)
+            if ok:
+                done(f"✅ Record {r['record_uid']} updated (change saved in the audit history).")
+            else:
+                for e in res:
+                    st.error(e)
+
+
+@_frag
+def _cso_delete_form(r):
+    rid = int(r["id"])
+    with st.expander("🗑 Delete this record", expanded=False):
+        st.markdown(f"<div class='cso-box bad'>You are about to delete <b>{_cso_esc(r['record_uid'])}</b> "
+                    f"({_cso_esc(r['chemical_name'])}, {_cso_dmy(r['entry_date'])}). A full copy stays in the Audit History, but the record will no longer "
+                    f"count in any report or total.</div>", unsafe_allow_html=True)
+        reason = st.text_input("Reason for deleting (required)", key=f"cso_del_why_{rid}", max_chars=200)
+        sure = st.checkbox(f"Yes, I confirm - permanently delete record {r['record_uid']}", key=f"cso_del_ok_{rid}")
+        if st.button("🗑 Delete record", type="secondary", key=f"cso_del_btn_{rid}", disabled=not sure):
+            ok, res = cso_delete(rid, reason)
+            if ok:
+                done(f"🗑 Record {r['record_uid']} deleted (a copy is kept in the audit history).")
+            else:
+                for e in res:
+                    st.error(e)
+
+
+_CSO_FIELD_LABEL = {"factory_name": "Unit", "entry_date": "Date", "chemical_name": "Chemical", "orig_qty": "Original KG", "mod_qty": "Modified KG",
+                    "orig_rate": "Original rate", "mod_rate": "Modified rate", "qty_diff": "Saving KG", "orig_cost": "Original cost", "mod_cost": "Modified cost",
+                    "cost_diff": "Saving amount", "prod_pcs": "Production PCS", "remarks": "Remarks", "entered_by": "Entered by"}
+
+
+def _cso_audit_summary(action, old_json, new_json):
+    try:
+        o = _cso_json.loads(old_json) if old_json else {}
+        n = _cso_json.loads(new_json) if new_json else {}
+    except Exception:
+        return ""
+    if action == "ADD":
+        return f"{n.get('chemical_name', '')} · {n.get('entry_date', '')} · result {float(n.get('cost_diff') or 0):,.2f} BDT"
+    if action == "DELETE":
+        return f"Deleted: {o.get('chemical_name', '')} · {o.get('entry_date', '')} · result {float(o.get('cost_diff') or 0):,.2f} BDT"
+    if action == "EDIT":
+        ch = [f"{_CSO_FIELD_LABEL.get(f, f)}: {o.get(f)} → {n.get(f)}" for f in _CSO_AUDIT_FIELDS if o.get(f) != n.get(f)]
+        return "; ".join(ch) or "No field changed"
+    if action == "CHEMICAL_ADD":
+        return f"Chemical name added: {n.get('chemical_name', '')}"
+    return ""
+
+
+def _cso_audit_view():
+    rows = q_c("SELECT id, record_id, record_uid, action, old_json, new_json, reason, done_by, done_role, done_at FROM cso_audit ORDER BY id DESC LIMIT 500")
+    if not rows:
+        _cso_box("info", "No history yet. Every add, edit and delete of a chemical saving record is listed here.")
+        return
+    acts = st.multiselect("Show", ["ADD", "EDIT", "DELETE", "CHEMICAL_ADD"], default=["ADD", "EDIT", "DELETE", "CHEMICAL_ADD"], key="cso_aud_f")
+    out = [{"When": r["done_at"], "By": r["done_by"], "Role": r["done_role"], "Action": r["action"], "Record": r["record_uid"] or "-",
+            "What changed": _cso_audit_summary(r["action"], r["old_json"], r["new_json"]), "Reason": r["reason"] or ""} for r in rows if r["action"] in acts]
+    st.dataframe(pd.DataFrame(out), hide_index=True, use_container_width=True, height=min(80 + 35 * len(out), 560))
+    st.caption("Latest 500 actions. Records are never changed silently: old and new values are kept for every edit and delete.")
+
+
+def _cso_sec_entry(df):
+    t = lazy_tab_select(["➕ New Entry", "✏️ Edit / Delete", "🕘 Audit History"], "lz_cso_e")
+    if t == 0:
+        _cso_entry_form()
+        _cso_chem_admin()
+    elif t == 1:
+        _cso_edit_delete(df)
+    else:
+        _cso_audit_view()
+
+
+# ================================================================ 3. DATE-WISE SAVING REPORT
+def _cso_chem_filter(df, key):
+    opts = sorted(df["chemical_name"].unique(), key=str.lower) if len(df) else []
+    return st.multiselect("🧪 Chemical filter (type to search; empty = all)", opts, key=key)
+
+
+def _cso_record_table(sub, show_unit):
+    """The spec table (Date | Chemical | Original | Modified | Saving Qty | Saving Amount) + the supporting columns."""
+    t = pd.DataFrame({"Date": sub["entry_date"].dt.date, "Unit": sub["factory_name"], "Chemical Name": sub["chemical_name"],
+                      "Original Qty (KG)": sub["orig_qty"], "Modified Qty (KG)": sub["mod_qty"], "Saving Qty (KG)": sub["saving_qty"],
+                      "Saving Amount (BDT)": sub["saving_amt"], "Additional Cost (BDT)": sub["extra_cost"], "Result": sub["status"],
+                      "Production (PCS)": sub["prod_pcs"], "Remarks": sub["remarks"], "Entered By": sub["entered_by"], "Record ID": sub["record_uid"]})
+    if not show_unit:
+        t = t.drop(columns=["Unit"])
+    return t.reset_index(drop=True)
+
+
+def _cso_sec_datewise(df, units):
+    today = _cso_today()
+    m1, _m2 = _cso_month_bounds(today)
+    c = st.columns([1.4, 2.4] + ([1.4] if len(units) > 1 else []))
+    rng = c[0].date_input("📅 Date range", value=(m1, today), max_value=today, key="cso_dw_rng", format="DD/MM/YYYY")
+    d1, d2 = (rng[0], rng[1]) if isinstance(rng, (list, tuple)) and len(rng) == 2 else (m1, today)
+    with c[1]:
+        chems = _cso_chem_filter(df, "cso_dw_chem")
+    base = df
+    if len(units) > 1:
+        us = c[2].multiselect("Unit", units, default=units, key="cso_dw_unit")
+        base = base[base["factory_name"].isin(us or units)]
+    if chems:
+        base = base[base["chemical_name"].isin(chems)]
+    tdy, yst = _cso_clip(base, today, today), _cso_clip(base, today - timedelta(days=1), today - timedelta(days=1))
+    sub = _cso_clip(base, d1, d2)
+    _cso_kgrid([
+        _cso_kpi("Today's Saving", _cso_bdt(_cso_sum(tdy, "saving_amt")), f"{_cso_kg(_cso_sum(tdy, 'saving_qty'))} · {len(tdy)} record(s)", "teal"),
+        _cso_kpi("Yesterday's Saving", _cso_bdt(_cso_sum(yst, "saving_amt")), f"{_cso_kg(_cso_sum(yst, 'saving_qty'))} · {len(yst)} record(s)", "navy"),
+        _cso_kpi("Total Quantity Saved", _cso_kg(_cso_sum(sub, "saving_qty")), f"{_cso_dmy(d1)} to {_cso_dmy(d2)}", "green"),
+        _cso_kpi("Total Financial Saving", _cso_bdt(_cso_sum(sub, "saving_amt")), (f"<span class='cso-dn'>Additional cost {_cso_bdt(_cso_sum(sub, 'extra_cost'))}</span> · "
+                                                                              f"Net {_cso_bdt(_cso_sum(sub, 'net_amt'))}") if _cso_sum(sub, "extra_cost") > 0 else "No additional cost", "green"),
+    ])
+    t = lazy_tab_select(["📆 Daily saving history", "🧾 Record details", "🗓 Monthly summary"], "lz_cso_dw")
+    if sub.empty:
+        _cso_box("info", "No records for this date range / filter.")
+        return
+    if t == 0:
+        dly = _cso_daily_frame(sub, d1, d2)
+        dly = dly[dly["records"] > 0].sort_values("date", ascending=False)
+        rows = [{"d": _cso_dmy(r["date"]), "w": r["date"].strftime("%a"), "n": r["records"], "q": r["saving_qty"], "a": r["saving_amt"], "x": r["extra_cost"], "net": r["net_amt"]}
+                for _i, r in dly.iterrows()]
+        tot = {"d": "TOTAL", "n": int(dly["records"].sum()), "q": float(dly["saving_qty"].sum()), "a": float(dly["saving_amt"].sum()),
+               "x": float(dly["extra_cost"].sum()), "net": float(dly["net_amt"].sum())}
+        st.markdown(_cso_html_table([("Date", "d", "t"), ("Day", "w", "t"), ("Records", "n", "n0"), ("Saving Qty (KG)", "q", "n2"), ("Saving Amount (BDT)", "a", "n0"),
+                                     ("Additional Cost (BDT)", "x", "n0"), ("Net (BDT)", "net", "net")], rows, total=tot), unsafe_allow_html=True)
+        st.caption("Each row = money saved on that date, added up over all chemicals. Days without any record are not listed.")
+    elif t == 1:
+        tbl = _cso_record_table(sub.sort_values(["entry_date", "id"], ascending=False), len(units) > 1)
+        st.dataframe(tbl, hide_index=True, use_container_width=True, height=min(90 + 35 * len(tbl), 620),
+                     column_config={"Date": st.column_config.DateColumn("Date", format="DD-MMM-YYYY"),
+                                    "Original Qty (KG)": st.column_config.NumberColumn(format="%.2f"), "Modified Qty (KG)": st.column_config.NumberColumn(format="%.2f"),
+                                    "Saving Qty (KG)": st.column_config.NumberColumn(format="%.2f"), "Saving Amount (BDT)": st.column_config.NumberColumn(format="%.2f"),
+                                    "Additional Cost (BDT)": st.column_config.NumberColumn(format="%.2f"), "Production (PCS)": st.column_config.NumberColumn(format="%d")})
+        st.caption(f"{len(tbl):,} record(s) · Total saving quantity {_cso_kg(_cso_sum(sub, 'saving_qty'))} · Total saving {_cso_bdt(_cso_sum(sub, 'saving_amt'), 2)}"
+                   f" · Additional cost {_cso_bdt(_cso_sum(sub, 'extra_cost'), 2)}")
+    else:
+        mf = _cso_monthly_frame(sub)
+        rows = [{"m": r["label"], "n": r["records"], "q": r["saving_qty"], "a": r["saving_amt"], "x": r["extra_cost"], "net": r["net_amt"]} for _i, r in mf.iterrows()]
+        tot = {"m": "TOTAL", "n": int(mf["records"].sum()), "q": float(mf["saving_qty"].sum()), "a": float(mf["saving_amt"].sum()),
+               "x": float(mf["extra_cost"].sum()), "net": float(mf["net_amt"].sum())}
+        st.markdown(_cso_html_table([("Month", "m", "t"), ("Records", "n", "n0"), ("Saving Qty (KG)", "q", "n2"), ("Saving Amount (BDT)", "a", "n0"),
+                                     ("Additional Cost (BDT)", "x", "n0"), ("Net (BDT)", "net", "net")], rows, total=tot), unsafe_allow_html=True)
+
+
+# ================================================================ 4. CHEMICAL-WISE ANALYSIS
+def _cso_sec_chemwise(df):
+    d1, d2, label = _cso_period_pick("cso_cw", "All time")
+    sub = _cso_clip(df, d1, d2)
+    cf = _cso_chem_frame(sub)
+    if cf.empty:
+        _cso_box("info", "No records in this period.")
+        return
+    total_amt = max(float(cf["saving_amt"].sum()), 1e-9)
+    rows = [{"c": r["chemical_name"], "n": r["records"], "q": r["saving_qty"], "a": r["saving_amt"], "x": r["extra_cost"], "net": r["net_amt"],
+             "sh": f"{r['saving_amt'] / total_amt * 100:.1f}%"} for _i, r in cf.iterrows()]
+    tot = {"c": "TOTAL", "n": int(cf["records"].sum()), "q": float(cf["saving_qty"].sum()), "a": float(cf["saving_amt"].sum()),
+           "x": float(cf["extra_cost"].sum()), "net": float(cf["net_amt"].sum()), "sh": "100%"}
+    st.markdown(_cso_html_table([("Chemical Name", "c", "t"), ("Records", "n", "n0"), ("Total Saving Qty (KG)", "q", "n2"), ("Total Saving Amount (BDT)", "a", "n0"),
+                                 ("Additional Cost (BDT)", "x", "n0"), ("Net (BDT)", "net", "net"), ("Share of saving", "sh", "t")], rows, total=tot), unsafe_allow_html=True)
+    _cso_sec_title("Look into one chemical")
+    pick = st.selectbox("Chemical (type to search)", list(cf["chemical_name"]), key="cso_cw_pick")
+    one = sub[sub["chemical_name"] == pick]
+    _cso_kgrid([
+        _cso_kpi("Total Modified Quantity", _cso_kg(_cso_sum(one, "mod_qty")), f"Original: {_cso_kg(_cso_sum(one, 'orig_qty'))}", "navy"),
+        _cso_kpi("Total Quantity Saved", _cso_kg(_cso_sum(one, "saving_qty")), f"{len(one)} modification record(s)", "green"),
+        _cso_kpi("Total Financial Saving", _cso_bdt(_cso_sum(one, "saving_amt")),
+                 (f"<span class='cso-dn'>Additional cost {_cso_bdt(_cso_sum(one, 'extra_cost'))}</span>" if _cso_sum(one, "extra_cost") > 0 else "No additional cost"), "teal"),
+    ])
+    s1 = d1 or one["entry_date"].min().date()
+    s2 = d2 or one["entry_date"].max().date()
+    c = st.columns(2)
+    with c[0]:
+        st.markdown("**Daily saving trend**")
+        ch = _cso_chart_daily(_cso_daily_frame(one, s1, s2), height=240)
+        if ch is not None:
+            st.altair_chart(ch, use_container_width=True)
+    with c[1]:
+        st.markdown("**Monthly saving trend**")
+        ch = _cso_chart_monthly(_cso_monthly_frame(one), height=240)
+        if ch is not None:
+            st.altair_chart(ch, use_container_width=True)
+    st.markdown("**All modification records of this chemical**")
+    tbl = _cso_record_table(one.sort_values(["entry_date", "id"], ascending=False), len(df["factory_name"].unique()) > 1)
+    st.dataframe(tbl, hide_index=True, use_container_width=True, height=min(90 + 35 * len(tbl), 480),
+                 column_config={"Date": st.column_config.DateColumn("Date", format="DD-MMM-YYYY"),
+                                "Original Qty (KG)": st.column_config.NumberColumn(format="%.2f"), "Modified Qty (KG)": st.column_config.NumberColumn(format="%.2f"),
+                                "Saving Qty (KG)": st.column_config.NumberColumn(format="%.2f"), "Saving Amount (BDT)": st.column_config.NumberColumn(format="%.2f"),
+                                "Additional Cost (BDT)": st.column_config.NumberColumn(format="%.2f"), "Production (PCS)": st.column_config.NumberColumn(format="%d")})
+
+
+# ================================================================ CHARTS (Altair - same library the app already uses)
+_CSO_NAVY, _CSO_TEAL, _CSO_GOLD, _CSO_RED, _CSO_GREEN = "#102B59", "#0F766E", "#C9A44C", "#DC2626", "#16A34A"
+
+
+def _cso_chart_daily(d, height=300, projected=None):
+    """Chart 1: daily saving (BDT). Additional cost days go below zero in red. `projected` = optional frame of ESTIMATED future days."""
+    import altair as alt
+    if d is None or d.empty or (float(d["saving_amt"].sum()) == 0 and float(d["extra_cost"].sum()) == 0 and projected is None):
+        st.caption("No saving recorded in this period yet.")
+        return None
+    d = d.copy()
+    d["neg"] = -d["extra_cost"]
+    d["ma7"] = d["saving_amt"].rolling(7, min_periods=1).mean()
+    tip = [alt.Tooltip("date:T", title="Date", format="%d-%b-%Y"), alt.Tooltip("saving_amt:Q", title="Saving (BDT)", format=",.0f"),
+           alt.Tooltip("extra_cost:Q", title="Additional cost (BDT)", format=",.0f"), alt.Tooltip("saving_qty:Q", title="Saving (KG)", format=",.2f")]
+    x = alt.X("date:T", title=None, axis=alt.Axis(format="%d %b", labelAngle=-40))
+    layers = [alt.Chart(d).mark_bar(color=_CSO_TEAL, cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
+        x=x, y=alt.Y("saving_amt:Q", title="Saving Amount (BDT)", axis=alt.Axis(format=",.0f")), tooltip=tip)]
+    if float(d["extra_cost"].sum()) > 0:
+        layers.append(alt.Chart(d).mark_bar(color=_CSO_RED, cornerRadiusBottomLeft=3, cornerRadiusBottomRight=3).encode(
+            x=x, y=alt.Y("neg:Q"), tooltip=tip))
+    if len(d) >= 7:
+        layers.append(alt.Chart(d).mark_line(color=_CSO_GOLD, strokeWidth=2.2).encode(
+            x=x, y="ma7:Q", tooltip=[alt.Tooltip("date:T", title="Date", format="%d-%b-%Y"), alt.Tooltip("ma7:Q", title="7-day average (BDT)", format=",.0f")]))
+    if projected is not None and len(projected):
+        p = projected.copy()
+        layers.append(alt.Chart(p).mark_bar(color=_CSO_GOLD, opacity=0.55, cornerRadiusTopLeft=3, cornerRadiusTopRight=3, stroke=_CSO_GOLD, strokeDash=[4, 3]).encode(
+            x=x, y="saving_amt:Q", tooltip=[alt.Tooltip("date:T", title="Date (ESTIMATED)", format="%d-%b-%Y"), alt.Tooltip("saving_amt:Q", title="Projected (BDT)", format=",.0f")]))
+    return alt.layer(*layers).properties(height=height).configure_view(strokeWidth=0)
+
+
+def _cso_chart_chem_amount(cf, height=300, top=12):
+    """Chart 2: saving by chemical - the biggest contributor is highlighted in gold."""
+    import altair as alt
+    cf = cf[cf["saving_amt"] > 0].head(top)
+    if cf.empty:
+        st.caption("No saving recorded in this period yet.")
+        return None
+    mx = float(cf["saving_amt"].max())
+    base = alt.Chart(cf).encode(y=alt.Y("chemical_name:N", sort="-x", title=None, axis=alt.Axis(labelLimit=230)),
+                                x=alt.X("saving_amt:Q", title="Saving Amount (BDT)", axis=alt.Axis(format=",.0f")))
+    bars = base.mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4).encode(
+        color=alt.condition(alt.datum.saving_amt >= mx, alt.value(_CSO_GOLD), alt.value(_CSO_NAVY)),
+        tooltip=[alt.Tooltip("chemical_name:N", title="Chemical"), alt.Tooltip("saving_amt:Q", title="Saving (BDT)", format=",.0f"),
+                 alt.Tooltip("saving_qty:Q", title="Saving (KG)", format=",.2f")])
+    lab = base.mark_text(align="left", dx=5, color="#334155", fontSize=11).encode(text=alt.Text("saving_amt:Q", format=",.0f"))
+    return (bars + lab).properties(height=max(height, 28 * len(cf) + 40)).configure_view(strokeWidth=0)
+
+
+def _cso_chart_monthly(mf, height=300):
+    """Chart 3: month-wise total saving."""
+    import altair as alt
+    if mf is None or mf.empty or float(mf["saving_amt"].sum()) == 0:
+        st.caption("No saving recorded yet.")
+        return None
+    order = list(mf["label"])
+    base = alt.Chart(mf).encode(x=alt.X("label:N", sort=order, title=None, axis=alt.Axis(labelAngle=-30)),
+                                y=alt.Y("saving_amt:Q", title="Saving Amount (BDT)", axis=alt.Axis(format=",.0f")))
+    bars = base.mark_bar(color=_CSO_NAVY, cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
+        tooltip=[alt.Tooltip("label:N", title="Month"), alt.Tooltip("saving_amt:Q", title="Saving (BDT)", format=",.0f"),
+                 alt.Tooltip("extra_cost:Q", title="Additional cost (BDT)", format=",.0f"), alt.Tooltip("saving_qty:Q", title="Saving (KG)", format=",.2f"),
+                 alt.Tooltip("records:Q", title="Records")])
+    lab = base.mark_text(dy=-7, color="#334155", fontSize=11).encode(text=alt.Text("saving_amt:Q", format=",.0f"))
+    return (bars + lab).properties(height=height).configure_view(strokeWidth=0)
+
+
+def _cso_chart_chem_qty(cf, height=300, top=12):
+    """Chart 4: KG saved by chemical."""
+    import altair as alt
+    cf = cf[cf["saving_qty"] > 0].sort_values("saving_qty", ascending=False).head(top)
+    if cf.empty:
+        st.caption("No saving quantity recorded in this period yet.")
+        return None
+    base = alt.Chart(cf).encode(y=alt.Y("chemical_name:N", sort="-x", title=None, axis=alt.Axis(labelLimit=230)),
+                                x=alt.X("saving_qty:Q", title="Chemical Saved (KG)", axis=alt.Axis(format=",.0f")))
+    bars = base.mark_bar(color=_CSO_TEAL, cornerRadiusTopRight=4, cornerRadiusBottomRight=4).encode(
+        tooltip=[alt.Tooltip("chemical_name:N", title="Chemical"), alt.Tooltip("saving_qty:Q", title="Saving (KG)", format=",.2f"),
+                 alt.Tooltip("saving_amt:Q", title="Saving (BDT)", format=",.0f")])
+    lab = base.mark_text(align="left", dx=5, color="#334155", fontSize=11).encode(text=alt.Text("saving_qty:Q", format=",.1f"))
+    return (bars + lab).properties(height=max(height, 28 * len(cf) + 40)).configure_view(strokeWidth=0)
+
+
+def _cso_sec_charts(df):
+    d1, d2, label = _cso_period_pick("cso_ch", "This month")
+    chems = _cso_chem_filter(df, "cso_ch_chem")
+    base = df[df["chemical_name"].isin(chems)] if chems else df
+    sub = _cso_clip(base, d1, d2)
+    if sub.empty:
+        _cso_box("info", "No records in this period yet - the charts appear as soon as records are saved.")
+        return
+    s1 = d1 or sub["entry_date"].min().date()
+    s2 = d2 or sub["entry_date"].max().date()
+    cf = _cso_chem_frame(sub)
+    c = st.columns(2)
+    with c[0]:
+        _cso_sec_title("Chart 1 · Daily Chemical Saving Trend")
+        ch = _cso_chart_daily(_cso_daily_frame(sub, s1, s2))
+        if ch is not None:
+            st.altair_chart(ch, use_container_width=True)
+            st.caption("Teal = saving per day · Gold line = 7-day average · Red below zero = additional cost.")
+    with c[1]:
+        _cso_sec_title("Chart 2 · Chemical-Wise Saving (BDT)")
+        ch = _cso_chart_chem_amount(cf)
+        if ch is not None:
+            st.altair_chart(ch, use_container_width=True)
+            st.caption("The gold bar is the chemical that contributes the highest saving.")
+    c = st.columns(2)
+    with c[0]:
+        _cso_sec_title("Chart 3 · Monthly Saving Trend")
+        ch = _cso_chart_monthly(_cso_monthly_frame(sub))
+        if ch is not None:
+            st.altair_chart(ch, use_container_width=True)
+    with c[1]:
+        _cso_sec_title("Chart 4 · Saving Quantity Analysis (KG)")
+        ch = _cso_chart_chem_qty(cf)
+        if ch is not None:
+            st.altair_chart(ch, use_container_width=True)
+
+
+# ================================================================ 6. NEXT 7 DAYS FORECAST  /  7. MONTH-END PROJECTION
+def _cso_forecast_basis_text(fc):
+    return (f"Production plans / future chemical consumption are not stored in the system, so this month's average daily saving is used as the forecast basis: "
+            f"<b>{_cso_bdt(fc['mtd_amt'])}</b> actual saving ÷ <b>{fc['days_elapsed']}</b> day(s) elapsed in the month = <b>{_cso_bdt(fc['avg_amt'], 2)}</b> per day "
+            f"(days without any entry count as days with no saving).")
+
+
+def _cso_low_data_note(fc):
+    if fc["mtd_records"] == 0:
+        _cso_box("info", "No saving has been recorded this month yet, so every projection is BDT 0. It updates automatically after the first record.")
+    elif fc["entry_days"] < 3:
+        _cso_box("warn", f"Only {fc['entry_days']} day(s) of entries so far this month - treat the projection as a rough indication.")
+
+
+def _cso_sec_forecast(df):
+    today = _cso_today()
+    fc = cso_forecast(df, today)
+    w1, w2 = today + timedelta(days=1), today + timedelta(days=7)
+    _cso_box("warn", "<b>ESTIMATED / PROJECTED values.</b> Figures marked <span class='cso-est'>ESTIMATED</span> are forecasts, not actual savings, "
+                     "and are not included in any actual saving total.")
+    st.markdown(f"<div class='cso-box info'><b>Assumption:</b> {_cso_forecast_basis_text(fc)}<br>"
+                f"Forecast window: <b>{_cso_dmy(w1)}</b> to <b>{_cso_dmy(w2)}</b> (7 days).</div>", unsafe_allow_html=True)
+    _cso_low_data_note(fc)
+    _cso_kgrid([
+        _cso_kpi("Average Daily Financial Saving", _cso_bdt(fc["avg_amt"]), "Actual month-to-date ÷ days elapsed", "teal"),
+        _cso_kpi("Expected Saving - Next 7 Days", _cso_bdt(fc["next7_amt"]), "Average daily saving × 7", "gold", est=True),
+        _cso_kpi("Expected Chemical Quantity Saving - Next 7 Days", _cso_kg(fc["next7_qty"]), f"Average {_cso_kg(fc['avg_qty'])} per day × 7", "gold", est=True),
+    ])
+    _cso_sec_title("Chemical-wise potential saving (next 7 days)")
+    cf = fc["chem"]
+    rows = [{"c": r["chemical_name"], "m": r["saving_amt"], "a": r["avg_amt"], "n7": r["next7_amt"], "q7": r["next7_qty"]} for _i, r in cf.iterrows()]
+    tot = {"c": "TOTAL", "m": fc["mtd_amt"], "a": fc["avg_amt"], "n7": fc["next7_amt"], "q7": fc["next7_qty"]} if rows else None
+    st.markdown(_cso_html_table([("Chemical Name", "c", "t"), ("Actual MTD Saving (BDT)", "m", "n0"), ("Average / Day (BDT)", "a", "n0"),
+                                 ("Estimated Saving - Next 7 Days (BDT)", "n7", "n0"), ("Estimated Saving - Next 7 Days (KG)", "q7", "n2")], rows, total=tot,
+                                empty="No saving recorded this month yet, so there is nothing to project."), unsafe_allow_html=True)
+    # actual days of this month + the 7 estimated days
+    d = _cso_daily_frame(_cso_clip(df, fc["month_start"], today), fc["month_start"], today)
+    proj = pd.DataFrame({"date": pd.date_range(w1, w2, freq="D"), "saving_amt": fc["avg_amt"]})
+    if fc["mtd_amt"] > 0:
+        _cso_sec_title("Actual (teal) and estimated next 7 days (gold, dashed)")
+        ch = _cso_chart_daily(d, height=260, projected=proj)
+        if ch is not None:
+            st.altair_chart(ch, use_container_width=True)
+
+
+def _cso_sec_monthend(df):
+    today = _cso_today()
+    fc = cso_forecast(df, today)
+    _cso_box("warn", "<b>ESTIMATED / PROJECTED.</b> Projected Month-End Saving = Average Daily Saving × total calendar days of the month. "
+                     "Only “Actual Saving Till Today” is a real, recorded saving.")
+    _cso_low_data_note(fc)
+    pct = 0.0 if fc["proj_amt"] <= 0 else min(fc["mtd_amt"] / fc["proj_amt"] * 100, 100.0)
+    _cso_kgrid([
+        _cso_kpi("Actual Saving Till Today", _cso_bdt(fc["mtd_amt"]), f"{_cso_dmy(fc['month_start'])} to {_cso_dmy(today)} (actual)", "green"),
+        _cso_kpi("Average Daily Saving", _cso_bdt(fc["avg_amt"], 2), f"÷ {fc['days_elapsed']} day(s) elapsed", "teal"),
+        _cso_kpi("Remaining Days", f"{fc['days_remaining']}", f"of {fc['days_in_month']} days in {today:%B %Y}", "slate"),
+        _cso_kpi("Expected Additional Saving", _cso_bdt(fc["exp_add_amt"]), f"Average × {fc['days_remaining']} remaining day(s)", "gold", est=True),
+        _cso_kpi("Projected Month-End Total Saving", _cso_bdt(fc["proj_amt"]), f"Average × {fc['days_in_month']} calendar days", "gold", est=True),
+    ])
+    st.markdown(f"<div class='cso-sum'><b>Month progress</b> · actual saving is <b>{pct:.0f}%</b> of the projected month-end total"
+                f"<div class='cso-bar'><i style='width:{pct:.1f}%'></i></div>"
+                f"<span style='font-size:12px;color:#64748B'>{_cso_bdt(fc['mtd_amt'])} actual + {_cso_bdt(fc['exp_add_amt'])} expected = {_cso_bdt(fc['proj_amt'])} projected</span></div>",
+                unsafe_allow_html=True)
+    if fc["mtd_extra"] > 0:
+        _cso_box("warn", f"Additional cost of {_cso_bdt(fc['mtd_extra'])} recorded this month is not deducted above. On a <b>net</b> basis the same method projects "
+                         f"<b>{_cso_bdt(fc['proj_net'])}</b> <span class='cso-est'>ESTIMATED</span> for the month-end.")
+    st.caption("The dashboard recalculates from the current date each time it is opened or refreshed.")
+
+
+# ================================================================ 8. MANAGEMENT SUMMARY
+def _cso_summary_lines(s, label):
+    """Plain-text bullets used by the page, the PDF and the print report."""
+    fc = s["fc"]
+    L = [f"Reporting period: {label} · {s['records']:,} modification record(s)",
+         f"Total chemical quantity saved: {_cso_kg(s['qty'])}",
+         f"Total financial saving: {_cso_bdt(s['amt'])}"
+         + (f" (additional cost of {_cso_bdt(s['extra'])} recorded separately; net {_cso_bdt(s['net'])})" if s["extra"] > 0 else "")]
+    if s["best"]:
+        L.append(f"Best saving day: {_cso_dmy(s['best']['date'])} - {_cso_bdt(s['best']['amt'])} ({_cso_kg(s['best']['qty'])})")
+    else:
+        L.append("Best saving day: no saving recorded in this period")
+    L.append(f"Average daily saving over the period ({s['days']} day(s)): {_cso_bdt(s['avg_amt'])}")
+    if len(s["top5"]) and s["amt"] > 0:
+        t = s["top5"].iloc[0]
+        L.append(f"Highest contributor: {t['chemical_name']} - {_cso_bdt(t['saving_amt'])} ({t['saving_amt'] / s['amt'] * 100:.0f}% of the total saving)")
+    L.append(f"Projected month-end saving (ESTIMATED): {_cso_bdt(fc['proj_amt'])} for {_cso_dmy(fc['month_start'])} - {_cso_dmy(fc['month_end'])}")
+    L.append(f"Next 7 days projected saving (ESTIMATED): {_cso_bdt(fc['next7_amt'])} / {_cso_kg(fc['next7_qty'])}")
+    return L
+
+
+def _cso_sec_summary(df):
+    today = _cso_today()
+    d1, d2, label = _cso_period_pick("cso_ms", "All time")
+    s = cso_summary(df, d1, d2, today)
+    label = _cso_period_label(df, d1, d2)
+    fc = s["fc"]
+    _cso_kgrid([
+        _cso_kpi("Total Chemical Quantity Saved", _cso_kg(s["qty"]), f"{s['records']:,} record(s)", "navy"),
+        _cso_kpi("Total Financial Saving", _cso_bdt(s["amt"]), (f"Additional cost {_cso_bdt(s['extra'])} · Net {_cso_bdt(s['net'])}" if s["extra"] > 0 else "No additional cost"), "green"),
+        _cso_kpi("Best Saving Day", _cso_bdt(s["best"]["amt"]) if s["best"] else "-", _cso_dmy(s["best"]["date"]) if s["best"] else "No saving yet", "teal"),
+        _cso_kpi("Average Daily Saving", _cso_bdt(s["avg_amt"]), f"Over {s['days']} day(s) of the period", "slate"),
+        _cso_kpi("Month-End Projected Saving", _cso_bdt(fc["proj_amt"]), f"{today:%B %Y}", "gold", est=True),
+        _cso_kpi("Next 7 Days Projected Saving", _cso_bdt(fc["next7_amt"]), "Average daily saving × 7", "gold", est=True),
+    ])
+    c = st.columns([1.1, 1])
+    with c[0]:
+        _cso_sec_title("Top 5 chemicals by financial saving")
+        t5 = s["top5"]
+        rows = [{"n": i + 1, "c": r["chemical_name"], "q": r["saving_qty"], "a": r["saving_amt"], "sh": f"{r['saving_amt'] / max(s['amt'], 1e-9) * 100:.1f}%"}
+                for i, (_ix, r) in enumerate(t5.iterrows())]
+        st.markdown(_cso_html_table([("#", "n", "t"), ("Chemical", "c", "t"), ("Saving Qty (KG)", "q", "n2"), ("Saving (BDT)", "a", "n0"), ("Share", "sh", "t")], rows,
+                                    empty="No saving recorded in this period."), unsafe_allow_html=True)
+    with c[1]:
+        _cso_sec_title("Management summary")
+        st.markdown("<div class='cso-sum'><ul style='margin:0;padding-left:18px'>" + "".join(f"<li>{_cso_esc(x)}</li>" for x in _cso_summary_lines(s, label)) + "</ul></div>",
+                    unsafe_allow_html=True)
+    st.caption("Prepared for Head Office / CFO / GM / AGM review. Figures come only from saved records; items marked ESTIMATED are projections.")
+
+
+# ================================================================ 9. EXPORT REPORTS  (built only when a button is clicked)
+CSO_APP_NAME = "KC & Windy Smart Inventory"
+
+
+def _cso_ctx(df, units, d1, d2, chems):
+    """Everything one report needs, built once from the saved records."""
+    base = df[df["chemical_name"].isin(chems)] if chems else df
+    today = _cso_today()
+    s = cso_summary(base, d1, d2, today)
+    sub = s["sub"]
+    dly = pd.DataFrame()
+    if len(sub):
+        dly = _cso_daily_frame(sub, d1 or sub["entry_date"].min().date(), d2 or sub["entry_date"].max().date())
+        dly = dly[dly["records"] > 0].reset_index(drop=True)
+    user, label = _cso_actor()
+    return {"company": REPORT_COMPANY, "app": CSO_APP_NAME, "title": CSO_TITLE, "label": _cso_period_label(base, d1, d2), "units": " | ".join(units),
+            "filter": ", ".join(chems) if chems else "All chemicals", "prepared_on": local_now().strftime("%d-%b-%Y %I:%M %p"), "prepared_by": label,
+            "s": s, "sub": sub, "chem": s["chem"], "daily": dly, "monthly": _cso_monthly_frame(sub), "fc": s["fc"], "d1": d1, "d2": d2,
+            "lines": _cso_summary_lines(s, _cso_period_label(base, d1, d2))}
+
+
+def _cso_fname(ctx, kind, ext):
+    tag = "All_time" if ctx["d1"] is None else f"{ctx['d1']:%Y-%m-%d}_to_{ctx['d2']:%Y-%m-%d}"
+    return f"Chemical_Saving_{kind}_{tag}.{ext}"
+
+
+# ---------------------------------------------------------------- Excel
+def _cso_xl_put(ws, r, c, v, bold=False, fmt=None, fill=None, color=None, wrap=False, align=None, size=None):
+    from openpyxl.styles import Alignment, Font, PatternFill
+    cell = ws.cell(r, c)
+    if hasattr(v, "item") and not isinstance(v, (str, bytes)):
+        try:
+            v = v.item()                     # numpy -> python number
+        except Exception:
+            pass
+    if isinstance(v, pd.Timestamp):
+        v = v.date()
+    cell.value = v
+    if isinstance(v, str) and v and v[0] in "=+-@":
+        cell.data_type = "s"                 # chemical names / remarks are plain text, never a formula
+    cell.font = Font(bold=bold, color=color or "000000", size=size or 11)
+    if fmt:
+        cell.number_format = fmt
+    if fill:
+        cell.fill = PatternFill("solid", fgColor=fill)
+    if wrap or align:
+        cell.alignment = Alignment(wrap_text=wrap, horizontal=align, vertical="top")
+    return cell
+
+
+def _cso_xl_head(ws, ctx, title, ncols):
+    lines = [(f"{ctx['company']} · {ctx['app']}", True, 14), (title.upper(), True, 13), (f"Reporting period: {ctx['label']}", False, 11),
+             (f"Unit(s): {ctx['units']}", False, 11), (f"Chemical filter: {ctx['filter']}", False, 11),
+             (f"Prepared on: {ctx['prepared_on']}   |   Prepared by: {ctx['prepared_by']}", False, 11)]
+    for i, (t, b, sz) in enumerate(lines, start=1):
+        _cso_xl_put(ws, i, 1, t, bold=b, size=sz)
+    return len(lines) + 2
+
+
+def _cso_xl_table(ws, r, headers, rows, fmts, total=None, widths=None):
+    """headers: [str]; rows: [[...]]; fmts: number format per column (None = text); total: [...] or None. Returns next free row."""
+    from openpyxl.styles import Border, Side
+    thin = Side(style="thin", color="BBBBBB")
+    box = Border(left=thin, right=thin, top=thin, bottom=thin)
+    for j, h in enumerate(headers, start=1):
+        c = _cso_xl_put(ws, r, j, h, bold=True, fill="102B59", color="FFFFFF", wrap=True, align="center")
+        c.border = box
+    first = r
+    r += 1
+    for row in rows:
+        for j, v in enumerate(row, start=1):
+            c = _cso_xl_put(ws, r, j, v, fmt=fmts[j - 1])
+            c.border = box
+        r += 1
+    if total is not None:
+        for j, v in enumerate(total, start=1):
+            c = _cso_xl_put(ws, r, j, v, bold=True, fmt=fmts[j - 1], fill="E8EEF7")
+            c.border = box
+        r += 1
+    if widths is not None:
+        from openpyxl.utils import get_column_letter
+        for j, w in enumerate(widths, start=1):
+            cur = ws.column_dimensions[get_column_letter(j)].width or 0
+            ws.column_dimensions[get_column_letter(j)].width = max(cur, w)
+    return r + 1, first
+
+
+def _cso_xl_finish(ws, freeze=None, landscape=True):
+    ws.sheet_view.showGridLines = False
+    if freeze:
+        ws.freeze_panes = freeze
+    ws.page_setup.orientation = "landscape" if landscape else "portrait"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+
+
+def _cso_xl_bytes(wb):
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+_CSO_F_KG, _CSO_F_BDT, _CSO_F_INT, _CSO_F_DATE = "#,##0.00", "#,##0.00", "#,##0", "DD-MMM-YYYY"
+
+
+def _cso_xl_totals_block(ws, r, ctx):
+    s = ctx["s"]
+    _cso_xl_put(ws, r, 1, "SUMMARY TOTALS", bold=True, size=12)
+    r += 1
+    for lbl, v, f in (("Records included", s["records"], _CSO_F_INT), ("Total chemical quantity saved (KG)", s["qty"], _CSO_F_KG),
+                      ("Total financial saving (BDT)", s["amt"], _CSO_F_BDT), ("Additional cost - not counted as saving (BDT)", s["extra"], _CSO_F_BDT),
+                      ("Net result (BDT)", s["net"], _CSO_F_BDT)):
+        _cso_xl_put(ws, r, 1, lbl, bold=True)
+        _cso_xl_put(ws, r, 3, v, fmt=f, bold=True)
+        r += 1
+    return r + 1
+
+
+def cso_xlsx_datewise(ctx):
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Date-wise Summary"
+    r = _cso_xl_head(ws, ctx, "Date-wise Chemical Saving Report", 7)
+    r = _cso_xl_totals_block(ws, r, ctx)
+    d = ctx["daily"].sort_values("date", ascending=False) if len(ctx["daily"]) else ctx["daily"]
+    rows = [[x["date"].date(), x["date"].strftime("%A"), int(x["records"]), float(x["saving_qty"]), float(x["saving_amt"]), float(x["extra_cost"]), float(x["net_amt"])]
+            for _i, x in d.iterrows()]
+    tot = ["TOTAL", "", sum(x[2] for x in rows), sum(x[3] for x in rows), sum(x[4] for x in rows), sum(x[5] for x in rows), sum(x[6] for x in rows)]
+    r, _f = _cso_xl_table(ws, r, ["Date", "Day", "Records", "Saving Qty (KG)", "Saving Amount (BDT)", "Additional Cost (BDT)", "Net (BDT)"], rows,
+                          [_CSO_F_DATE, None, _CSO_F_INT, _CSO_F_KG, _CSO_F_BDT, _CSO_F_BDT, _CSO_F_BDT], total=tot, widths=[16, 14, 10, 18, 20, 20, 16])
+    m = ctx["monthly"]
+    if len(m):
+        _cso_xl_put(ws, r, 1, "MONTHLY SUMMARY", bold=True, size=12)
+        r += 1
+        mrows = [[x["label"], "", int(x["records"]), float(x["saving_qty"]), float(x["saving_amt"]), float(x["extra_cost"]), float(x["net_amt"])] for _i, x in m.iterrows()]
+        r, _f = _cso_xl_table(ws, r, ["Month", "", "Records", "Saving Qty (KG)", "Saving Amount (BDT)", "Additional Cost (BDT)", "Net (BDT)"], mrows,
+                              [None, None, _CSO_F_INT, _CSO_F_KG, _CSO_F_BDT, _CSO_F_BDT, _CSO_F_BDT],
+                              total=["TOTAL", "", sum(x[2] for x in mrows), sum(x[3] for x in mrows), sum(x[4] for x in mrows), sum(x[5] for x in mrows), sum(x[6] for x in mrows)])
+    _cso_xl_finish(ws)
+    w2 = wb.create_sheet("Record Details")
+    r2 = _cso_xl_head(w2, ctx, "Date-wise Chemical Saving - Record Details", 12)
+    sub = ctx["sub"].sort_values(["entry_date", "id"], ascending=False)
+    rows = [[x["entry_date"].date(), x["factory_name"], x["chemical_name"], float(x["orig_qty"]), float(x["mod_qty"]), float(x["saving_qty"]), float(x["saving_amt"]),
+             float(x["extra_cost"]), x["status"], float(x["prod_pcs"]), x["remarks"], x["entered_by"], x["record_uid"]] for _i, x in sub.iterrows()]
+    tot = ["TOTAL", "", "", sum(x[3] for x in rows), sum(x[4] for x in rows), sum(x[5] for x in rows), sum(x[6] for x in rows), sum(x[7] for x in rows), "", sum(x[9] for x in rows), "", "", ""]
+    r2, first = _cso_xl_table(w2, r2, ["Date", "Unit", "Chemical Name", "Original Qty (KG)", "Modified Qty (KG)", "Saving Qty (KG)", "Saving Amount (BDT)", "Additional Cost (BDT)",
+                                       "Result", "Production (PCS)", "Remarks", "Entered By", "Record ID"], rows,
+                              [_CSO_F_DATE, None, None, _CSO_F_KG, _CSO_F_KG, _CSO_F_KG, _CSO_F_BDT, _CSO_F_BDT, None, _CSO_F_INT, None, None, None], total=tot,
+                              widths=[14, 20, 28, 16, 16, 16, 20, 20, 16, 16, 40, 28, 24])
+    _cso_xl_finish(w2, freeze=f"A{first + 1}")
+    return _cso_xl_bytes(wb)
+
+
+def cso_xlsx_chemwise(ctx):
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Chemical Summary"
+    r = _cso_xl_head(ws, ctx, "Chemical-wise Saving Analysis", 9)
+    r = _cso_xl_totals_block(ws, r, ctx)
+    cf = ctx["chem"]
+    tot_amt = max(float(cf["saving_amt"].sum()), 1e-9) if len(cf) else 1e-9
+    rows = [[x["chemical_name"], int(x["records"]), float(x["orig_qty"]), float(x["mod_qty"]), float(x["saving_qty"]), float(x["saving_amt"]), float(x["extra_cost"]),
+             float(x["net_amt"]), float(x["saving_amt"]) / tot_amt] for _i, x in cf.iterrows()]
+    tot = ["TOTAL", sum(x[1] for x in rows), sum(x[2] for x in rows), sum(x[3] for x in rows), sum(x[4] for x in rows), sum(x[5] for x in rows), sum(x[6] for x in rows),
+           sum(x[7] for x in rows), 1.0 if rows else 0.0]
+    r, _f = _cso_xl_table(ws, r, ["Chemical Name", "Records", "Original Qty (KG)", "Modified Qty (KG)", "Total Saving Qty (KG)", "Total Saving Amount (BDT)",
+                                  "Additional Cost (BDT)", "Net (BDT)", "Share of Saving"], rows,
+                          [None, _CSO_F_INT, _CSO_F_KG, _CSO_F_KG, _CSO_F_KG, _CSO_F_BDT, _CSO_F_BDT, _CSO_F_BDT, "0.0%"], total=tot,
+                          widths=[32, 10, 18, 18, 22, 26, 22, 16, 14])
+    _cso_xl_finish(ws)
+    w2 = wb.create_sheet("Chemical Details")
+    r2 = _cso_xl_head(w2, ctx, "Chemical-wise Saving - All Modification Records", 10)
+    sub = ctx["sub"].copy()
+    sub["_k"] = sub["chemical_name"].str.lower()
+    sub = sub.sort_values(["_k", "entry_date", "id"])
+    rows = [[x["chemical_name"], x["entry_date"].date(), x["factory_name"], float(x["orig_qty"]), float(x["mod_qty"]), float(x["saving_qty"]), float(x["saving_amt"]),
+             float(x["extra_cost"]), x["status"], x["remarks"], x["record_uid"]] for _i, x in sub.iterrows()]
+    r2, first = _cso_xl_table(w2, r2, ["Chemical Name", "Date", "Unit", "Original Qty (KG)", "Modified Qty (KG)", "Saving Qty (KG)", "Saving Amount (BDT)",
+                                       "Additional Cost (BDT)", "Result", "Remarks", "Record ID"], rows,
+                              [None, _CSO_F_DATE, None, _CSO_F_KG, _CSO_F_KG, _CSO_F_KG, _CSO_F_BDT, _CSO_F_BDT, None, None, None],
+                              widths=[30, 14, 20, 16, 16, 16, 20, 20, 16, 40, 24])
+    _cso_xl_finish(w2, freeze=f"A{first + 1}")
+    return _cso_xl_bytes(wb)
+
+
+def cso_xlsx_monthly(ctx):
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Management Summary"
+    r = _cso_xl_head(ws, ctx, "Monthly Management Summary", 7)
+    r = _cso_xl_totals_block(ws, r, ctx)
+    _cso_xl_put(ws, r, 1, "KEY POINTS", bold=True, size=12)
+    r += 1
+    for ln in ctx["lines"]:
+        _cso_xl_put(ws, r, 1, ln)
+        r += 1
+    r += 1
+    m = ctx["monthly"]
+    _cso_xl_put(ws, r, 1, "MONTH-WISE SAVING", bold=True, size=12)
+    r += 1
+    mrows = [[x["label"], int(x["records"]), float(x["saving_qty"]), float(x["saving_amt"]), float(x["extra_cost"]), float(x["net_amt"])] for _i, x in m.iterrows()]
+    r, _f = _cso_xl_table(ws, r, ["Month", "Records", "Saving Qty (KG)", "Saving Amount (BDT)", "Additional Cost (BDT)", "Net (BDT)"], mrows,
+                          [None, _CSO_F_INT, _CSO_F_KG, _CSO_F_BDT, _CSO_F_BDT, _CSO_F_BDT],
+                          total=["TOTAL", sum(x[1] for x in mrows), sum(x[2] for x in mrows), sum(x[3] for x in mrows), sum(x[4] for x in mrows), sum(x[5] for x in mrows)]
+                          if mrows else None, widths=[34, 12, 18, 22, 22, 16])
+    _cso_xl_put(ws, r, 1, "TOP 5 CHEMICALS BY FINANCIAL SAVING", bold=True, size=12)
+    r += 1
+    t5 = [[i + 1, x["chemical_name"], float(x["saving_qty"]), float(x["saving_amt"])] for i, (_ix, x) in enumerate(ctx["s"]["top5"].iterrows())]
+    r, _f = _cso_xl_table(ws, r, ["#", "Chemical", "Saving Qty (KG)", "Saving Amount (BDT)"], t5, [_CSO_F_INT, None, _CSO_F_KG, _CSO_F_BDT])
+    fc = ctx["fc"]
+    _cso_xl_put(ws, r, 1, f"ESTIMATED / PROJECTED - not actual savings ({fc['month_start']:%B %Y})", bold=True, size=12, color="92400E")
+    r += 1
+    for lbl, v, f in (("Actual saving till today (actual)", fc["mtd_amt"], _CSO_F_BDT), ("Average daily saving (actual MTD ÷ days elapsed)", fc["avg_amt"], _CSO_F_BDT),
+                      ("Remaining days in month", fc["days_remaining"], _CSO_F_INT), ("Expected additional saving (ESTIMATED)", fc["exp_add_amt"], _CSO_F_BDT),
+                      ("Projected month-end saving (ESTIMATED)", fc["proj_amt"], _CSO_F_BDT), ("Next 7 days potential saving (ESTIMATED)", fc["next7_amt"], _CSO_F_BDT),
+                      ("Next 7 days potential quantity saving KG (ESTIMATED)", fc["next7_qty"], _CSO_F_KG)):
+        _cso_xl_put(ws, r, 1, lbl)
+        _cso_xl_put(ws, r, 4, v, fmt=f, bold=True)
+        r += 1
+    _cso_xl_put(ws, r + 1, 1, "Basis: this month's average daily saving (no production plan or future consumption data is stored).")
+    _cso_xl_finish(ws, landscape=False)
+    return _cso_xl_bytes(wb)
+
+
+# ---------------------------------------------------------------- PDF (A4)
+def cso_pdf(ctx):
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.enums import TA_CENTER, TA_RIGHT
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.styles import ParagraphStyle
+        from reportlab.pdfgen import canvas as _cv
+        from reportlab.platypus import CondPageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    except ImportError:
+        return None
+    FN, FB, FSC = _rp_pdf_fonts()
+    ps = A4
+    lm = rm = 28
+    avail = ps[0] - lm - rm
+    fs = 8.2 * FSC
+    base = ParagraphStyle("b", fontName=FN, fontSize=fs, leading=fs + 2.6)
+    bold = ParagraphStyle("bb", parent=base, fontName=FB)
+    hdr = ParagraphStyle("h", parent=bold, textColor=colors.white)
+    rgt = ParagraphStyle("r", parent=base, alignment=TA_RIGHT)
+    rgtb = ParagraphStyle("rb", parent=rgt, fontName=FB)
+    hdr_r = ParagraphStyle("hr", parent=hdr, alignment=TA_RIGHT)
+    P = lambda t, s=base: Paragraph(_rp_pdftxt(t), s)
+    NAVY, LIGHT = colors.HexColor("#102B59"), colors.HexColor("#E8EEF7")
+    s, fc = ctx["s"], ctx["fc"]
+    story = [Paragraph(_rp_pdftxt(f"{ctx['company']}  ·  {ctx['app']}"), ParagraphStyle("co", parent=bold, fontSize=11, alignment=TA_CENTER, spaceAfter=2)),
+             Paragraph(_rp_pdftxt(ctx["title"].upper()), ParagraphStyle("t", fontName=FB, fontSize=14.5, leading=18, alignment=TA_CENTER, spaceAfter=6, textColor=NAVY))]
+    meta = [("Reporting Period", ctx["label"]), ("Unit(s)", ctx["units"]), ("Chemical Filter", ctx["filter"]), ("Preparation Date", ctx["prepared_on"]),
+            ("Prepared By", ctx["prepared_by"]), ("Records Included", f"{s['records']:,}")]
+    kw = avail * 0.17
+    vw = (avail - 2 * kw) / 2
+    mt = Table([[P(meta[i][0], bold), P(meta[i][1]), P(meta[i + 1][0], bold), P(meta[i + 1][1])] for i in range(0, 6, 2)], colWidths=[kw, vw, kw, vw])
+    mt.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 0.4, colors.grey), ("BACKGROUND", (0, 0), (0, -1), LIGHT), ("BACKGROUND", (2, 0), (2, -1), LIGHT),
+                            ("VALIGN", (0, 0), (-1, -1), "TOP")]))
+    story += [mt, Spacer(1, 8)]
+    kp = [("TOTAL FINANCIAL SAVING", _cso_bdt(s["amt"]), "#16A34A"), ("QUANTITY SAVED", _cso_kg(s["qty"]), "#102B59"),
+          ("ADDITIONAL COST", _cso_bdt(s["extra"]), "#DC2626"), ("NET RESULT", _cso_bdt(s["net"]), "#0F766E")]
+    kc = [[Paragraph(f"<font size='6.6' color='#475569'><b>{_rp_pdftxt(a)}</b></font><br/><font size='12.5' color='#0B1F3A'><b>{_rp_pdftxt(b)}</b></font>",
+                     ParagraphStyle("kp", parent=base, leading=15)) for a, b, _c in kp]]
+    kt = Table(kc, colWidths=[avail / len(kp)] * len(kp))
+    kst = [("BOX", (0, 0), (-1, -1), 0.4, colors.grey), ("INNERGRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D5DFEC")), ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F7F9FC")),
+           ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]
+    for j, (_a, _b, col) in enumerate(kp):
+        kst.append(("LINEBEFORE", (j, 0), (j, 0), 3, colors.HexColor(col)))
+    kt.setStyle(TableStyle(kst))
+    story += [kt, Spacer(1, 6)]
+    sh = ParagraphStyle("sh", parent=bold, fontSize=fs + 2.6, spaceBefore=10, spaceAfter=3, textColor=NAVY)
+
+    def table(heads, rows, widths, right_from=1, total=None):
+        data = [[Paragraph(_rp_pdftxt(h), hdr_r if j >= right_from else hdr) for j, h in enumerate(heads)]]
+        for r in rows:
+            data.append([Paragraph(_rp_pdftxt(v), rgt if j >= right_from else base) for j, v in enumerate(r)])
+        if total:
+            data.append([Paragraph(_rp_pdftxt(v), rgtb if j >= right_from else bold) for j, v in enumerate(total)])
+        tw = sum(widths)
+        t = Table(data, colWidths=[avail * w / tw for w in widths], repeatRows=1)
+        st_ = [("BACKGROUND", (0, 0), (-1, 0), NAVY), ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#B8C4D6")), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+               ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F6F8FB")])]
+        if total:
+            st_ += [("BACKGROUND", (0, -1), (-1, -1), LIGHT), ("LINEABOVE", (0, -1), (-1, -1), 1, NAVY)]
+        t.setStyle(TableStyle(st_))
+        return t
+    f0, f2 = (lambda v: f"{float(v):,.0f}"), (lambda v: f"{float(v):,.2f}")
+    story += [Paragraph("Executive Summary", sh)]
+    for ln in ctx["lines"]:
+        story.append(Paragraph("•  " + _rp_pdftxt(ln), ParagraphStyle("bl", parent=base, leftIndent=10, firstLineIndent=-8, spaceAfter=1.5)))
+    story += [CondPageBreak(120), Paragraph("Top 5 Chemicals by Financial Saving", sh)]
+    t5 = s["top5"]
+    if len(t5):
+        story.append(table(["#", "Chemical", "Saving Qty (KG)", "Saving (BDT)", "Share"],
+                           [[str(i + 1), x["chemical_name"], f2(x["saving_qty"]), f0(x["saving_amt"]), f"{x['saving_amt'] / max(s['amt'], 1e-9) * 100:.1f}%"]
+                            for i, (_ix, x) in enumerate(t5.iterrows())], [0.5, 4, 1.7, 1.7, 1], right_from=2))
+    else:
+        story.append(P("No saving recorded in this period."))
+    cf = ctx["chem"]
+    story += [CondPageBreak(120), Paragraph("Chemical-wise Saving Analysis", sh)]
+    if len(cf):
+        story.append(table(["Chemical Name", "Records", "Saving Qty (KG)", "Saving Amount (BDT)", "Additional Cost (BDT)", "Net (BDT)"],
+                           [[x["chemical_name"], str(int(x["records"])), f2(x["saving_qty"]), f0(x["saving_amt"]), f0(x["extra_cost"]), f0(x["net_amt"])] for _i, x in cf.iterrows()],
+                           [3.6, 1, 1.7, 1.8, 1.8, 1.5], total=["TOTAL", str(int(cf["records"].sum())), f2(cf["saving_qty"].sum()), f0(cf["saving_amt"].sum()),
+                                                               f0(cf["extra_cost"].sum()), f0(cf["net_amt"].sum())]))
+    m = ctx["monthly"]
+    story += [CondPageBreak(120), Paragraph("Monthly Saving Summary", sh)]
+    if len(m):
+        story.append(table(["Month", "Records", "Saving Qty (KG)", "Saving Amount (BDT)", "Additional Cost (BDT)", "Net (BDT)"],
+                           [[x["label"], str(int(x["records"])), f2(x["saving_qty"]), f0(x["saving_amt"]), f0(x["extra_cost"]), f0(x["net_amt"])] for _i, x in m.iterrows()],
+                           [2.2, 1, 1.8, 1.9, 1.9, 1.6], total=["TOTAL", str(int(m["records"].sum())), f2(m["saving_qty"].sum()), f0(m["saving_amt"].sum()),
+                                                                f0(m["extra_cost"].sum()), f0(m["net_amt"].sum())]))
+    d = ctx["daily"]
+    story += [CondPageBreak(120), Paragraph("Date-wise Saving", sh)]
+    if len(d):
+        dd = d.sort_values("date", ascending=False)
+        story.append(table(["Date", "Records", "Saving Qty (KG)", "Saving Amount (BDT)", "Additional Cost (BDT)", "Net (BDT)"],
+                           [[_cso_dmy(x["date"]), str(int(x["records"])), f2(x["saving_qty"]), f0(x["saving_amt"]), f0(x["extra_cost"]), f0(x["net_amt"])] for _i, x in dd.iterrows()],
+                           [2.0, 1, 1.8, 1.9, 1.9, 1.6], total=["TOTAL", str(int(d["records"].sum())), f2(d["saving_qty"].sum()), f0(d["saving_amt"].sum()),
+                                                                f0(d["extra_cost"].sum()), f0(d["net_amt"].sum())]))
+    story += [CondPageBreak(170), Paragraph(f"ESTIMATED / PROJECTED - not actual savings ({fc['month_start']:%B %Y})", ParagraphStyle("pf", parent=sh, textColor=colors.HexColor("#92400E")))]
+    story.append(table(["Item", "Value", "Type"],
+                       [["Actual saving till today", _cso_bdt(fc["mtd_amt"]), "Actual"], ["Average daily saving (actual MTD ÷ days elapsed)", _cso_bdt(fc["avg_amt"], 2), "Actual-based"],
+                        ["Remaining days in the month", str(fc["days_remaining"]), "-"], ["Expected additional saving", _cso_bdt(fc["exp_add_amt"]), "ESTIMATED"],
+                        ["Projected month-end total saving", _cso_bdt(fc["proj_amt"]), "ESTIMATED"], ["Next 7 days potential saving", _cso_bdt(fc["next7_amt"]), "ESTIMATED"],
+                        ["Next 7 days potential chemical quantity saving", _cso_kg(fc["next7_qty"]), "ESTIMATED"]], [4.2, 2.2, 1.4], right_from=1))
+    story.append(Paragraph(_rp_pdftxt("Forecast basis: the current month's average daily saving (no production plan or future consumption data is stored). "
+                                      "A record whose modified cost is higher than the original cost is shown as additional cost and is never counted as a saving."),
+                           ParagraphStyle("nt", parent=base, fontSize=fs - 0.8, textColor=colors.HexColor("#444444"), spaceBefore=4)))
+    sw = avail / 3
+    sig = Table([[P("Prepared by", bold), P("Checked by", bold), P("Approved by", bold)], ["", "", ""]], colWidths=[sw] * 3, rowHeights=[14, 36])
+    sig.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.4, colors.grey), ("INNERGRID", (0, 0), (-1, -1), 0.4, colors.grey)]))
+    story += [Spacer(1, 14), sig]
+    top = lambda x: re.sub(r"[ঀ-৿]+", "[Bangla]", str(x)).encode("cp1252", "replace").decode("cp1252")
+    head_line = top(f"{ctx['company']}  |  {ctx['title']}  |  {ctx['label']}")
+    foot_line = top(f"Prepared {ctx['prepared_on']} by {ctx['prepared_by']}  |  {ctx['app']}")
+
+    class _NC(_cv.Canvas):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self._pages = []
+
+        def showPage(self):
+            self._pages.append(dict(self.__dict__))
+            self._startPage()
+
+        def save(self):
+            n = len(self._pages)
+            for pg in self._pages:
+                self.__dict__.update(pg)
+                self.setFont(FN, 7)
+                self.setFillGray(0.3)
+                self.drawString(lm, ps[1] - 16, head_line[:150])
+                self.setLineWidth(0.4)
+                self.line(lm, ps[1] - 19, ps[0] - rm, ps[1] - 19)
+                self.line(lm, 24, ps[0] - rm, 24)
+                self.drawString(lm, 15, foot_line[:150])
+                self.drawRightString(ps[0] - rm, 15, f"Page {self._pageNumber} of {n}")
+                super().showPage()
+            super().save()
+    buf = io.BytesIO()
+    SimpleDocTemplate(buf, pagesize=ps, leftMargin=lm, rightMargin=rm, topMargin=32, bottomMargin=34, title=ctx["title"], author=ctx["app"]).build(story, canvasmaker=_NC)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------- print-friendly A4 (HTML)
+def cso_print_html(ctx):
+    e = _cso_esc
+    s, fc = ctx["s"], ctx["fc"]
+
+    def tbl(heads, rows, total=None, right_from=1):
+        h = "".join(f"<th class='{'r' if j >= right_from else ''}'>{e(x)}</th>" for j, x in enumerate(heads))
+        b = "".join("<tr>" + "".join(f"<td class='{'r' if j >= right_from else ''}'>{e(v)}</td>" for j, v in enumerate(r)) + "</tr>" for r in rows)
+        t = ("<tr class='tot'>" + "".join(f"<td class='{'r' if j >= right_from else ''}'>{e(v)}</td>" for j, v in enumerate(total)) + "</tr>") if total else ""
+        return f"<table><thead><tr>{h}</tr></thead><tbody>{b}{t}</tbody></table>"
+    f0, f2 = (lambda v: f"{float(v):,.0f}"), (lambda v: f"{float(v):,.2f}")
+    cf, m, d = ctx["chem"], ctx["monthly"], ctx["daily"]
+    parts = [f"<div class='co'>{e(ctx['company'])} · {e(ctx['app'])}</div><h1>{e(ctx['title'].upper())}</h1>",
+             "<table class='meta'>" + "".join(f"<tr><th>{e(a)}</th><td>{e(b)}</td><th>{e(c)}</th><td>{e(dv)}</td></tr>" for a, b, c, dv in (
+                 ("Reporting Period", ctx["label"], "Preparation Date", ctx["prepared_on"]), ("Unit(s)", ctx["units"], "Prepared By", ctx["prepared_by"]),
+                 ("Chemical Filter", ctx["filter"], "Records Included", f"{s['records']:,}"))) + "</table>",
+             "<div class='kp'>" + "".join(f"<div><span>{e(a)}</span><b>{e(b)}</b></div>" for a, b in (
+                 ("TOTAL FINANCIAL SAVING", _cso_bdt(s["amt"])), ("QUANTITY SAVED", _cso_kg(s["qty"])), ("ADDITIONAL COST", _cso_bdt(s["extra"])), ("NET RESULT", _cso_bdt(s["net"])))) + "</div>",
+             "<h2>Executive Summary</h2><ul>" + "".join(f"<li>{e(x)}</li>" for x in ctx["lines"]) + "</ul>",
+             "<h2>Top 5 Chemicals by Financial Saving</h2>" + tbl(["#", "Chemical", "Saving Qty (KG)", "Saving (BDT)", "Share"],
+                                                                  [[i + 1, x["chemical_name"], f2(x["saving_qty"]), f0(x["saving_amt"]), f"{x['saving_amt'] / max(s['amt'], 1e-9) * 100:.1f}%"]
+                                                                   for i, (_ix, x) in enumerate(s["top5"].iterrows())], right_from=2),
+             "<h2>Chemical-wise Saving Analysis</h2>" + tbl(["Chemical Name", "Records", "Saving Qty (KG)", "Saving Amount (BDT)", "Additional Cost (BDT)", "Net (BDT)"],
+                                                           [[x["chemical_name"], int(x["records"]), f2(x["saving_qty"]), f0(x["saving_amt"]), f0(x["extra_cost"]), f0(x["net_amt"])] for _i, x in cf.iterrows()],
+                                                           total=["TOTAL", int(cf["records"].sum()) if len(cf) else 0, f2(cf["saving_qty"].sum()) if len(cf) else "0.00",
+                                                                  f0(cf["saving_amt"].sum()) if len(cf) else "0", f0(cf["extra_cost"].sum()) if len(cf) else "0", f0(cf["net_amt"].sum()) if len(cf) else "0"]),
+             "<h2>Monthly Saving Summary</h2>" + tbl(["Month", "Records", "Saving Qty (KG)", "Saving Amount (BDT)", "Additional Cost (BDT)", "Net (BDT)"],
+                                                    [[x["label"], int(x["records"]), f2(x["saving_qty"]), f0(x["saving_amt"]), f0(x["extra_cost"]), f0(x["net_amt"])] for _i, x in m.iterrows()]),
+             "<h2>Date-wise Saving</h2>" + tbl(["Date", "Records", "Saving Qty (KG)", "Saving Amount (BDT)", "Additional Cost (BDT)", "Net (BDT)"],
+                                              [[_cso_dmy(x["date"]), int(x["records"]), f2(x["saving_qty"]), f0(x["saving_amt"]), f0(x["extra_cost"]), f0(x["net_amt"])]
+                                               for _i, x in (d.sort_values("date", ascending=False) if len(d) else d).iterrows()],
+                                              total=["TOTAL", int(d["records"].sum()) if len(d) else 0, f2(d["saving_qty"].sum()) if len(d) else "0.00", f0(d["saving_amt"].sum()) if len(d) else "0",
+                                                     f0(d["extra_cost"].sum()) if len(d) else "0", f0(d["net_amt"].sum()) if len(d) else "0"]),
+             f"<h2 class='est'>ESTIMATED / PROJECTED - not actual savings ({e(fc['month_start'].strftime('%B %Y'))})</h2>"
+             + tbl(["Item", "Value", "Type"], [["Actual saving till today", _cso_bdt(fc["mtd_amt"]), "Actual"], ["Average daily saving (actual MTD ÷ days elapsed)", _cso_bdt(fc["avg_amt"], 2), "Actual-based"],
+                                               ["Remaining days in the month", fc["days_remaining"], "-"], ["Expected additional saving", _cso_bdt(fc["exp_add_amt"]), "ESTIMATED"],
+                                               ["Projected month-end total saving", _cso_bdt(fc["proj_amt"]), "ESTIMATED"], ["Next 7 days potential saving", _cso_bdt(fc["next7_amt"]), "ESTIMATED"],
+                                               ["Next 7 days potential chemical quantity saving", _cso_kg(fc["next7_qty"]), "ESTIMATED"]]),
+             "<p class='note'>Forecast basis: the current month's average daily saving (no production plan or future consumption data is stored). "
+             "A record whose modified cost is higher than the original cost is shown as additional cost and is never counted as a saving.</p>",
+             "<table class='sig'><tr><th>Prepared by</th><th>Checked by</th><th>Approved by</th></tr><tr><td></td><td></td><td></td></tr></table>"]
+    css = ("@page{size:A4;margin:12mm}*{box-sizing:border-box}body{font-family:Arial,Helvetica,sans-serif;color:#0f172a;font-size:11px;margin:0 auto;max-width:190mm;padding:8px}"
+           ".co{text-align:center;font-weight:700;font-size:13px}h1{text-align:center;font-size:17px;color:#102B59;margin:4px 0 8px}"
+           "h2{font-size:13px;color:#102B59;border-left:4px solid #C9A44C;padding-left:7px;margin:14px 0 5px;page-break-after:avoid}h2.est{color:#92400E;border-color:#F59E0B}"
+           "table{width:100%;border-collapse:collapse;margin:3px 0 6px;page-break-inside:auto}tr{page-break-inside:avoid}"
+           "th{background:#102B59;color:#fff;text-align:left;padding:4px 6px;font-size:10px}td{padding:3.5px 6px;border:1px solid #B8C4D6}.r{text-align:right}"
+           "tbody tr:nth-child(even) td{background:#F6F8FB}tr.tot td{background:#E8EEF7;font-weight:700}table.meta th{background:#E8EEF7;color:#0f172a}table.meta td,table.meta th{border:1px solid #888}"
+           ".kp{display:flex;gap:0;border:1px solid #888;margin:8px 0}.kp div{flex:1;padding:6px 9px;border-left:3px solid #102B59;background:#F7F9FC}"
+           ".kp span{display:block;font-size:8px;color:#475569;font-weight:700}.kp b{font-size:14px}ul{margin:4px 0 4px 16px;padding:0}li{margin:2px 0}"
+           ".note{font-size:9.5px;color:#444}table.sig td{height:42px}table.sig th{background:#fff;color:#000;border:1px solid #888}"
+           ".bar{position:sticky;top:0;background:#fff;padding:6px 0 8px;text-align:right}.bar button{background:#102B59;color:#fff;border:0;border-radius:6px;padding:7px 16px;font-weight:700;cursor:pointer}"
+           "@media print{.bar{display:none}body{padding:0}}")
+    return (f"<!doctype html><html><head><meta charset='utf-8'><title>{e(ctx['title'])} - {e(ctx['label'])}</title><style>{css}</style></head><body>"
+            "<div class='bar'><button onclick='window.print()'>🖨 Print / Save as PDF</button></div>" + "".join(parts)
+            + f"<p class='note'>Generated {e(ctx['prepared_on'])} by {e(ctx['prepared_by'])} · {e(ctx['app'])}</p></body></html>")
+
+
+# ---------------------------------------------------------------- the Export page
+def _cso_export_row(title, desc, key, builder, fname, mime, sig):
+    store = st.session_state.setdefault("cso_exports", {})
+    c = st.columns([3, 1.3, 1.3])
+    c[0].markdown(f"**{_cso_esc(title)}**<br><span style='font-size:12px;color:#64748B'>{_cso_esc(desc)}</span>", unsafe_allow_html=True)
+    if c[1].button("⚙ Prepare file", key=f"cso_x_{key}"):
+        try:
+            data = builder()
+            if data is None:
+                st.error("The library needed for this file type is not installed on the server.")
+            else:
+                store[key] = {"sig": sig, "data": data, "name": fname}
+        except Exception as ex:
+            st.error(f"Could not build the file: {ex}")
+    cur = store.get(key)
+    if cur and cur["sig"] == sig:
+        c[2].download_button("⬇ Download", cur["data"], cur["name"], mime, key=f"cso_xd_{key}")
+    elif cur:
+        c[2].caption("Data changed - prepare again.")
+
+
+def _cso_sec_export(df, units):
+    if not _cso_can("export"):
+        _cso_box("warn", "🔒 You do not have permission to export reports.")
+        return
+    d1, d2, _label = _cso_period_pick("cso_ex", "This month")
+    chems = _cso_chem_filter(df, "cso_ex_chem")
+    ctx = _cso_ctx(df, units, d1, d2, chems)
+    if ctx["sub"].empty:
+        _cso_box("info", "No records in the selected period / filter, so there is nothing to export.")
+        return
+    s = ctx["s"]
+    st.markdown(f"<div class='cso-box good'>Report covers <b>{_cso_esc(ctx['label'])}</b> · {s['records']:,} record(s) · saving <b>{_cso_bdt(s['amt'])}</b> · "
+                f"{_cso_kg(s['qty'])}. Every file carries the company name, reporting period, preparation date and summary totals.</div>", unsafe_allow_html=True)
+    sub = ctx["sub"]
+    sig = (ctx["label"], tuple(chems), tuple(units), int(len(sub)), round(float(sub["cost_diff"].sum()), 2), str(sub["updated_at"].max()))
+    xl = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    _cso_export_row("📗 Date-wise Excel report", "Daily summary, monthly summary and every record (Excel)", "dw", lambda: cso_xlsx_datewise(ctx), _cso_fname(ctx, "Datewise", "xlsx"), xl, sig)
+    _cso_export_row("📗 Chemical-wise Excel report", "Saving by chemical + all modification records per chemical (Excel)", "cw", lambda: cso_xlsx_chemwise(ctx),
+                    _cso_fname(ctx, "Chemicalwise", "xlsx"), xl, sig)
+    _cso_export_row("📗 Monthly management summary (Excel)", "Key points, month-wise saving, top 5 chemicals and the estimated projections", "ms", lambda: cso_xlsx_monthly(ctx),
+                    _cso_fname(ctx, "Monthly_Summary", "xlsx"), xl, sig)
+    _cso_export_row("📕 PDF management report (A4)", "Executive summary, top 5, chemical-wise, monthly, date-wise and projections - ready for Head Office / CFO / GM / AGM",
+                    "pdf", lambda: cso_pdf(ctx), _cso_fname(ctx, "Management_Report", "pdf"), "application/pdf", sig)
+    _cso_export_row("🖨 Print-friendly A4 report (HTML)", "Open the downloaded file in a browser and press Print (or use the preview below)", "html",
+                    lambda: cso_print_html(ctx).encode("utf-8"), _cso_fname(ctx, "Print_A4", "html"), "text/html", sig)
+    if st.checkbox("👁 Show the print preview here", key="cso_ex_prev"):
+        components.html(cso_print_html(ctx), height=760, scrolling=True)
+
+
+# ================================================================ THE PAGE
+def tab_cso():
+    st.markdown(_CSO_CSS, unsafe_allow_html=True)
+    if not st.session_state.get("user"):
+        st.warning("🔑 Please sign in from the sidebar to open the Chemical Cost Saving dashboard.")
+        return
+    if not _cso_can("view"):
+        render_access_denied(NAV_CSO)
+        return
+    try:
+        _cso_ensure()
+    except Exception as e:
+        st.error(f"Chemical Saving table setup failed: {e}")
+        return
+    units = _cso_units_view()
+    try:
+        df = _cso_df(units)
+    except Exception as e:
+        st.error(f"Chemical Saving records could not be read: {e}")
+        return
+    perms = [p for p, k in (("Add", "add"), ("Edit", "edit"), ("Delete", "delete"), ("Export", "export")) if _cso_can(k)]
+    st.markdown(f"<div class='cso-hero'><div class='t'>🧪 {_cso_esc(CSO_TITLE)}</div>"
+                f"<div class='s'><span class='tag'>{_cso_esc(' + '.join(units))}</span><span class='tag'>As on {local_now().strftime('%d-%b-%Y %I:%M %p')}</span>"
+                f"<span class='tag'>Your access: View{(' · ' + ' · '.join(perms)) if perms else ' only'}</span></div></div>", unsafe_allow_html=True)
+    labels = ["📊 Overview", "➕ Chemical Saving Entry", "📅 Date-Wise Report", "🧪 Chemical-Wise Analysis", "📈 Trends & Charts", "🔮 Next 7 Days Forecast",
+              "🎯 Month-End Projection", "🏛 Management Summary", "📤 Export Reports"]
+    sec = lazy_tab_select(labels, "lz_cso")
+    try:
+        if sec == 0:
+            _cso_sec_overview(df)
+        elif sec == 1:
+            _cso_sec_entry(df)
+        elif sec == 2:
+            _cso_sec_datewise(df, units)
+        elif sec == 3:
+            _cso_sec_chemwise(df)
+        elif sec == 4:
+            _cso_sec_charts(df)
+        elif sec == 5:
+            _cso_sec_forecast(df)
+        elif sec == 6:
+            _cso_sec_monthend(df)
+        elif sec == 7:
+            _cso_sec_summary(df)
+        else:
+            _cso_sec_export(df, units)
+    except Exception as e:
+        st.error(f"Chemical Saving page could not load this section: {e}")
+
+
+
 # ---- Sidebar navigation: expandable grouped links (active group shows its pages). UI only: every choice writes the same NAV_KEY route
 #      value the old buttons wrote, so all route strings, shortcuts (e.g. ERP Audit card) and RENDERERS are unchanged.
 NAV_GROUPS = [
@@ -44972,6 +46846,7 @@ NAV_GROUPS = [
 ]
 NAV_GROUPS.append(("Purchase", [("Purchase Management", NAV_PUR)]))
 NAV_GROUPS.append(("Audit Management", [("Audit Management System", NAV_AUDIT_MGMT)]))
+NAV_GROUPS.append(("Chemical Saving", [("Chemical Cost Saving", NAV_CSO)]))
 NAV_GROUPS.append(("Settings", [("Settings & Access Control", NAV_SETTINGS)]))      # shown to the Store Manager only (see acl_level)
 _NAV_GROUP_NAMES = [_g for _g, _p in NAV_GROUPS]
 _NAV_PAGES = {_g: dict(_p) for _g, _p in NAV_GROUPS}                       # group -> {visible label: route}
@@ -45192,6 +47067,8 @@ else:
         tab_audit_mgmt()
     elif active_tab == NAV_SAMPLE:
         tab_sample_io()
+    elif active_tab == NAV_CSO:
+        tab_cso()
     else:
         RENDERERS[TAB_NAMES.index(active_tab)]()
 render_session_cookie_js()
