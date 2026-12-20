@@ -44936,13 +44936,14 @@ import json as _cso_json
 import uuid as _cso_uuid
 from decimal import Decimal as _CsoDec, ROUND_HALF_UP as _CSO_RHU
 
-CSO_SCHEMA_V = 4
+CSO_SCHEMA_V = 5
 CSO_TITLE = "Chemical Cost Saving & Optimization Dashboard"
 CSO_PERMS = {
     "view":   ("Store Manager", "Executive", "Store Officer", "Auditor", "Accounts", "Admin"),
     "add":    ("Store Manager", "Executive", "Store Officer"),
     "edit":   ("Store Manager", "Executive"),
     "delete": ("Store Manager", "Executive"),
+    "verify": ("Auditor", "Executive"),     # Audit department verifies the physical saving stock; store users cannot verify their own figures
     "export": ("Store Manager", "Executive", "Store Officer", "Auditor", "Accounts", "Admin"),
 }
 CSO_MIN_DATE = date(2020, 1, 1)
@@ -45000,6 +45001,16 @@ def ensure_cso_tables():
                 chem_value DOUBLE PRECISION NOT NULL, mix_cost DOUBLE PRECISION NOT NULL, saving DOUBLE PRECISION NOT NULL,
                 remarks TEXT DEFAULT '', entered_by TEXT, created_by TEXT, created_at TEXT, updated_by TEXT, updated_at TEXT,
                 UNIQUE (factory_name, month_start, chem_key, mix_key))""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS cso_substore (
+                id SERIAL PRIMARY KEY, record_uid TEXT NOT NULL UNIQUE, factory_name TEXT NOT NULL, month_start DATE NOT NULL, transfer_date DATE NOT NULL,
+                chemical_name TEXT NOT NULL, mix_material TEXT NOT NULL, kg DOUBLE PRECISION NOT NULL, to_store TEXT NOT NULL, remarks TEXT DEFAULT '',
+                entered_by TEXT, created_by TEXT, created_at TEXT)""")
+            cur.execute("CREATE INDEX IF NOT EXISTS ix_cso_sub_month ON cso_substore (factory_name, month_start)")
+            cur.execute("""CREATE TABLE IF NOT EXISTS cso_verify (
+                id SERIAL PRIMARY KEY, factory_name TEXT NOT NULL, month_start DATE NOT NULL, status TEXT NOT NULL,
+                physical_kg DOUBLE PRECISION, physical_saving DOUBLE PRECISION, transferred_kg DOUBLE PRECISION, cons_kg DOUBLE PRECISION, cons_saving DOUBLE PRECISION,
+                fingerprint TEXT, verified_by TEXT, verified_role TEXT, verified_at TEXT, remark TEXT DEFAULT '',
+                UNIQUE (factory_name, month_start))""")
             _t = local_now().strftime("%Y-%m-%d %H:%M:%S")
             cur.execute("INSERT INTO cso_mix_materials (material_name, name_key, default_rate, created_by, created_at) VALUES ('Glauber Salt','glauber salt',16.25,'system',%s) ON CONFLICT (name_key) DO NOTHING", (_t,))
             cur.execute("INSERT INTO cso_mix_materials (material_name, name_key, default_rate, created_by, created_at) VALUES ('Water','water',0,'system',%s) ON CONFLICT (name_key) DO NOTHING", (_t,))
@@ -45068,7 +45079,7 @@ def _cso_can(action):
         lv = "none"
     if lv == "none":
         return False
-    if action in ("add", "edit", "delete") and lv != "edit":
+    if action in ("add", "edit", "delete") and lv != "edit":   # verify only needs the page to be visible
         return False
     return True
 
@@ -46082,6 +46093,10 @@ def _cso_audit_summary(action, old_json, new_json):
         return "; ".join(ch) or "No field changed"
     if action == "CHEMICAL_ADD":
         return f"Chemical name added: {n.get('chemical_name', '')}"
+    if action.startswith(("PHYSICAL", "SUBSTORE", "VERIFY", "REJECT")):
+        d = n or o
+        keys = ("unit", "month", "date", "chemical", "chemical_name", "mix", "mix_material", "kg", "physical_kg", "saving", "to_store", "status", "physical_saving", "transferred_kg")
+        return "; ".join(f"{k}: {d[k]}" for k in keys if k in d and d[k] not in (None, ""))[:300]
     return ""
 
 
@@ -46090,7 +46105,8 @@ def _cso_audit_view():
     if not rows:
         _cso_box("info", "No history yet. Every add, edit and delete of a chemical saving record is listed here.")
         return
-    acts = st.multiselect("Show", ["ADD", "EDIT", "DELETE", "CHEMICAL_ADD"], default=["ADD", "EDIT", "DELETE", "CHEMICAL_ADD"], key="cso_aud_f")
+    _all = ["ADD", "EDIT", "DELETE", "CHEMICAL_ADD", "PHYSICAL_ADD", "PHYSICAL_EDIT", "PHYSICAL_DELETE", "SUBSTORE_ADD", "SUBSTORE_DELETE", "VERIFY", "REJECT"]
+    acts = st.multiselect("Show", _all, default=_all, key="cso_aud_f")
     out = [{"When": r["done_at"], "By": r["done_by"], "Role": r["done_role"], "Action": r["action"], "Record": r["record_uid"] or "-",
             "What changed": _cso_audit_summary(r["action"], r["old_json"], r["new_json"]), "Reason": r["reason"] or ""} for r in rows if r["action"] in acts]
     st.dataframe(pd.DataFrame(out), hide_index=True, use_container_width=True, height=min(80 + 35 * len(out), 560))
@@ -46467,6 +46483,7 @@ def _cso_sec_summary(df):
         _cso_sec_title("Management summary")
         st.markdown("<div class='cso-sum'><ul style='margin:0;padding-left:18px'>" + "".join(f"<li>{_cso_esc(x)}</li>" for x in _cso_summary_lines(s, label)) + "</ul></div>",
                     unsafe_allow_html=True)
+    _cso_verify_overview(df, _cso_units_view())
     st.caption("Prepared for Head Office / CFO / GM / AGM review. Figures come only from saved records; items marked ESTIMATED are projections.")
 
 
@@ -47099,7 +47116,7 @@ def _cso_months_list(n=18):
     return out
 
 
-def _cso_sec_physical(df, units):
+def _cso_sec_physical_base(df, units):
     _cso_sec_title("Physical stock saving - monthly baseline")
     st.caption("The daily records are based on the daily issue (consumption). Here you enter the mix material (Glauber Salt / Water ...) that was PHYSICALLY received "
                "and used in the month. The month's cost saving is then worked out on this physical quantity. Daily records stay unchanged.")
@@ -47250,7 +47267,446 @@ def _cso_sec_physical(df, units):
                     res = _cso_tx_phys_delete(r["id"], user, role, _cso_now(), reason.strip())
                     if res:
                         done("✅ Physical entry deleted.")
+    # ---- PDF / print of this month's physical stock saving (same figures as the Reports tab)
+    if rows and _cso_can("export"):
+        _cso_sec_title("📄 Print / PDF - physical stock saving of this month")
+        _cso_phys_export(sel_units, mstart)
 
+
+# ================================================================ 11. SUB-STORE TRANSFER LEDGER + AUDIT VERIFICATION
+# Physical saving stock (cso_physical) -> sent to the sub store on dated transfers (cso_substore) -> verified by Audit at month end (cso_verify).
+# Verification stores a fingerprint of the figures; if anything changes afterwards the status turns into "Changed after verification".
+def _cso_month_end(m1):
+    return date(m1.year + (m1.month == 12), m1.month % 12 + 1, 1) - timedelta(days=1)
+
+
+def _cso_pick_month_units(units, key, single_unit=False):
+    months = _cso_months_list()
+    c = st.columns([1.3, 1.6])
+    m1 = c[0].selectbox("Month", months, format_func=lambda d: d.strftime("%B %Y"), key=f"{key}_m")
+    if single_unit or len(units) == 1:
+        if len(units) == 1:
+            c[1].text_input("Unit", value=units[0], disabled=True, key=f"{key}_u1")
+            return m1, [units[0]]
+        u = c[1].selectbox("Unit", units, key=f"{key}_u")
+        return m1, [u]
+    us = c[1].multiselect("Unit", units, default=units, key=f"{key}_us")
+    return m1, (us or units)
+
+
+def _cso_sub_df(units, m1):
+    if not units:
+        return pd.DataFrame()
+    return pd.DataFrame(q_c("SELECT * FROM cso_substore WHERE factory_name IN %s AND month_start=%s ORDER BY transfer_date, id", (tuple(units), m1)))
+
+
+def _cso_month_facts(df, units, m1):
+    """All figures of one month for the selected unit(s)."""
+    m2 = _cso_month_end(m1)
+    ph = _cso_phys_df(units, m1)
+    sb = _cso_sub_df(units, m1)
+    cons = df[(df["factory_name"].isin(units)) & (df["entry_date"].dt.date >= m1) & (df["entry_date"].dt.date <= m2)] if len(df) else df
+    cm = cons[cons["mix_material"] != ""] if len(cons) else cons
+    cons_by = {}
+    if len(cm):
+        for (ch, mx), g in cm.groupby(["chemical_name", "mix_material"]):
+            cons_by[(ch.lower(), mx.lower())] = (float(g["mix_qty"].sum()), float((g["saving_amt"] - g["extra_cost"]).sum()))
+    ent, replaced = [], set()
+    for _i, r in (ph.iterrows() if len(ph) else []):
+        key = (r["chemical_name"].lower(), r["mix_material"].lower())
+        replaced.add(key)
+        sent = float(sb[(sb["chemical_name"].str.lower() == key[0]) & (sb["mix_material"].str.lower() == key[1]) & (sb["factory_name"] == r["factory_name"])]["kg"].sum()) if len(sb) else 0.0
+        ck = cons_by.get(key, (0.0, 0.0))
+        ent.append({"unit": r["factory_name"], "chemical": r["chemical_name"], "mix": r["mix_material"], "kg": float(r["physical_kg"]), "saving": float(r["saving"]),
+                    "chem_rate": float(r["chem_rate"]), "mix_rate": float(r["mix_rate"]), "sent": sent, "balance": float(r["physical_kg"]) - sent,
+                    "cons_kg": ck[0], "cons_sav": ck[1], "remarks": r["remarks"]})
+    other_sav = sum(v[1] for k, v in cons_by.items() if k not in replaced)
+    other_kg = sum(v[0] for k, v in cons_by.items() if k not in replaced)
+    F = {"m1": m1, "m2": m2, "ent": ent, "sb": sb, "cons": cons, "cons_by": cons_by, "other_sav": other_sav, "other_kg": other_kg,
+         "phys_kg": sum(e["kg"] for e in ent), "phys_sav": sum(e["saving"] for e in ent), "sent": sum(e["sent"] for e in ent),
+         "cons_kg": sum(v[0] for v in cons_by.values()), "cons_sav": sum(v[1] for v in cons_by.values())}
+    F["balance"] = F["phys_kg"] - F["sent"]
+    F["report_sav"] = F["phys_sav"] + other_sav
+    fp = {"ent": sorted([(e["unit"], e["chemical"], e["mix"], round(e["kg"], 4), round(e["chem_rate"], 4), round(e["mix_rate"], 4)) for e in ent]),
+          "sb": sorted([(str(r["factory_name"]), str(r["transfer_date"]), r["chemical_name"], r["mix_material"], round(float(r["kg"]), 4), r["to_store"]) for _i, r in sb.iterrows()]) if len(sb) else [],
+          "cons": [round(F["cons_kg"], 2), round(F["cons_sav"], 2)]}
+    F["fp"] = hashlib.sha256(_cso_json.dumps(fp, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
+    return F
+
+
+@tx
+def _cso_tx_sub_add(p, uid, user, label, role, now):
+    run("""INSERT INTO cso_substore (record_uid, factory_name, month_start, transfer_date, chemical_name, mix_material, kg, to_store, remarks, entered_by, created_by, created_at)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (uid, p["unit"], p["month"], p["date"], p["chemical"], p["mix"], float(p["kg"]), p["to_store"], " ".join(str(p["remarks"]).split()), label, user, now))
+    run("INSERT INTO cso_audit (record_id, record_uid, action, old_json, new_json, reason, done_by, done_role, done_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        (None, uid, "SUBSTORE_ADD", None, _cso_json.dumps(p, default=str), "", user, role, now))
+    return {"uid": uid}
+
+
+@tx
+def _cso_tx_sub_delete(rid, user, role, now, reason):
+    old = q("SELECT * FROM cso_substore WHERE id=%s", (rid,))
+    if not old:
+        return {"gone": True}
+    run("DELETE FROM cso_substore WHERE id=%s", (rid,))
+    run("INSERT INTO cso_audit (record_id, record_uid, action, old_json, new_json, reason, done_by, done_role, done_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        (None, old[0]["record_uid"], "SUBSTORE_DELETE", _cso_json.dumps(dict(old[0]), default=str), None, reason, user, role, now))
+    return {"ok": True}
+
+
+@tx
+def _cso_tx_verify(unit, m1, status, F, remark, user, role, now):
+    run("""INSERT INTO cso_verify (factory_name, month_start, status, physical_kg, physical_saving, transferred_kg, cons_kg, cons_saving, fingerprint,
+                                   verified_by, verified_role, verified_at, remark)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+           ON CONFLICT (factory_name, month_start) DO UPDATE SET status=EXCLUDED.status, physical_kg=EXCLUDED.physical_kg, physical_saving=EXCLUDED.physical_saving,
+             transferred_kg=EXCLUDED.transferred_kg, cons_kg=EXCLUDED.cons_kg, cons_saving=EXCLUDED.cons_saving, fingerprint=EXCLUDED.fingerprint,
+             verified_by=EXCLUDED.verified_by, verified_role=EXCLUDED.verified_role, verified_at=EXCLUDED.verified_at, remark=EXCLUDED.remark""",
+        (unit, m1, status, F["phys_kg"], F["phys_sav"], F["sent"], F["cons_kg"], F["cons_sav"], F["fp"], user, role, now, remark))
+    run("INSERT INTO cso_audit (record_id, record_uid, action, old_json, new_json, reason, done_by, done_role, done_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        (None, f"VER-{unit}-{m1:%Y%m}", "VERIFY" if status == "Verified" else "REJECT", None,
+         _cso_json.dumps({"unit": unit, "month": str(m1), "status": status, "physical_kg": F["phys_kg"], "physical_saving": F["phys_sav"], "transferred_kg": F["sent"]}),
+         remark, user, role, now))
+    return {"ok": True}
+
+
+def _cso_ver_row(unit, m1):
+    try:
+        r = q_c("SELECT * FROM cso_verify WHERE factory_name=%s AND month_start=%s", (unit, m1))
+        return dict(r[0]) if r else None
+    except Exception:
+        return None
+
+
+def _cso_ver_status(ver, F):
+    """(label, tone) of the verification of one unit-month against the CURRENT figures."""
+    if not ver:
+        return "Not yet verified by Audit", "warn"
+    if ver["status"] == "Rejected":
+        return f"Audit query / rejected by {ver['verified_by']} on {ver['verified_at'][:10]}", "bad"
+    if ver["fingerprint"] != F["fp"]:
+        return f"⚠ Figures changed after Audit verification ({ver['verified_by']}, {ver['verified_at'][:10]}) - needs re-verification", "bad"
+    return f"✅ Audit Verified by {ver['verified_by']} ({ver['verified_role']}) on {ver['verified_at'][:16]}", "good"
+
+
+def _cso_ledger_rows(F):
+    """Date-wise: saving booked from the daily issue, and what was sent to the sub store."""
+    days = {}
+    cons = F["cons"]
+    if len(cons):
+        cm = cons[cons["mix_material"] != ""]
+        for d, g in cm.groupby(cm["entry_date"].dt.date):
+            days.setdefault(d, {"book": 0.0, "sent": 0.0, "to": [], "rem": []})["book"] += float(g["mix_qty"].sum())
+    for _i, r in (F["sb"].iterrows() if len(F["sb"]) else []):
+        d = r["transfer_date"]
+        x = days.setdefault(d, {"book": 0.0, "sent": 0.0, "to": [], "rem": []})
+        x["sent"] += float(r["kg"]); x["to"].append(f"{r['chemical_name']} → {r['to_store']}"); x["rem"].append(r["remarks"] or "")
+    out, cb, cs = [], 0.0, 0.0
+    for d in sorted(days):
+        x = days[d]; cb += x["book"]; cs += x["sent"]
+        out.append({"Date": d, "Saving booked that day (KG)": x["book"], "Cumulative saving booked (KG)": cb, "Sent to sub store (KG)": x["sent"],
+                    "Cumulative sent (KG)": cs, "Sent to": "; ".join(x["to"]), "Remarks": "; ".join(r for r in x["rem"] if r)})
+    return out
+
+
+def cso_xlsx_verification(F, unit_label, ver, status_txt):
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Audit Verification"
+    ctx = {"company": REPORT_COMPANY, "app": CSO_APP_NAME, "label": F["m1"].strftime("%B %Y"), "units": unit_label, "filter": "All chemicals",
+           "prepared_on": local_now().strftime("%d-%b-%Y %I:%M %p"), "prepared_by": _cso_actor()[1]}
+    r = _cso_xl_head(ws, ctx, "Physical saving stock - audit verification", 8)
+    _cso_xl_put(ws, r, 1, "AUDIT STATUS", bold=True, size=12); r += 1
+    _cso_xl_put(ws, r, 1, status_txt, bold=True); r += 1
+    if ver:
+        _cso_xl_put(ws, r, 1, f"Audit remark: {ver['remark']}"); r += 1
+    r += 1
+    rows = [[e["unit"], e["chemical"], e["mix"], e["kg"], e["sent"], e["balance"], e["chem_rate"], e["mix_rate"], e["saving"], e["cons_kg"], e["kg"] - e["cons_kg"]] for e in F["ent"]]
+    _cso_xl_put(ws, r, 1, "PHYSICAL SAVING STOCK (verified quantity)", bold=True, size=12); r += 1
+    r, _f = _cso_xl_table(ws, r, ["Unit", "Chemical", "Mix material", "Physical saving (KG)", "Sent to sub store (KG)", "Balance in main store (KG)", "Chemical rate (BDT)",
+                                  "Mix rate (BDT)", "Cost saving (BDT)", "Daily-issue basis (KG)", "Difference (KG)"], rows,
+                          [None, None, None] + [_CSO_F_KG] * 8,
+                          total=["TOTAL", "", "", F["phys_kg"], F["sent"], F["balance"], "", "", F["phys_sav"], sum(e["cons_kg"] for e in F["ent"]), sum(e["kg"] - e["cons_kg"] for e in F["ent"])],
+                          widths=[22, 26, 16, 16, 16, 16, 14, 12, 16, 16, 14])
+    for lbl, v in (("Daily-issue (consumption) saving KG, whole month", F["cons_kg"]), ("Daily-issue (consumption) saving BDT, whole month", F["cons_sav"]),
+                   ("Month saving to report (BDT): physical where entered + daily records for the rest", F["report_sav"])):
+        _cso_xl_put(ws, r, 1, lbl, bold=True); _cso_xl_put(ws, r, 6, v, fmt=_CSO_F_BDT, bold=True); r += 1
+    r += 1
+    _cso_xl_put(ws, r, 1, "DATE-WISE LEDGER: saving booked vs sent to sub store", bold=True, size=12); r += 1
+    lr = _cso_ledger_rows(F)
+    r, _f = _cso_xl_table(ws, r, ["Date", "Saving booked that day (KG)", "Cumulative saving booked (KG)", "Sent to sub store (KG)", "Cumulative sent (KG)", "Sent to", "Remarks"],
+                          [[x["Date"], x["Saving booked that day (KG)"], x["Cumulative saving booked (KG)"], x["Sent to sub store (KG)"], x["Cumulative sent (KG)"], x["Sent to"], x["Remarks"]] for x in lr],
+                          [_CSO_F_DATE, _CSO_F_KG, _CSO_F_KG, _CSO_F_KG, _CSO_F_KG, None, None],
+                          total=["TOTAL", F["cons_kg"], "", F["sent"], "", "", ""])
+    _cso_xl_finish(ws, freeze=None)
+    return _cso_xl_bytes(wb)
+
+
+# ---------------------------------------------------------------- the three screens
+def _cso_sub_screen(df, units):
+    m1, us = _cso_pick_month_units(units, "cso_sb")
+    F = _cso_month_facts(df, us, m1)
+    _cso_kgrid([
+        _cso_kpi("Physical saving stock", _cso_kg(F["phys_kg"]), "From the physical baseline of the month", "teal"),
+        _cso_kpi("Sent to sub store", _cso_kg(F["sent"]), f"{len(F['sb'])} transfer(s)", "navy"),
+        _cso_kpi("Balance in main store", _cso_kg(F["balance"]), "Physical stock - sent", "gold"),
+        _cso_kpi("Saving booked (daily issue)", _cso_kg(F["cons_kg"]), f"Saving {_cso_bdt(F['cons_sav'], 2)}", "slate"),
+    ])
+    if not F["ent"]:
+        _cso_box("info", "First enter the physical quantity of this month in <b>Physical Baseline</b>; the sub-store transfers are taken from that stock.")
+    else:
+        t = pd.DataFrame([{"Unit": e["unit"], "Chemical": e["chemical"], "Mix material": e["mix"], "Physical (KG)": e["kg"], "Sent to sub store (KG)": e["sent"],
+                           "Balance (KG)": e["balance"]} for e in F["ent"]])
+        st.dataframe(t, hide_index=True, use_container_width=True)
+    if _cso_can("add") and F["ent"]:
+        with st.expander("🚚 Record a transfer to the sub store", expanded=True):
+            ver = st.session_state.get("cso_sb_ver", 0)
+            k = lambda n: f"cso_sb{ver}_{n}"
+            user, label = _cso_actor()
+            opts = {f"{e['unit']} · {e['chemical']} · {e['mix']} (balance {e['balance']:,.2f} KG)": e for e in F["ent"]}
+            c = st.columns([2.2, 1.1, 1.1])
+            pick = c[0].selectbox("From saving stock of", list(opts), key=k("ent"))
+            e = opts[pick]
+            tdate = c[1].date_input("Transfer date", value=min(_cso_today(), F["m2"]), min_value=F["m1"], max_value=min(_cso_today(), F["m2"]), key=k("date"), format="DD/MM/YYYY")
+            kg = c[2].number_input("Quantity sent (KG)", min_value=0.0, max_value=CSO_MAX_QTY, value=0.0, step=1.0, format="%.2f", key=k("kg"))
+            c2 = st.columns([1.2, 2])
+            to = c2[0].text_input("Sent to (sub store)", value="Sub Store", max_chars=60, key=k("to"))
+            rem = c2[1].text_input("Remarks / challan no. (required)", max_chars=200, key=k("rem"))
+            if st.button("💾 Save transfer", type="primary", key=k("save")):
+                errs = []
+                if not (0 < kg <= e["balance"] + 1e-9):
+                    errs.append(f"Quantity must be more than 0 and not more than the balance ({e['balance']:,.2f} KG).")
+                if len(to.strip()) < 2:
+                    errs.append("Please enter the sub store name.")
+                if len(" ".join(rem.split())) < 3:
+                    errs.append("Remarks / challan no. is required (at least 3 characters).")
+                blk = _cso_write_block(e["unit"])
+                if blk:
+                    errs.append(blk)
+                if errs:
+                    for x in errs:
+                        st.error(x)
+                else:
+                    uid = f"SUB-{F['m1']:%Y%m}-{_cso_uuid.uuid4().hex[:8].upper()}"
+                    p = {"unit": e["unit"], "month": F["m1"], "date": tdate, "chemical": e["chemical"], "mix": e["mix"], "kg": kg, "to_store": " ".join(to.split()), "remarks": rem}
+                    res = _cso_tx_sub_add(p, uid, user, label, st.session_state.get("role") or "", _cso_now())
+                    if res:
+                        st.session_state["cso_sb_ver"] = ver + 1
+                        done(f"✅ Saved {uid} · {kg:,.2f} KG of {e['chemical']} sent to {p['to_store']} on {tdate:%d-%b-%Y}")
+    _cso_sec_title("Date-wise ledger: saving booked vs sent to sub store")
+    lr = _cso_ledger_rows(F)
+    if lr:
+        st.dataframe(pd.DataFrame(lr), hide_index=True, use_container_width=True, height=min(80 + 35 * len(lr), 520))
+        st.caption("Cumulative saving booked shows how much saving had been booked up to each date; Sent to sub store shows what left the main store on that date.")
+    else:
+        _cso_box("info", "No saving booked or transfers in this month yet.")
+    if len(F["sb"]) and (_cso_can("delete")):
+        with st.expander("🗑 Delete a transfer entry"):
+            o = {f"{r['record_uid']} · {r['transfer_date']} · {r['chemical_name']} · {float(r['kg']):,.2f} KG → {r['to_store']}": int(r["id"]) for _i, r in F["sb"].iterrows()}
+            pk = st.selectbox("Transfer", list(o), key="cso_sb_delpick")
+            reason = st.text_input("Reason (required)", key="cso_sb_delreason", max_chars=200)
+            sure = st.checkbox("I confirm I want to delete this transfer", key="cso_sb_delsure")
+            if st.button("🗑 Delete transfer", key="cso_sb_delbtn", disabled=not sure):
+                if len(reason.strip()) < 3:
+                    st.error("Please give the reason for deleting.")
+                else:
+                    res = _cso_tx_sub_delete(o[pk], _cso_actor()[0], st.session_state.get("role") or "", _cso_now(), reason.strip())
+                    if res:
+                        done("✅ Transfer deleted.")
+
+
+def _cso_verify_screen(df, units):
+    m1, us = _cso_pick_month_units(units, "cso_vf", single_unit=True)
+    unit = us[0]
+    F = _cso_month_facts(df, [unit], m1)
+    ver = _cso_ver_row(unit, m1)
+    txt, tone = _cso_ver_status(ver, F)
+    _cso_box(tone, f"<b>{_cso_esc(m1.strftime('%B %Y'))} · {_cso_esc(unit)}</b> - {_cso_esc(txt)}")
+    _cso_kgrid([
+        _cso_kpi("Physical saving stock", _cso_kg(F["phys_kg"]), "Quantity for Audit to verify", "teal"),
+        _cso_kpi("Cost saving on physical stock", _cso_bdt(F["phys_sav"], 2), "Chemical value - mix cost", "green"),
+        _cso_kpi("Sent to sub store", _cso_kg(F["sent"]), f"Balance {_cso_kg(F['balance'])}", "navy"),
+        _cso_kpi("Daily-issue basis", _cso_kg(F["cons_kg"]), f"Saving {_cso_bdt(F['cons_sav'], 2)}", "slate"),
+        _cso_kpi("Month saving to report", _cso_bdt(F["report_sav"], 2), "Physical where entered + daily records for the rest", "gold"),
+    ])
+    if F["ent"]:
+        st.dataframe(pd.DataFrame([{"Chemical": e["chemical"], "Mix material": e["mix"], "Physical (KG)": e["kg"], "Daily-issue basis (KG)": e["cons_kg"],
+                                    "Difference (KG)": e["kg"] - e["cons_kg"], "Sent to sub store (KG)": e["sent"], "Balance (KG)": e["balance"], "Cost saving (BDT)": e["saving"]}
+                                   for e in F["ent"]]), hide_index=True, use_container_width=True)
+    else:
+        _cso_box("info", "No physical quantity has been entered for this month, so there is nothing to verify yet.")
+    if ver and ver.get("remark"):
+        st.caption(f"Audit remark: {ver['remark']}")
+    if _cso_can("verify") and F["ent"]:
+        with st.expander("✅ Audit verification (Audit department)", expanded=ver is None or ver["fingerprint"] != F["fp"]):
+            st.caption("Confirm only after you have physically checked the saving stock and the sub-store transfers shown above.")
+            chk = st.checkbox("I have physically verified the saving stock quantity and the sub-store transfers of this month", key=f"cso_vf_chk_{unit}_{m1}")
+            rem = st.text_input("Audit remark (required)", max_chars=300, key=f"cso_vf_rem_{unit}_{m1}", placeholder="e.g. Physical count 650 KG checked on 31-Dec-2026, matches sub-store challans")
+            b = st.columns([1, 1, 3])
+            user, _l = _cso_actor()
+            role = st.session_state.get("role") or ""
+            if b[0].button("✅ Verify", type="primary", key=f"cso_vf_ok_{unit}_{m1}", disabled=not chk):
+                if len(rem.strip()) < 3:
+                    st.error("Please write the audit remark.")
+                else:
+                    res = _cso_tx_verify(unit, m1, "Verified", F, rem.strip(), user, role, _cso_now())
+                    if res:
+                        done(f"✅ {m1:%B %Y} verified: {_cso_kg(F['phys_kg'])} · saving {_cso_bdt(F['phys_sav'], 2)}")
+            if b[1].button("❌ Query / Reject", key=f"cso_vf_no_{unit}_{m1}"):
+                if len(rem.strip()) < 3:
+                    st.error("Please write the reason in the audit remark.")
+                else:
+                    res = _cso_tx_verify(unit, m1, "Rejected", F, rem.strip(), user, role, _cso_now())
+                    if res:
+                        done("Saved as audit query / rejected.")
+    elif not _cso_can("verify"):
+        st.caption("🔒 Only the Audit department (Auditor) or Executive can verify. Store users cannot verify their own figures.")
+    if _cso_can("export") and F["ent"]:
+        sig = (unit, str(m1), F["fp"], txt)
+        if st.session_state.get("cso_vf_xl_sig") != sig:
+            st.session_state.pop("cso_vf_xl", None)
+        if st.button("📗 Prepare audit verification Excel", key="cso_vf_xlbtn"):
+            st.session_state["cso_vf_xl"] = cso_xlsx_verification(F, unit, ver, txt)
+            st.session_state["cso_vf_xl_sig"] = sig
+        if st.session_state.get("cso_vf_xl"):
+            st.download_button("⬇ Download audit verification report (Excel)", st.session_state["cso_vf_xl"], file_name=f"Chemical_Saving_Audit_Verification_{m1:%Y-%m}.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="cso_vf_xldl")
+    rows = q_c("SELECT done_at, done_by, done_role, action, reason FROM cso_audit WHERE action IN ('VERIFY','REJECT') AND record_uid=%s ORDER BY id DESC LIMIT 20", (f"VER-{unit}-{m1:%Y%m}",))
+    if rows:
+        _cso_sec_title("Verification history")
+        st.dataframe(pd.DataFrame([{"When": r["done_at"], "By": r["done_by"], "Role": r["done_role"], "Result": "Verified" if r["action"] == "VERIFY" else "Rejected / query",
+                                    "Audit remark": r["reason"]} for r in rows]), hide_index=True, use_container_width=True)
+
+
+def _cso_sec_physical(df, units):
+    t = lazy_tab_select(["⚖️ Physical Baseline", "🚚 Sub Store Transfer", "✅ Audit Verification"], "lz_cso_ph")
+    if t == 0:
+        _cso_sec_physical_base(df, units)
+    elif t == 1:
+        _cso_sub_screen(df, units)
+    else:
+        _cso_verify_screen(df, units)
+
+
+def _cso_verify_overview(df, units):
+    """Management summary block: audit status of the last 3 months."""
+    try:
+        rows = []
+        for m1 in _cso_months_list(3):
+            for u in units:
+                F = _cso_month_facts(df, [u], m1)
+                if not F["ent"]:
+                    continue
+                ver = _cso_ver_row(u, m1)
+                txt, _t = _cso_ver_status(ver, F)
+                rows.append({"Month": m1.strftime("%B %Y"), "Unit": u, "Physical saving (KG)": F["phys_kg"], "Cost saving (BDT)": F["phys_sav"], "Audit status": txt})
+        if rows:
+            _cso_sec_title("Audit verification of physical saving stock")
+            st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    except Exception:
+        pass
+
+
+
+# ================================================================ 12. CHEMICAL SAVING REPORT: CONSUMPTION vs PHYSICAL
+# Reports tab entry + PDF / print of the Physical Baseline. Read-only: uses the same figures as _cso_month_facts (no new table, nothing written).
+def _cso_month_range(a, b):
+    out, y, m = [], a.year, a.month
+    while (y, m) <= (b.year, b.month):
+        out.append(date(y, m, 1))
+        m += 1
+        if m == 13:
+            y, m = y + 1, 1
+    return out
+
+
+def _cso_saving_parts(units, d1=None, d2=None):
+    """(blocks, notes, kpis) of the Chemical Saving report: consumption basis (daily issue) vs physical stock, per unit and month. d1/d2 None = all time."""
+    df = _cso_df(units)
+    today = _cso_today()
+    if d1 is None:
+        if len(df) == 0:
+            return [], [], []
+        a = df["entry_date"].min().date().replace(day=1)
+        b = today.replace(day=1)
+    else:
+        a = pd.Timestamp(d1).date().replace(day=1)
+        b = pd.Timestamp(d2 or today).date().replace(day=1)
+    months = _cso_month_range(a, b) if a <= b else []
+    cols = [("Month", "t"), ("Chemical", "t"), ("Mix Material", "t"), ("Consumption Basis (KG)", "q"), ("Physical (KG)", "q"), ("Difference (KG)", "q"),
+            ("Sent to Sub Store (KG)", "q"), ("Balance in Main Store (KG)", "q"), ("Consumption Saving (BDT)", "a"), ("Physical Saving (BDT)", "a"), ("Remarks", "t")]
+    blocks = []
+    K = {"cons_p": 0.0, "phys": 0.0, "diffp": 0.0, "sent": 0.0, "bal": 0.0, "csav": 0.0, "psav": 0.0}
+    for u in units:
+        rows, acc = [], {k: 0.0 for k in K}
+        for m1 in months:
+            F = _cso_month_facts(df, [u], m1)
+            cm = F["cons"][F["cons"]["mix_material"] != ""] if len(F["cons"]) else F["cons"]
+            names = {}
+            if len(cm):
+                for c_, mx in cm[["chemical_name", "mix_material"]].drop_duplicates().itertuples(index=False):
+                    names[(str(c_).lower(), str(mx).lower())] = (c_, mx)
+            ml, seen = f"{m1:%b %Y}", set()
+            for e in F["ent"]:
+                key = (e["chemical"].lower(), e["mix"].lower())
+                seen.add(key)
+                diff = e["kg"] - e["cons_kg"]
+                rows.append([ml, e["chemical"], e["mix"], e["cons_kg"], e["kg"], diff, e["sent"], e["balance"], e["cons_sav"], e["saving"], str(e["remarks"] or "")])
+                acc["cons_p"] += e["cons_kg"]; acc["phys"] += e["kg"]; acc["diffp"] += diff; acc["sent"] += e["sent"]
+                acc["bal"] += e["balance"]; acc["csav"] += e["cons_sav"]; acc["psav"] += e["saving"]
+            for key, (kg_, sav_) in F["cons_by"].items():
+                if key in seen:
+                    continue
+                c_, mx = names.get(key, (key[0], key[1]))
+                rows.append([ml, c_, mx, kg_, None, None, None, None, sav_, None, "No physical entry for this month"])
+                acc["csav"] += sav_
+        if not rows:
+            blocks.append({"unit": u, "sections": []})
+            continue
+        tot = ["TOTAL", "", "", sum(r[3] for r in rows), acc["phys"], acc["diffp"], acc["sent"], acc["bal"], acc["csav"], acc["psav"], ""]
+        blocks.append({"unit": u, "sections": [_rp_sec(cols, rows, tot, note="Difference total covers only chemicals that have a physical entry.")]})
+        for k in K:
+            K[k] += acc[k]
+    notes = [
+        "Consumption Basis = mix material used in production from the daily issue records of Chemical Cost Saving (consumption-based saving).",
+        "Physical = the physical quantity of the mix material for the month (Physical Baseline). Difference = Physical - Consumption Basis, for chemicals that have a physical entry.",
+        f"Reason for the difference: during the physical issue from the sub store, production sometimes receives a slightly smaller quantity than the one recorded, "
+        f"so the production consumption can be lower than the physical stock. Total: physical {K['phys']:,.2f} KG against consumption {K['cons_p']:,.2f} KG, "
+        f"difference {K['phys'] - K['cons_p']:,.2f} KG.",
+        "Physical saving = chemical value - mix material cost on the physical quantity (same calculation as the Physical Baseline tab).",
+    ]
+    kpis = [("📦", "Consumption Basis", _cso_kg(K["cons_p"]), "Daily production issue", "blue"),
+            ("⚖️", "Physical Stock", _cso_kg(K["phys"]), "Physical mix material", "teal"),
+            ("📏", "Difference", _cso_kg(K["phys"] - K["cons_p"]), "Physical - Consumption", "amber"),
+            ("💰", "Physical Saving", _cso_bdt(K["psav"], 2), "Chemical value - mix cost", "green")]
+    return blocks, notes, kpis
+
+
+def _cso_rp_chem_saving(P):
+    """Reports tab: Chemical Saving Report (consumption vs physical) for the selected unit(s) and period."""
+    _cso_ensure()
+    return _cso_saving_parts(P["units"], P["d1"], P["d2"])
+
+
+def _cso_phys_export(units, m1):
+    """PDF / print of one month's physical stock saving, built with the Reports tab layout."""
+    m2 = _cso_month_end(m1)
+    blocks, notes, kpis = _cso_saving_parts(units, m1, m2)
+    doc = _rp_doc("PHYSICAL STOCK SAVING - MONTHLY BASELINE", "Physical Stock Saving Report (Consumption vs Physical)", units,
+                  f"{m1:%d-%b-%Y} to {m2:%d-%b-%Y}", [("Month", m1.strftime("%B %Y"))], "L", blocks, notes)
+    doc["kpis"] = kpis
+    sig = hashlib.md5(repr((str(m1), tuple(units), blocks)).encode("utf-8")).hexdigest()
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", f"Physical_Stock_Saving_{'_'.join(units)}_{m1:%Y-%m}").strip("_")
+    _cso_export_row("📕 Physical stock saving - PDF (A4)", "Monthly physical baseline, consumption comparison, sub-store issue and variance notes", "physpdf",
+                    lambda: _rp_pdf(doc), f"{slug}.pdf", "application/pdf", sig)
+    _cso_export_row("🖨 Physical stock saving - Print (A4 HTML)", "Open the downloaded file in a browser and press Print (or Save as PDF)", "physhtml",
+                    lambda: _rp_html(doc).encode("utf-8"), f"{slug}.html", "text/html", sig)
+
+
+RP_REGISTRY.append(dict(key="chemsaving", label="Chemical Saving Report (Consumption vs Physical)", title="CHEMICAL SAVING REPORT - CONSUMPTION vs PHYSICAL STOCK",
+                        type="Chemical Cost Saving Report (Consumption vs Physical)", dates=True, flt=(), orient="L", fn=_cso_rp_chem_saving))
 
 
 # ---- Sidebar navigation: expandable grouped links (active group shows its pages). UI only: every choice writes the same NAV_KEY route
