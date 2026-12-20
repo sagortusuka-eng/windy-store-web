@@ -44940,7 +44940,7 @@ import json as _cso_json
 import uuid as _cso_uuid
 from decimal import Decimal as _CsoDec, ROUND_HALF_UP as _CSO_RHU
 
-CSO_SCHEMA_V = 6   # v6: re-runs the (IF NOT EXISTS) table setup so cso_substore is created on servers that had cached the v5 check
+CSO_SCHEMA_V = 7   # v7: cso_physical.check_date (date the physical balance was counted) - re-runs the (IF NOT EXISTS) setup
 CSO_TITLE = "Chemical Cost Saving & Optimization Dashboard"
 CSO_PERMS = {
     "view":   ("Store Manager", "Executive", "Store Officer", "Auditor", "Accounts", "Admin"),
@@ -45005,6 +45005,7 @@ def ensure_cso_tables():
                 chem_value DOUBLE PRECISION NOT NULL, mix_cost DOUBLE PRECISION NOT NULL, saving DOUBLE PRECISION NOT NULL,
                 remarks TEXT DEFAULT '', entered_by TEXT, created_by TEXT, created_at TEXT, updated_by TEXT, updated_at TEXT,
                 UNIQUE (factory_name, month_start, chem_key, mix_key))""")
+            cur.execute("ALTER TABLE cso_physical ADD COLUMN IF NOT EXISTS check_date DATE")
             cur.execute("""CREATE TABLE IF NOT EXISTS cso_substore (
                 id SERIAL PRIMARY KEY, record_uid TEXT NOT NULL UNIQUE, factory_name TEXT NOT NULL, month_start DATE NOT NULL, transfer_date DATE NOT NULL,
                 chemical_name TEXT NOT NULL, mix_material TEXT NOT NULL, kg DOUBLE PRECISION NOT NULL, to_store TEXT NOT NULL, remarks TEXT DEFAULT '',
@@ -45788,7 +45789,13 @@ def _cso_sec_overview(df):
         _ph_units = _cso_units_view()
         _ph = _cso_phys_df(_ph_units, today.replace(day=1))
         _ph_sav = float(_ph["saving"].sum()) if len(_ph) else 0.0
-        _ph_sub = f"{len(_ph)} physical entr{'y' if len(_ph) == 1 else 'ies'} · {today:%B %Y}"
+        _ph_dates = [x for x in _ph["check_date"] if x] if (len(_ph) and "check_date" in _ph.columns) else []
+        if _ph_dates:
+            _ph_sub = f"Physical balance checked on {_cso_dmy(max(_ph_dates))} · {len(_ph)} entr{'y' if len(_ph) == 1 else 'ies'} · {today:%B %Y}"
+        elif len(_ph):
+            _ph_sub = f"{len(_ph)} entr{'y' if len(_ph) == 1 else 'ies'} · check date not recorded · {today:%B %Y}"
+        else:
+            _ph_sub = f"No physical balance checked yet for {today:%B %Y}"
     except Exception:
         _ph_sav, _ph_sub = 0.0, f"{today:%B %Y}"
     _cso_kgrid([
@@ -47078,11 +47085,11 @@ def _cso_phys_df(units, m1=None):
 @tx
 def _cso_tx_phys_add(p, c, uid, user, label, role, now):
     rows = run("""INSERT INTO cso_physical (record_uid, factory_name, month_start, chemical_name, chem_key, mix_material, mix_key, physical_kg,
-                    chem_rate, mix_rate, chem_value, mix_cost, saving, remarks, entered_by, created_by, created_at, updated_by, updated_at)
-                  VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id""",
+                    chem_rate, mix_rate, chem_value, mix_cost, saving, remarks, entered_by, created_by, created_at, updated_by, updated_at, check_date)
+                  VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id""",
                (uid, p["unit"], p["month"], p["chemical"], _cso_key(p["chemical"]), p["mix"], _cso_key(p["mix"]), float(p["kg"]),
                 float(p["chem_rate"]), float(p["mix_rate"]), c["chem_value"], c["mix_cost"], c["saving"],
-                " ".join(str(p["remarks"]).split()), label, user, now, user, now))
+                " ".join(str(p["remarks"]).split()), label, user, now, user, now, p.get("check_date") or _cso_today()))
     if not rows:
         return {"dup": True}
     run("INSERT INTO cso_audit (record_id, record_uid, action, old_json, new_json, reason, done_by, done_role, done_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
@@ -47158,6 +47165,7 @@ def _cso_sec_physical_base(df, units):
             ck, cs = cons_by.get((r["chemical_name"].lower(), r["mix_material"].lower()), (0.0, 0.0))
             replaced.add((r["chemical_name"].lower(), r["mix_material"].lower()))
             rows.append({"id": int(r["id"]), "Unit": r["factory_name"], "Chemical": r["chemical_name"], "Mix Material": r["mix_material"],
+                         "Physical check date": _cso_dmy(r["check_date"]) if r.get("check_date") else "",
                          "Consumption basis (KG)": ck, "Physical (KG)": float(r["physical_kg"]), "Difference (KG)": float(r["physical_kg"]) - ck,
                          "Chemical rate": float(r["chem_rate"]), "Mix rate": float(r["mix_rate"]), "Chemical value (BDT)": float(r["chem_value"]),
                          "Mix cost (BDT)": float(r["mix_cost"]), "Cost saving (BDT)": float(r["saving"]), "Remarks": r["remarks"]})
@@ -47211,13 +47219,15 @@ def _cso_sec_physical_base(df, units):
                                        help="Rate of the chemical that the mix material replaces (1 KG of mix replaces 1 KG of chemical).")
             mrate = rr[2].number_input("Mix Material Cost Per KG (BDT)", min_value=0.0, max_value=CSO_MAX_RATE, value=float(rates.get(mix, 0.0)), step=0.5, format="%.2f",
                                        key=k(f"mr_{ck}_{_cso_key(mix)}"))
+            _mx = min(_cso_today(), _cso_month_end(mstart))
+            cdate = st.date_input("Physical check date (date the balance was counted)", value=_mx, min_value=mstart, max_value=_mx, key=k("cdate"), format="DD/MM/YYYY")
             rem = st.text_area("Remarks (required)", max_chars=CSO_REMARK_MAX, height=70, key=k("rem"), placeholder="e.g. Glauber Salt 650 KG received, challan no. ...")
             cal = _cso_phys_calc(kg, crate, mrate)
             st.markdown(f"<div class='cso-prev'><div><div class='l'>Chemical value of {kg:,.2f} KG</div><div class='v'>{_cso_bdt(cal['chem_value'], 2)}</div></div>"
                         f"<div><div class='l'>Mix material cost</div><div class='v'>{_cso_bdt(cal['mix_cost'], 2)}</div></div>"
                         f"<div><div class='l'>Net cost saving</div><div class='v'>{_cso_bdt(cal['saving'], 2)}</div></div></div>", unsafe_allow_html=True)
             if st.button("💾 Save physical quantity", type="primary", key=k("save")):
-                p = {"unit": unit, "month": mstart, "chemical": chem, "mix": mix, "kg": kg, "chem_rate": crate, "mix_rate": mrate, "remarks": rem}
+                p = {"unit": unit, "month": mstart, "chemical": chem, "mix": mix, "kg": kg, "chem_rate": crate, "mix_rate": mrate, "remarks": rem, "check_date": cdate}
                 errs = _cso_phys_validate(chem, mix, kg, crate, mrate, rem)
                 blk = _cso_write_block(unit) if unit else "Please select the unit."
                 if blk:
@@ -47712,8 +47722,11 @@ def _cso_phys_export(units, m1):
     """PDF / print of one month's physical stock saving, built with the Reports tab layout."""
     m2 = _cso_month_end(m1)
     blocks, notes, kpis = _cso_saving_parts(units, m1, m2)
+    _ph = _cso_phys_df(units, m1)
+    _cd = sorted({x for x in _ph["check_date"] if x}) if (len(_ph) and "check_date" in _ph.columns) else []
+    chk = [f"Physical balance checked on: {', '.join(_cso_dmy(x) for x in _cd)}"] if _cd else []
     doc = _rp_doc("PHYSICAL STOCK SAVING - MONTHLY BASELINE", "Physical Stock Saving Report (Consumption vs Physical)", units,
-                  f"{m1:%d-%b-%Y} to {m2:%d-%b-%Y}", [("Month", m1.strftime("%B %Y"))], "L", blocks, notes)
+                  f"{m1:%d-%b-%Y} to {m2:%d-%b-%Y}", [("Month", m1.strftime("%B %Y"))], "L", blocks, chk + notes)
     doc["kpis"] = kpis
     doc["sign"] = CSO_SIGN
     sig = hashlib.md5(repr((str(m1), tuple(units), blocks)).encode("utf-8")).hexdigest()
