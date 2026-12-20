@@ -44936,7 +44936,7 @@ import json as _cso_json
 import uuid as _cso_uuid
 from decimal import Decimal as _CsoDec, ROUND_HALF_UP as _CSO_RHU
 
-CSO_SCHEMA_V = 2
+CSO_SCHEMA_V = 3
 CSO_TITLE = "Chemical Cost Saving & Optimization Dashboard"
 CSO_PERMS = {
     "view":   ("Store Manager", "Executive", "Store Officer", "Auditor", "Accounts", "Admin"),
