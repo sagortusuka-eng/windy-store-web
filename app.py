@@ -24023,7 +24023,8 @@ table.sig{{width:100%;border-collapse:collapse;margin-top:18px;break-inside:avoi
                 h.append(f"<div class='note'>{e(s['note'])}</div>")
     for n in doc["notes"]:
         h.append(f"<div class='note'>{e(n)}</div>")
-    h.append("<table class='sig'><tr><td>Prepared by (Store)</td><td>Checked by</td><td>Approved by</td></tr></table>")
+    _sg = doc.get("sign") or ["Prepared by (Store)", "Checked by", "Approved by"]
+    h.append("<table class='sig'><tr>" + "".join(f"<td>{e(x)}</td>" for x in _sg) + "</tr></table>")
     h.append(f"<div class='gen'>Generated {e(doc['generated'])} · KC &amp; Windy Smart Inventory</div>")
     h.append("</td></tr></tbody></table></div></body></html>")
     return "".join(h)
@@ -24186,8 +24187,9 @@ def _rp_pdf(doc):
             story.append(Spacer(1, 8))
     for n in doc["notes"]:
         story.append(Paragraph(_rp_pdftxt(n), ParagraphStyle("nt2", parent=base, fontSize=fs - 0.6, textColor=colors.HexColor("#444444"), spaceBefore=2)))
-    sw = avail / 3
-    sig = Table([[P("Prepared by (Store)", bold), P("Checked by", bold), P("Approved by", bold)], ["", "", ""]], colWidths=[sw] * 3, rowHeights=[14, 34])
+    _sg = doc.get("sign") or ["Prepared by (Store)", "Checked by", "Approved by"]
+    sw = avail / len(_sg)
+    sig = Table([[P(x, bold) for x in _sg], [""] * len(_sg)], colWidths=[sw] * len(_sg), rowHeights=[14, 34])
     sig.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.4, colors.grey), ("INNERGRID", (0, 0), (-1, -1), 0.4, colors.grey)]))
     story += [Spacer(1, 12), sig]
 
@@ -26477,6 +26479,8 @@ def _tab_reports_body():
             try:
                 _res = R["fn"](P)
                 _doc = _rp_doc(R.get("title", R["label"]), R["type"], units, period, lines, R["orient"], _res[0], _res[1])
+                if R.get("sign"):
+                    _doc["sign"] = R["sign"]
                 if len(_res) > 2 and _res[2]:
                     _doc["kpis"] = _res[2]
                 st.session_state["rp_doc"] = _doc
@@ -45780,7 +45784,15 @@ def _cso_sec_overview(df):
     sub_mtd = f"{fc['mtd_records']} record(s) on {fc['entry_days']} day(s)"
     if fc["mtd_extra"] > 0:
         sub_mtd += f"<br><span class='cso-dn'>Additional cost {_cso_bdt(fc['mtd_extra'])}</span> · Net {_cso_bdt(fc['mtd_net'])}"
+    try:
+        _ph_units = _cso_units_view()
+        _ph = _cso_phys_df(_ph_units, today.replace(day=1))
+        _ph_sav = float(_ph["saving"].sum()) if len(_ph) else 0.0
+        _ph_sub = f"{len(_ph)} physical entr{'y' if len(_ph) == 1 else 'ies'} · {today:%B %Y}"
+    except Exception:
+        _ph_sav, _ph_sub = 0.0, f"{today:%B %Y}"
     _cso_kgrid([
+        _cso_kpi("Cost Saving on Physical Baseline", _cso_bdt(_ph_sav, 2), _ph_sub, "gold"),
         _cso_kpi("Today's Chemical Saving", _cso_bdt(m["today_amt"]), sub_today, "teal"),
         _cso_kpi("Month-to-Date Total Saving", _cso_bdt(fc["mtd_amt"]), sub_mtd, "green"),
         _cso_kpi("Total Chemical Saving", _cso_kg(m["total_qty"]), f"This month: {_cso_kg(fc['mtd_qty'])}<br>All saved records", "navy"),
@@ -47612,6 +47624,10 @@ def _cso_verify_overview(df, units):
 
 # ================================================================ 12. CHEMICAL SAVING REPORT: CONSUMPTION vs PHYSICAL
 # Reports tab entry + PDF / print of the Physical Baseline. Read-only: uses the same figures as _cso_month_facts (no new table, nothing written).
+# signature boxes of the Chemical Cost Saving reports: Audit verifies, Admin approves, then it goes to Head Office
+CSO_SIGN = ["Prepared by (Store)", "Verified by (Audit Department)", "Approved by (Admin Department)"]
+
+
 def _cso_month_range(a, b):
     out, y, m = [], a.year, a.month
     while (y, m) <= (b.year, b.month):
@@ -47637,12 +47653,14 @@ def _cso_saving_parts(units, d1=None, d2=None):
     months = _cso_month_range(a, b) if a <= b else []
     cols = [("Month", "t"), ("Chemical", "t"), ("Mix Material", "t"), ("Consumption Basis (KG)", "q"), ("Physical (KG)", "q"), ("Difference (KG)", "q"),
             ("Sent to Sub Store (KG)", "q"), ("Balance in Main Store (KG)", "q"), ("Consumption Saving (BDT)", "a"), ("Physical Saving (BDT)", "a"), ("Remarks", "t")]
-    blocks = []
+    blocks, status_notes = [], []
     K = {"cons_p": 0.0, "phys": 0.0, "diffp": 0.0, "sent": 0.0, "bal": 0.0, "csav": 0.0, "psav": 0.0}
     for u in units:
         rows, acc = [], {k: 0.0 for k in K}
         for m1 in months:
             F = _cso_month_facts(df, [u], m1)
+            if F["ent"]:
+                status_notes.append(f"Audit status - {u}, {m1:%B %Y}: " + _cso_ver_status(_cso_ver_row(u, m1), F)[0])
             cm = F["cons"][F["cons"]["mix_material"] != ""] if len(F["cons"]) else F["cons"]
             names = {}
             if len(cm):
@@ -47669,7 +47687,7 @@ def _cso_saving_parts(units, d1=None, d2=None):
         blocks.append({"unit": u, "sections": [_rp_sec(cols, rows, tot, note="Difference total covers only chemicals that have a physical entry.")]})
         for k in K:
             K[k] += acc[k]
-    notes = [
+    notes = status_notes + [
         "Consumption Basis = mix material used in production from the daily issue records of Chemical Cost Saving (consumption-based saving).",
         "Physical = the physical quantity of the mix material for the month (Physical Baseline). Difference = Physical - Consumption Basis, for chemicals that have a physical entry.",
         f"Reason for the difference: during the physical issue from the sub store, production sometimes receives a slightly smaller quantity than the one recorded, "
@@ -47697,6 +47715,7 @@ def _cso_phys_export(units, m1):
     doc = _rp_doc("PHYSICAL STOCK SAVING - MONTHLY BASELINE", "Physical Stock Saving Report (Consumption vs Physical)", units,
                   f"{m1:%d-%b-%Y} to {m2:%d-%b-%Y}", [("Month", m1.strftime("%B %Y"))], "L", blocks, notes)
     doc["kpis"] = kpis
+    doc["sign"] = CSO_SIGN
     sig = hashlib.md5(repr((str(m1), tuple(units), blocks)).encode("utf-8")).hexdigest()
     slug = re.sub(r"[^A-Za-z0-9]+", "_", f"Physical_Stock_Saving_{'_'.join(units)}_{m1:%Y-%m}").strip("_")
     _cso_export_row("📕 Physical stock saving - PDF (A4)", "Monthly physical baseline, consumption comparison, sub-store issue and variance notes", "physpdf",
@@ -47706,7 +47725,7 @@ def _cso_phys_export(units, m1):
 
 
 RP_REGISTRY.append(dict(key="chemsaving", label="Chemical Saving Report (Consumption vs Physical)", title="CHEMICAL SAVING REPORT - CONSUMPTION vs PHYSICAL STOCK",
-                        type="Chemical Cost Saving Report (Consumption vs Physical)", dates=True, flt=(), orient="L", fn=_cso_rp_chem_saving))
+                        type="Chemical Cost Saving Report (Consumption vs Physical)", dates=True, flt=(), orient="L", fn=_cso_rp_chem_saving, sign=CSO_SIGN))
 
 
 # ---- Sidebar navigation: expandable grouped links (active group shows its pages). UI only: every choice writes the same NAV_KEY route
