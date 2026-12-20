@@ -44986,6 +44986,10 @@ def ensure_cso_tables():
             cur.execute("ALTER TABLE cso_records ADD COLUMN IF NOT EXISTS mix_cost DOUBLE PRECISION DEFAULT 0")
             cur.execute("ALTER TABLE cso_chemicals ADD COLUMN IF NOT EXISTS last_rate DOUBLE PRECISION")
             cur.execute("ALTER TABLE cso_chemicals ADD COLUMN IF NOT EXISTS last_mix TEXT")
+            cur.execute("ALTER TABLE cso_records ADD COLUMN IF NOT EXISTS bag_size DOUBLE PRECISION DEFAULT 0")
+            cur.execute("ALTER TABLE cso_records ADD COLUMN IF NOT EXISTS mix_per_bag DOUBLE PRECISION DEFAULT 0")
+            cur.execute("ALTER TABLE cso_chemicals ADD COLUMN IF NOT EXISTS last_bag DOUBLE PRECISION")
+            cur.execute("ALTER TABLE cso_chemicals ADD COLUMN IF NOT EXISTS last_mixbag DOUBLE PRECISION")
             cur.execute("""CREATE TABLE IF NOT EXISTS cso_mix_materials (
                 id SERIAL PRIMARY KEY, material_name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE, default_rate DOUBLE PRECISION NOT NULL DEFAULT 0,
                 created_by TEXT, created_at TEXT)""")
@@ -45089,6 +45093,19 @@ def cso_calc(orig_qty, mod_qty, orig_rate, mod_rate, mix_qty=0, mix_rate=0):
             "mod_cost": float(mod_cost), "cost_diff": float(cost_diff), "status": status}
 
 
+def _cso_apply_bag(p):
+    """Bag mode: the actual chemical is worked out from the bag size and the mix per bag.
+       Modified KG = Original KG x (bag size - mix per bag) / bag size   e.g. 203 x (25 - 4) / 25 = 170.52 KG."""
+    bag, mb = float(p.get("bag") or 0), float(p.get("mix_bag") or 0)
+    if _cso_clean_name(p.get("mix") or "") and bag > 0 and mb > 0 and mb < bag:
+        p["mod_qty"] = float((_CsoDec(str(p["orig_qty"])) * (_CsoDec(str(bag)) - _CsoDec(str(mb))) / _CsoDec(str(bag))).quantize(_CsoDec("0.0001"), rounding=_CSO_RHU))
+    return p
+
+
+def _cso_bagv(p, mixn, key="bag"):
+    return float(p.get(key) or 0) if mixn else 0.0
+
+
 def _cso_eff(p):
     """(modified chemical rate, mix name, mix qty, mix rate). With a mix material the actual chemical keeps its original rate and the mix
        quantity is whatever fills the original total: original KG - actual chemical KG. Without one, the entered modified rate is used."""
@@ -45104,7 +45121,7 @@ def _cso_calc_p(p):
     return cso_calc(p["orig_qty"], p["mod_qty"], p["orig_rate"], mr, xq, xr)
 
 
-def cso_validate(entry_date, chem, orig_qty, mod_qty, orig_rate, mod_rate, pcs, remarks, today=None, mix="", mix_rate=0):
+def cso_validate(entry_date, chem, orig_qty, mod_qty, orig_rate, mod_rate, pcs, remarks, today=None, mix="", mix_rate=0, bag=0, mix_bag=0):
     """List of problems (empty list = OK)."""
     today = today or _cso_today()
     errs = []
@@ -45157,6 +45174,16 @@ def cso_validate(entry_date, chem, orig_qty, mod_qty, orig_rate, mod_rate, pcs, 
                 errs.append("Mix material cost per KG must be between 0 and 1,000,000.")
         except (TypeError, ValueError):
             errs.append("Mix material cost per KG must be a number.")
+        try:
+            bg, mb = float(bag or 0), float(mix_bag or 0)
+            if bg < 0 or mb < 0 or bg > CSO_MAX_QTY:
+                errs.append("Bag size and mix per bag must be positive numbers.")
+            elif (bg > 0) != (mb > 0):
+                errs.append("For bag-wise calculation enter BOTH the bag size and the mix per bag (or leave both 0 and enter Modified KG yourself).")
+            elif bg > 0 and mb >= bg:
+                errs.append("Mix per bag must be less than the bag size.")
+        except (TypeError, ValueError):
+            errs.append("Bag size and mix per bag must be numbers.")
         if ok and float(mod_qty) > float(orig_qty):
             errs.append("With a mix material, the actual chemical (Modified KG) cannot be more than the Original KG - the mix fills the difference.")
     try:
@@ -45181,7 +45208,7 @@ def _cso_dup_key(unit, entry_date, chem, orig_qty, mod_qty, orig_rate, mod_rate,
 
 
 _CSO_AUDIT_FIELDS = ("factory_name", "entry_date", "chemical_name", "orig_qty", "mod_qty", "orig_rate", "mod_rate", "qty_diff",
-                     "orig_cost", "mod_cost", "cost_diff", "prod_pcs", "remarks", "entered_by", "mix_material", "mix_qty", "mix_rate", "mix_cost")
+                     "orig_cost", "mod_cost", "cost_diff", "prod_pcs", "remarks", "entered_by", "mix_material", "mix_qty", "mix_rate", "mix_cost", "bag_size", "mix_per_bag")
 
 
 def _cso_snap(row):
@@ -45200,11 +45227,11 @@ def _cso_tx_add(p, calc, uid, dupk, user, label, role, now):
             (name, key, user, now))
     rows = run("""INSERT INTO cso_records (record_uid, factory_name, entry_date, chemical_name, orig_qty, mod_qty, orig_rate, mod_rate,
                     qty_diff, orig_cost, mod_cost, cost_diff, prod_pcs, remarks, entered_by, dup_key, created_by, created_at, updated_by, updated_at,
-                    mix_material, mix_qty, mix_rate, mix_cost)
-                  VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (dup_key) DO NOTHING RETURNING id""",
+                    mix_material, mix_qty, mix_rate, mix_cost, bag_size, mix_per_bag)
+                  VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (dup_key) DO NOTHING RETURNING id""",
                (uid, p["unit"], p["date"], name, float(p["orig_qty"]), float(p["mod_qty"]), float(p["orig_rate"]), mr,
                 calc["qty_diff"], calc["orig_cost"], calc["mod_cost"], calc["cost_diff"], int(p["pcs"]), " ".join(str(p["remarks"]).split()),
-                label, dupk, user, now, user, now, mixn, xq, xr, calc["mix_cost"]))
+                label, dupk, user, now, user, now, mixn, xq, xr, calc["mix_cost"], _cso_bagv(p, mixn), _cso_bagv(p, mixn, "mix_bag")))
     if not rows:
         return {"dup": True}
     rid = rows[0][0]
@@ -45232,9 +45259,9 @@ def _cso_tx_edit(rid, p, calc, dupk, user, role, now, reason):
             (name, key, user, now))
     run("""UPDATE cso_records SET entry_date=%s, chemical_name=%s, orig_qty=%s, mod_qty=%s, orig_rate=%s, mod_rate=%s, qty_diff=%s, orig_cost=%s,
            mod_cost=%s, cost_diff=%s, prod_pcs=%s, remarks=%s, dup_key=%s, updated_by=%s, updated_at=%s,
-           mix_material=%s, mix_qty=%s, mix_rate=%s, mix_cost=%s WHERE id=%s""",
+           mix_material=%s, mix_qty=%s, mix_rate=%s, mix_cost=%s, bag_size=%s, mix_per_bag=%s WHERE id=%s""",
         (p["date"], name, float(p["orig_qty"]), float(p["mod_qty"]), float(p["orig_rate"]), mr, calc["qty_diff"], calc["orig_cost"],
-         calc["mod_cost"], calc["cost_diff"], int(p["pcs"]), " ".join(str(p["remarks"]).split()), dupk, user, now, mixn, xq, xr, calc["mix_cost"], rid))
+         calc["mod_cost"], calc["cost_diff"], int(p["pcs"]), " ".join(str(p["remarks"]).split()), dupk, user, now, mixn, xq, xr, calc["mix_cost"], _cso_bagv(p, mixn), _cso_bagv(p, mixn, "mix_bag"), rid))
     _cso_remember(name, p, mixn, xr, user, now)
     new = q("SELECT * FROM cso_records WHERE id=%s", (rid,))[0]
     run("INSERT INTO cso_audit (record_id, record_uid, action, old_json, new_json, reason, done_by, done_role, done_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
@@ -45244,7 +45271,8 @@ def _cso_tx_edit(rid, p, calc, dupk, user, role, now, reason):
 
 def _cso_remember(chem_name, p, mixn, xr, user, now):
     """Remember the last chemical rate / mix material per chemical and the last rate per mix material, so the next entry is pre-filled."""
-    run("UPDATE cso_chemicals SET last_rate=%s, last_mix=%s WHERE name_key=%s", (float(p["orig_rate"]), mixn, _cso_key(chem_name)))
+    run("UPDATE cso_chemicals SET last_rate=%s, last_mix=%s, last_bag=%s, last_mixbag=%s WHERE name_key=%s",
+        (float(p["orig_rate"]), mixn, _cso_bagv(p, mixn), _cso_bagv(p, mixn, "mix_bag"), _cso_key(chem_name)))
     if mixn:
         run("INSERT INTO cso_mix_materials (material_name, name_key, default_rate, created_by, created_at) VALUES (%s,%s,%s,%s,%s) "
             "ON CONFLICT (name_key) DO UPDATE SET default_rate=EXCLUDED.default_rate", (mixn, _cso_key(mixn), float(xr), user, now))
@@ -45259,14 +45287,14 @@ def _cso_mix_list():
 
 
 def _cso_chem_defaults(name):
-    """(last original rate, last mix material) used for this chemical, or (0, '')."""
+    """(last original rate, last mix material, last bag size, last mix per bag) used for this chemical."""
     try:
-        r = q_c("SELECT last_rate, last_mix FROM cso_chemicals WHERE name_key=%s", (_cso_key(name),))
+        r = q_c("SELECT last_rate, last_mix, last_bag, last_mixbag FROM cso_chemicals WHERE name_key=%s", (_cso_key(name),))
         if r:
-            return float(r[0]["last_rate"] or 0), str(r[0]["last_mix"] or "")
+            return float(r[0]["last_rate"] or 0), str(r[0]["last_mix"] or ""), float(r[0]["last_bag"] or 0), float(r[0]["last_mixbag"] or 0)
     except Exception:
         pass
-    return 0.0, ""
+    return 0.0, "", 0.0, 0.0
 
 
 @tx
@@ -45300,8 +45328,10 @@ def cso_save_new(p):
     blk = _cso_write_block(p.get("unit"))
     if blk:
         return False, [blk]
+    p = _cso_apply_bag(dict(p))
     mr, mixn, xq, xr = _cso_eff(p)
-    errs = cso_validate(p["date"], p["chemical"], p["orig_qty"], p["mod_qty"], p["orig_rate"], mr, p["pcs"], p["remarks"], mix=mixn, mix_rate=xr)
+    errs = cso_validate(p["date"], p["chemical"], p["orig_qty"], p["mod_qty"], p["orig_rate"], mr, p["pcs"], p["remarks"], mix=mixn, mix_rate=xr,
+                        bag=p.get("bag", 0), mix_bag=p.get("mix_bag", 0))
     if errs:
         return False, errs
     calc = _cso_calc_p(p)
@@ -45324,8 +45354,10 @@ def cso_save_edit(rid, p, reason):
     if blk:
         return False, [blk]
     reason = " ".join(str(reason or "").split())
+    p = _cso_apply_bag(dict(p))
     mr, mixn, xq, xr = _cso_eff(p)
-    errs = cso_validate(p["date"], p["chemical"], p["orig_qty"], p["mod_qty"], p["orig_rate"], mr, p["pcs"], p["remarks"], mix=mixn, mix_rate=xr)
+    errs = cso_validate(p["date"], p["chemical"], p["orig_qty"], p["mod_qty"], p["orig_rate"], mr, p["pcs"], p["remarks"], mix=mixn, mix_rate=xr,
+                        bag=p.get("bag", 0), mix_bag=p.get("mix_bag", 0))
     if len(reason) < 3:
         errs.append("Reason for the change is required (at least 3 characters).")
     if errs:
@@ -45384,7 +45416,7 @@ def cso_valid_mix_name(name):
 # ---------------------------------------------------------------- reading + aggregating (pandas)
 _CSO_COLS = ["id", "record_uid", "factory_name", "entry_date", "chemical_name", "orig_qty", "mod_qty", "orig_rate", "mod_rate", "qty_diff",
              "orig_cost", "mod_cost", "cost_diff", "prod_pcs", "remarks", "entered_by", "created_by", "created_at", "updated_by", "updated_at",
-             "mix_material", "mix_qty", "mix_rate", "mix_cost"]
+             "mix_material", "mix_qty", "mix_rate", "mix_cost", "bag_size", "mix_per_bag"]
 
 
 def _cso_prepare(rows):
@@ -45392,7 +45424,7 @@ def _cso_prepare(rows):
     df = pd.DataFrame(rows, columns=_CSO_COLS) if rows else pd.DataFrame(columns=_CSO_COLS)
     df["entry_date"] = pd.to_datetime(df["entry_date"])
     df["mix_material"] = df["mix_material"].fillna("").astype(str)
-    for c in ("orig_qty", "mod_qty", "orig_rate", "mod_rate", "qty_diff", "orig_cost", "mod_cost", "cost_diff", "prod_pcs", "mix_qty", "mix_rate", "mix_cost"):
+    for c in ("orig_qty", "mod_qty", "orig_rate", "mod_rate", "qty_diff", "orig_cost", "mod_cost", "cost_diff", "prod_pcs", "mix_qty", "mix_rate", "mix_cost", "bag_size", "mix_per_bag"):
         df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0).astype(float)
     df["saving_qty"] = df["qty_diff"].clip(lower=0.0)
     df["saving_amt"] = df["cost_diff"].clip(lower=0.0)
@@ -45805,15 +45837,14 @@ def _cso_num(label, key, value, mx, step, fmt="%.2f"):
 
 def _cso_money_fields(k, chem, init=None):
     """Quantities, rates and the mix material - shared by the entry and the edit form.
-       Returns (orig KG, modified KG, orig rate, modified rate, mix material name or '', mix rate per KG)."""
+       Returns (orig KG, modified KG, orig rate, modified rate, mix material or '', mix rate per KG, bag size KG, mix per bag KG).
+       Bag mode (bag size and mix per bag filled): Modified KG is worked out automatically = Original x (bag - mix per bag) / bag."""
     init = init or {}
-    memo_rate, memo_mix = (0.0, "") if (init or not chem) else _cso_chem_defaults(chem)
+    memo_rate, memo_mix, memo_bag, memo_mb = (0.0, "", 0.0, 0.0) if (init or not chem) else _cso_chem_defaults(chem)
     ck = hashlib.md5(_cso_key(chem).encode("utf-8")).hexdigest()[:6]
     r1 = st.columns(2)
     oq = r1[0].number_input("Original Chemical Consumption (KG)", min_value=0.0, max_value=CSO_MAX_QTY, value=float(init.get("oq", 0.0)), step=0.5, format="%.2f", key=k("oq"),
                             help="The reported consumption (the full quantity, including any mix).")
-    mq = r1[1].number_input("Modified Chemical Consumption (KG)", min_value=0.0, max_value=CSO_MAX_QTY, value=float(init.get("mq", 0.0)), step=0.5, format="%.2f", key=k("mq"),
-                            help="The ACTUAL chemical used after the modification. With a mix material, the rest of the original quantity is the mix.")
     mixes = _cso_mix_list()
     rates = dict(mixes)
     opts = [CSO_NO_MIX] + [n for n, _r in mixes] + [CSO_NEW_MIX]
@@ -45821,7 +45852,7 @@ def _cso_money_fields(k, chem, init=None):
     cm = st.columns([1.3, 1, 1])
     pick = cm[0].selectbox("Mix Material (Glauber Salt for powder · Water for liquid)", opts, index=opts.index(cur) if cur in opts else 0, key=k(f"mix_{ck}"),
                            help="The material added to make up the original quantity. Its cost is deducted from the saving.")
-    mix, mxr = "", 0.0
+    mix, mxr, bag, mb = "", 0.0, 0.0, 0.0
     if pick == CSO_NEW_MIX:
         mix = _cso_clean_name(cm[0].text_input("New mix material name", key=k("mixnew"), max_chars=60, placeholder="e.g. Soda Ash")) or CSO_NEW_MIX
     elif pick != CSO_NO_MIX:
@@ -45830,9 +45861,24 @@ def _cso_money_fields(k, chem, init=None):
         mk = hashlib.md5(_cso_key(mix).encode("utf-8")).hexdigest()[:6]
         dflt = float(init["mix_rate"]) if (init and init.get("mix") == mix) else float(rates.get(mix, 0.0))
         mxr = cm[1].number_input("Mix Material Cost Per KG (BDT)", min_value=0.0, max_value=CSO_MAX_RATE, value=dflt, step=0.5, format="%.2f", key=k(f"mxr_{ck}_{mk}"))
-        mixq = max(oq - mq, 0.0)
+        bm = st.columns(3)
+        bag = bm[0].number_input("Bag / Drum Size (KG)", min_value=0.0, max_value=CSO_MAX_QTY, value=float(init.get("bag", memo_bag)), step=1.0, format="%.2f", key=k(f"bag_{ck}"),
+                                 help="e.g. 25 for a 25 KG drum. Leave 0 to type the Modified KG yourself.")
+        mb = bm[1].number_input(f"{mix} per Bag (KG)", min_value=0.0, max_value=CSO_MAX_QTY, value=float(init.get("mix_bag", memo_mb)), step=0.5, format="%.2f", key=k(f"mb_{ck}_{mk}"),
+                                help="e.g. 4 KG of Glauber Salt in every 25 KG bag.")
+    auto = bool(mix) and bag > 0 and mb > 0 and mb < bag
+    if auto:
+        mq = float((_CsoDec(str(oq)) * (_CsoDec(str(bag)) - _CsoDec(str(mb))) / _CsoDec(str(bag))).quantize(_CsoDec("0.0001"), rounding=_CSO_RHU))
+        r1[1].number_input("Modified Chemical Consumption (KG) - automatic", value=mq, format="%.2f", disabled=True, key=k(f"mq_auto_{mq}"),
+                           help="Original × (Bag size − Mix per bag) ÷ Bag size")
+        bm[2].markdown(f"<div style='font-size:14px;margin-bottom:2px'>Number of bags (automatic)</div>"
+                       f"<div style='background:#F1F5F9;border:1px solid #E2E8F0;border-radius:8px;padding:8px 12px;font-weight:700'>{oq / bag:,.2f} bags</div>", unsafe_allow_html=True)
+    else:
+        mq = r1[1].number_input("Modified Chemical Consumption (KG)", min_value=0.0, max_value=CSO_MAX_QTY, value=float(init.get("mq", 0.0)), step=0.5, format="%.2f", key=k("mq"),
+                                help="The ACTUAL chemical used after the modification. With a mix material, the rest of the original quantity is the mix.")
+    if mix:
         cm[2].markdown(f"<div style='font-size:14px;margin-bottom:2px'>Mix Quantity (automatic)</div>"
-                       f"<div style='background:#F1F5F9;border:1px solid #E2E8F0;border-radius:8px;padding:8px 12px;font-weight:700'>{mixq:,.2f} KG</div>", unsafe_allow_html=True)
+                       f"<div style='background:#F1F5F9;border:1px solid #E2E8F0;border-radius:8px;padding:8px 12px;font-weight:700'>{max(oq - mq, 0.0):,.2f} KG</div>", unsafe_allow_html=True)
     r2 = st.columns(2)
     orr = r2[0].number_input("Original Cost Per KG (BDT)", min_value=0.0, max_value=CSO_MAX_RATE, value=float(init.get("orr", memo_rate)), step=1.0, format="%.2f", key=k(f"or_{ck}"))
     if mix:
@@ -45840,7 +45886,7 @@ def _cso_money_fields(k, chem, init=None):
         mr = orr
     else:
         mr = r2[1].number_input("Modified Cost Per KG (BDT)", min_value=0.0, max_value=CSO_MAX_RATE, value=float(init.get("mr", 0.0)), step=1.0, format="%.2f", key=k("mr"))
-    return oq, mq, orr, mr, mix, mxr
+    return oq, mq, orr, mr, mix, mxr, (bag if auto else 0.0), (mb if auto else 0.0)
 
 
 def _cso_show_preview(oq, mq, orr, mr, mix, mxr):
@@ -45877,7 +45923,7 @@ def _cso_entry_form():
     edate = c[1].date_input("Entry Date", value=today, max_value=today, min_value=CSO_MIN_DATE, key=k("date"), format="DD/MM/YYYY")
     with c[2]:
         chem = _cso_chem_picker("Chemical Name", k("chem"))
-    oq, mq, orr, mr, mix, mxr = _cso_money_fields(k, chem)
+    oq, mq, orr, mr, mix, mxr, bag, mb = _cso_money_fields(k, chem)
     r3 = st.columns([1, 1])
     pcs = r3[0].number_input("Production Quantity (PCS)", min_value=0, max_value=CSO_MAX_PCS, value=0, step=100, key=k("pcs"))
     r3[1].text_input("Entered By", value=label, disabled=True, key=k("by"), help="Filled automatically from your login.")
@@ -45886,7 +45932,7 @@ def _cso_entry_form():
     st.caption("Saving quantity, costs and saving amount are calculated for you - nothing to calculate by hand.")
     calc = _cso_show_preview(oq, mq, orr, mr, mix, mxr)
     if st.button("💾 Save Chemical Saving Record", type="primary", key=k("save")):
-        p = {"unit": unit, "date": edate, "chemical": chem, "orig_qty": oq, "mod_qty": mq, "orig_rate": orr, "mod_rate": mr, "mix": mix, "mix_rate": mxr, "pcs": pcs, "remarks": rem}
+        p = {"unit": unit, "date": edate, "chemical": chem, "orig_qty": oq, "mod_qty": mq, "orig_rate": orr, "mod_rate": mr, "mix": mix, "mix_rate": mxr, "bag": bag, "mix_bag": mb, "pcs": pcs, "remarks": rem}
         if not unit:
             st.error("Please select the unit.")
             return
@@ -45950,7 +45996,8 @@ def _cso_edit_delete(df):
     st.markdown(_cso_html_table([("Date", "d", "t"), ("Chemical", "c", "t"), ("Original KG", "oq", "n2"), ("Modified KG", "mq", "n2"), ("Original Rate", "orr", "n2"),
                                  ("Modified Rate", "mr", "n2"), ("Mix Material", "mx", "t"), ("Mix Cost (BDT)", "mc", "n2"), ("Result (BDT)", "res", "net"), ("Status", "st", "pill")],
                                 [{"d": _cso_dmy(r["entry_date"]), "c": r["chemical_name"], "oq": r["orig_qty"], "mq": r["mod_qty"], "orr": r["orig_rate"],
-                                  "mr": r["mod_rate"], "mx": (f"{r['mix_material']} ({r['mix_qty']:,.2f} KG @ {r['mix_rate']:,.2f})" if r["mix_material"] else "-"),
+                                  "mr": r["mod_rate"], "mx": ((f"{r['mix_material']} ({r['mix_qty']:,.2f} KG @ {r['mix_rate']:,.2f}"
+                                          + (f"; {r['mix_per_bag']:,.2f} KG per {r['bag_size']:,.0f} KG bag" if r["bag_size"] else "") + ")") if r["mix_material"] else "-"),
                                   "mc": r["mix_cost"], "res": r["cost_diff"], "st": r["status"]}]), unsafe_allow_html=True)
     st.caption(f"Record {r['record_uid']} · Unit: {r['factory_name']} · Entered by {r['entered_by']} on {r['created_at']}"
                + (f" · Last changed by {r['updated_by']} on {r['updated_at']}" if r["updated_at"] != r["created_at"] else ""))
@@ -45972,15 +46019,16 @@ def _cso_edit_form(r):
         edate = c[0].date_input("Entry Date", value=r["entry_date"].date(), max_value=today, min_value=CSO_MIN_DATE, key=k("date"), format="DD/MM/YYYY")
         with c[1]:
             chem = _cso_chem_picker("Chemical Name", k("chem"), current=r["chemical_name"])
-        oq, mq, orr, mr, mix, mxr = _cso_money_fields(k, chem, init={"oq": float(r["orig_qty"]), "mq": float(r["mod_qty"]), "orr": float(r["orig_rate"]),
-                                                                     "mr": float(r["mod_rate"]), "mix": str(r.get("mix_material") or ""), "mix_rate": float(r.get("mix_rate") or 0)})
+        oq, mq, orr, mr, mix, mxr, bag, mb = _cso_money_fields(k, chem, init={"oq": float(r["orig_qty"]), "mq": float(r["mod_qty"]), "orr": float(r["orig_rate"]),
+                                                                              "mr": float(r["mod_rate"]), "mix": str(r.get("mix_material") or ""), "mix_rate": float(r.get("mix_rate") or 0),
+                                                                              "bag": float(r.get("bag_size") or 0), "mix_bag": float(r.get("mix_per_bag") or 0)})
         pcs = st.number_input("Production Quantity (PCS)", min_value=0, max_value=CSO_MAX_PCS, value=int(r["prod_pcs"]), step=100, key=k("pcs"))
         rem = st.text_area("Modification Description / Remarks", value=str(r["remarks"] or ""), max_chars=CSO_REMARK_MAX, height=80, key=k("rem"))
         _cso_show_preview(oq, mq, orr, mr, mix, mxr)
         reason = st.text_input("Reason for this change (required - kept in the audit history)", key=k("why"), max_chars=200)
         if st.button("💾 Save changes", type="primary", key=k("save")):
             ok, res = cso_save_edit(rid, {"unit": r["factory_name"], "date": edate, "chemical": chem, "orig_qty": oq, "mod_qty": mq, "orig_rate": orr,
-                                          "mod_rate": mr, "mix": mix, "mix_rate": mxr, "pcs": pcs, "remarks": rem}, reason)
+                                          "mod_rate": mr, "mix": mix, "mix_rate": mxr, "bag": bag, "mix_bag": mb, "pcs": pcs, "remarks": rem}, reason)
             if ok:
                 done(f"✅ Record {r['record_uid']} updated (change saved in the audit history).")
             else:
@@ -46009,7 +46057,7 @@ def _cso_delete_form(r):
 _CSO_FIELD_LABEL = {"factory_name": "Unit", "entry_date": "Date", "chemical_name": "Chemical", "orig_qty": "Original KG", "mod_qty": "Modified KG",
                     "orig_rate": "Original rate", "mod_rate": "Modified rate", "qty_diff": "Saving KG", "orig_cost": "Original cost", "mod_cost": "Modified cost",
                     "cost_diff": "Saving amount", "prod_pcs": "Production PCS", "remarks": "Remarks", "entered_by": "Entered by", "mix_material": "Mix material", "mix_qty": "Mix KG",
-                    "mix_rate": "Mix rate", "mix_cost": "Mix cost"}
+                    "mix_rate": "Mix rate", "mix_cost": "Mix cost", "bag_size": "Bag size KG", "mix_per_bag": "Mix per bag KG"}
 
 
 def _cso_audit_summary(action, old_json, new_json):
