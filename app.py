@@ -44936,7 +44936,7 @@ import json as _cso_json
 import uuid as _cso_uuid
 from decimal import Decimal as _CsoDec, ROUND_HALF_UP as _CSO_RHU
 
-CSO_SCHEMA_V = 3
+CSO_SCHEMA_V = 4
 CSO_TITLE = "Chemical Cost Saving & Optimization Dashboard"
 CSO_PERMS = {
     "view":   ("Store Manager", "Executive", "Store Officer", "Auditor", "Accounts", "Admin"),
@@ -44993,6 +44993,13 @@ def ensure_cso_tables():
             cur.execute("""CREATE TABLE IF NOT EXISTS cso_mix_materials (
                 id SERIAL PRIMARY KEY, material_name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE, default_rate DOUBLE PRECISION NOT NULL DEFAULT 0,
                 created_by TEXT, created_at TEXT)""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS cso_physical (
+                id SERIAL PRIMARY KEY, record_uid TEXT NOT NULL UNIQUE, factory_name TEXT NOT NULL, month_start DATE NOT NULL,
+                chemical_name TEXT NOT NULL, chem_key TEXT NOT NULL, mix_material TEXT NOT NULL, mix_key TEXT NOT NULL,
+                physical_kg DOUBLE PRECISION NOT NULL, chem_rate DOUBLE PRECISION NOT NULL, mix_rate DOUBLE PRECISION NOT NULL,
+                chem_value DOUBLE PRECISION NOT NULL, mix_cost DOUBLE PRECISION NOT NULL, saving DOUBLE PRECISION NOT NULL,
+                remarks TEXT DEFAULT '', entered_by TEXT, created_by TEXT, created_at TEXT, updated_by TEXT, updated_at TEXT,
+                UNIQUE (factory_name, month_start, chem_key, mix_key))""")
             _t = local_now().strftime("%Y-%m-%d %H:%M:%S")
             cur.execute("INSERT INTO cso_mix_materials (material_name, name_key, default_rate, created_by, created_at) VALUES ('Glauber Salt','glauber salt',16.25,'system',%s) ON CONFLICT (name_key) DO NOTHING", (_t,))
             cur.execute("INSERT INTO cso_mix_materials (material_name, name_key, default_rate, created_by, created_at) VALUES ('Water','water',0,'system',%s) ON CONFLICT (name_key) DO NOTHING", (_t,))
@@ -46970,7 +46977,7 @@ def tab_cso():
                 f"<div class='s'><span class='tag'>{_cso_esc(' + '.join(units))}</span><span class='tag'>As on {local_now().strftime('%d-%b-%Y %I:%M %p')}</span>"
                 f"<span class='tag'>Your access: View{(' · ' + ' · '.join(perms)) if perms else ' only'}</span></div></div>", unsafe_allow_html=True)
     labels = ["📊 Overview", "➕ Chemical Saving Entry", "📅 Date-Wise Report", "🧪 Chemical-Wise Analysis", "📈 Trends & Charts", "🔮 Next 7 Days Forecast",
-              "🎯 Month-End Projection", "🏛 Management Summary", "📤 Export Reports"]
+              "🎯 Month-End Projection", "🏛 Management Summary", "📤 Export Reports", "⚖️ Physical Stock Saving"]
     sec = lazy_tab_select(labels, "lz_cso")
     try:
         if sec == 0:
@@ -46989,10 +46996,260 @@ def tab_cso():
             _cso_sec_monthend(df)
         elif sec == 7:
             _cso_sec_summary(df)
-        else:
+        elif sec == 8:
             _cso_sec_export(df, units)
+        else:
+            _cso_sec_physical(df, units)
     except Exception as e:
         st.error(f"Chemical Saving page could not load this section: {e}")
+
+
+# ================================================================ 10. PHYSICAL STOCK SAVING (monthly baseline)
+# The daily records above are CONSUMPTION based (from the daily issue). This section lets the store enter the PHYSICAL quantity of
+# mix material (e.g. Glauber Salt) actually received / used in a month. The monthly cost saving is then worked out from that physical
+# quantity. It has its own table (cso_physical) and never changes the daily records.
+def _cso_phys_calc(kg, chem_rate, mix_rate):
+    kg, cr, mr = _CsoDec(str(kg)), _CsoDec(str(chem_rate)), _CsoDec(str(mix_rate))
+    q2 = _CsoDec("0.01")
+    chem_value = (kg * cr).quantize(q2, rounding=_CSO_RHU)
+    mix_cost = (kg * mr).quantize(q2, rounding=_CSO_RHU)
+    return {"chem_value": float(chem_value), "mix_cost": float(mix_cost), "saving": float(chem_value - mix_cost)}
+
+
+def _cso_phys_validate(chem, mix, kg, chem_rate, mix_rate, remarks):
+    errs = []
+    if not chem:
+        errs.append("Please select or type the chemical name.")
+    elif chem[:1] in "=+-@" or len(chem) > 80:
+        errs.append("The chemical name is not valid.")
+    if not mix:
+        errs.append("Please select the mix material.")
+    if not (0 < float(kg) <= CSO_MAX_QTY):
+        errs.append("Physical mix quantity (KG) must be more than 0.")
+    if float(chem_rate) <= 0 or float(chem_rate) > CSO_MAX_RATE:
+        errs.append("Chemical cost per KG must be more than 0.")
+    if float(mix_rate) < 0 or float(mix_rate) > CSO_MAX_RATE:
+        errs.append("Mix material cost per KG is not valid.")
+    if len(" ".join(str(remarks or "").split())) < 3:
+        errs.append("Remarks are required (at least 3 characters), e.g. the stock receipt / challan reference.")
+    return errs
+
+
+def _cso_phys_df(units, m1=None):
+    if not units:
+        return pd.DataFrame()
+    sql = "SELECT * FROM cso_physical WHERE factory_name IN %s"
+    args = [tuple(units)]
+    if m1 is not None:
+        sql += " AND month_start=%s"
+        args.append(m1)
+    return pd.DataFrame(q_c(sql + " ORDER BY chemical_name, mix_material", tuple(args)))
+
+
+@tx
+def _cso_tx_phys_add(p, c, uid, user, label, role, now):
+    rows = run("""INSERT INTO cso_physical (record_uid, factory_name, month_start, chemical_name, chem_key, mix_material, mix_key, physical_kg,
+                    chem_rate, mix_rate, chem_value, mix_cost, saving, remarks, entered_by, created_by, created_at, updated_by, updated_at)
+                  VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id""",
+               (uid, p["unit"], p["month"], p["chemical"], _cso_key(p["chemical"]), p["mix"], _cso_key(p["mix"]), float(p["kg"]),
+                float(p["chem_rate"]), float(p["mix_rate"]), c["chem_value"], c["mix_cost"], c["saving"],
+                " ".join(str(p["remarks"]).split()), label, user, now, user, now))
+    if not rows:
+        return {"dup": True}
+    run("INSERT INTO cso_audit (record_id, record_uid, action, old_json, new_json, reason, done_by, done_role, done_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        (None, uid, "PHYSICAL_ADD", None, _cso_json.dumps({**p, **c}, default=str), "", user, role, now))
+    ex = q("SELECT chemical_name FROM cso_chemicals WHERE name_key=%s", (_cso_key(p["chemical"]),))
+    if not ex:
+        run("INSERT INTO cso_chemicals (chemical_name, name_key, created_by, created_at) VALUES (%s,%s,%s,%s) ON CONFLICT (name_key) DO NOTHING",
+            (p["chemical"], _cso_key(p["chemical"]), user, now))
+    return {"uid": uid}
+
+
+@tx
+def _cso_tx_phys_edit(rid, p, c, user, role, now, reason):
+    old = q("SELECT * FROM cso_physical WHERE id=%s", (rid,))
+    if not old:
+        return {"gone": True}
+    run("""UPDATE cso_physical SET physical_kg=%s, chem_rate=%s, mix_rate=%s, chem_value=%s, mix_cost=%s, saving=%s, remarks=%s, updated_by=%s, updated_at=%s WHERE id=%s""",
+        (float(p["kg"]), float(p["chem_rate"]), float(p["mix_rate"]), c["chem_value"], c["mix_cost"], c["saving"], " ".join(str(p["remarks"]).split()), user, now, rid))
+    run("INSERT INTO cso_audit (record_id, record_uid, action, old_json, new_json, reason, done_by, done_role, done_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        (None, old[0]["record_uid"], "PHYSICAL_EDIT", _cso_json.dumps(dict(old[0]), default=str), _cso_json.dumps({**p, **c}, default=str), reason, user, role, now))
+    return {"ok": True}
+
+
+@tx
+def _cso_tx_phys_delete(rid, user, role, now, reason):
+    old = q("SELECT * FROM cso_physical WHERE id=%s", (rid,))
+    if not old:
+        return {"gone": True}
+    run("DELETE FROM cso_physical WHERE id=%s", (rid,))
+    run("INSERT INTO cso_audit (record_id, record_uid, action, old_json, new_json, reason, done_by, done_role, done_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        (None, old[0]["record_uid"], "PHYSICAL_DELETE", _cso_json.dumps(dict(old[0]), default=str), None, reason, user, role, now))
+    return {"ok": True}
+
+
+def _cso_months_list(n=18):
+    t = _cso_today()
+    y, m, out = t.year, t.month, []
+    for _ in range(n):
+        out.append(date(y, m, 1))
+        m -= 1
+        if m == 0:
+            y, m = y - 1, 12
+    return out
+
+
+def _cso_sec_physical(df, units):
+    _cso_sec_title("Physical stock saving - monthly baseline")
+    st.caption("The daily records are based on the daily issue (consumption). Here you enter the mix material (Glauber Salt / Water ...) that was PHYSICALLY received "
+               "and used in the month. The month's cost saving is then worked out on this physical quantity. Daily records stay unchanged.")
+    months = _cso_months_list()
+    c = st.columns([1.3, 1.3] if len(units) > 1 else [1.3, 2.6])
+    mstart = c[0].selectbox("Month", months, format_func=lambda d: d.strftime("%B %Y"), key="cso_ph_month")
+    sel_units = units
+    if len(units) > 1:
+        us = c[1].multiselect("Unit", units, default=units, key="cso_ph_units")
+        sel_units = us or units
+    m2 = date(mstart.year + (mstart.month == 12), mstart.month % 12 + 1, 1) - timedelta(days=1)
+    try:
+        ph = _cso_phys_df(sel_units, mstart)
+    except Exception as e:
+        st.error(f"Physical saving records could not be read: {e}")
+        return
+    # consumption based figures of the same month
+    cons = df[(df["factory_name"].isin(sel_units)) & (df["entry_date"].dt.date >= mstart) & (df["entry_date"].dt.date <= m2)] if len(df) else df
+    cons_mix = cons[cons["mix_material"] != ""] if len(cons) else cons
+    cons_by = {}
+    if len(cons_mix):
+        for (ch, mx), g in cons_mix.groupby(["chemical_name", "mix_material"]):
+            cons_by[(ch.lower(), mx.lower())] = (float(g["mix_qty"].sum()), float((g["mix_qty"] * 0 + g["saving_amt"] - g["extra_cost"]).sum()))
+    rows, tot_kg, tot_sav, tot_cons_kg, tot_cons_sav, replaced = [], 0.0, 0.0, 0.0, 0.0, set()
+    if len(ph):
+        for _i, r in ph.iterrows():
+            ck, cs = cons_by.get((r["chemical_name"].lower(), r["mix_material"].lower()), (0.0, 0.0))
+            replaced.add((r["chemical_name"].lower(), r["mix_material"].lower()))
+            rows.append({"id": int(r["id"]), "Unit": r["factory_name"], "Chemical": r["chemical_name"], "Mix Material": r["mix_material"],
+                         "Consumption basis (KG)": ck, "Physical (KG)": float(r["physical_kg"]), "Difference (KG)": float(r["physical_kg"]) - ck,
+                         "Chemical rate": float(r["chem_rate"]), "Mix rate": float(r["mix_rate"]), "Chemical value (BDT)": float(r["chem_value"]),
+                         "Mix cost (BDT)": float(r["mix_cost"]), "Cost saving (BDT)": float(r["saving"]), "Remarks": r["remarks"]})
+            tot_kg += float(r["physical_kg"]); tot_sav += float(r["saving"]); tot_cons_kg += ck
+    other_kg = sum(v[0] for k, v in cons_by.items() if k not in replaced)
+    other_sav = sum(v[1] for k, v in cons_by.items() if k not in replaced)
+    all_cons_kg = sum(v[0] for v in cons_by.values())
+    all_cons_sav = sum(v[1] for v in cons_by.values())
+    _cso_kgrid([
+        _cso_kpi("Physical mix material", _cso_kg(tot_kg), f"{len(rows)} baseline entr{'y' if len(rows) == 1 else 'ies'}", "teal"),
+        _cso_kpi("Cost saving on physical baseline", _cso_bdt(tot_sav, 2), "Chemical value - mix material cost", "green"),
+        _cso_kpi("Consumption-based (daily issue)", _cso_kg(all_cons_kg), f"Saving {_cso_bdt(all_cons_sav, 2)}", "navy"),
+        _cso_kpi("Difference (physical - consumption)", _cso_kg(tot_kg - tot_cons_kg), "For the chemicals entered below", "gold"),
+        _cso_kpi("Month saving to report", _cso_bdt(tot_sav + other_sav, 2),
+                 f"Physical where entered + daily records for the rest ({_cso_kg(other_kg)})", "green"),
+    ])
+    if rows:
+        _cso_sec_title("Physical baseline entries")
+        t = pd.DataFrame(rows).drop(columns=["id"])
+        st.dataframe(t, hide_index=True, use_container_width=True)
+    else:
+        _cso_box("info", f"No physical quantity entered for {mstart.strftime('%B %Y')} yet. Until you enter it, the month's saving is based on the daily records.")
+    # ---- add
+    if _cso_can("add"):
+        with st.expander("➕ Add physical quantity for this month", expanded=not rows):
+            ver = st.session_state.get("cso_ph_ver", 0)
+            k = lambda n: f"cso_ph{ver}_{n}"
+            user, label = _cso_actor()
+            cc = st.columns([1.1, 1.6, 1.3])
+            if _cso_single():
+                unit = FAC
+                cc[0].text_input("Unit", value=FAC, disabled=True, key=k("unit_fixed"))
+            else:
+                unit = cc[0].selectbox("Unit", ["— Select unit —"] + list(FACTORIES), key=k("unit"))
+                unit = unit if unit in FACTORIES else None
+            with cc[1]:
+                chem = _cso_chem_picker("Chemical Name", k("chem"))
+            mixes = _cso_mix_list()
+            rates = dict(mixes)
+            memo_rate, memo_mix = (0.0, "")
+            if chem:
+                dd = _cso_chem_defaults(chem)
+                memo_rate, memo_mix = dd[0], dd[1]
+            mnames = [n for n, _r in mixes]
+            ck = hashlib.md5(_cso_key(chem).encode("utf-8")).hexdigest()[:6]
+            mix = cc[2].selectbox("Mix Material", mnames, index=mnames.index(memo_mix) if memo_mix in mnames else 0, key=k(f"mix_{ck}"))
+            rr = st.columns(3)
+            kg = rr[0].number_input("Physical mix quantity received / used (KG)", min_value=0.0, max_value=CSO_MAX_QTY, value=0.0, step=1.0, format="%.2f", key=k("kg"),
+                                    help="e.g. 650 KG of Glauber Salt physically received for the month.")
+            crate = rr[1].number_input("Chemical Cost Per KG (BDT)", min_value=0.0, max_value=CSO_MAX_RATE, value=float(memo_rate), step=1.0, format="%.2f", key=k(f"cr_{ck}"),
+                                       help="Rate of the chemical that the mix material replaces (1 KG of mix replaces 1 KG of chemical).")
+            mrate = rr[2].number_input("Mix Material Cost Per KG (BDT)", min_value=0.0, max_value=CSO_MAX_RATE, value=float(rates.get(mix, 0.0)), step=0.5, format="%.2f",
+                                       key=k(f"mr_{ck}_{_cso_key(mix)}"))
+            rem = st.text_area("Remarks (required)", max_chars=CSO_REMARK_MAX, height=70, key=k("rem"), placeholder="e.g. Glauber Salt 650 KG received, challan no. ...")
+            cal = _cso_phys_calc(kg, crate, mrate)
+            st.markdown(f"<div class='cso-prev'><div><div class='l'>Chemical value of {kg:,.2f} KG</div><div class='v'>{_cso_bdt(cal['chem_value'], 2)}</div></div>"
+                        f"<div><div class='l'>Mix material cost</div><div class='v'>{_cso_bdt(cal['mix_cost'], 2)}</div></div>"
+                        f"<div><div class='l'>Net cost saving</div><div class='v'>{_cso_bdt(cal['saving'], 2)}</div></div></div>", unsafe_allow_html=True)
+            if st.button("💾 Save physical quantity", type="primary", key=k("save")):
+                p = {"unit": unit, "month": mstart, "chemical": chem, "mix": mix, "kg": kg, "chem_rate": crate, "mix_rate": mrate, "remarks": rem}
+                errs = _cso_phys_validate(chem, mix, kg, crate, mrate, rem)
+                blk = _cso_write_block(unit) if unit else "Please select the unit."
+                if blk:
+                    errs.append(blk)
+                if errs:
+                    for e in errs:
+                        st.error(e)
+                else:
+                    uid = f"PHY-{mstart:%Y%m}-{_cso_uuid.uuid4().hex[:8].upper()}"
+                    res = _cso_tx_phys_add(p, cal, uid, user, label, st.session_state.get("role") or "", _cso_now())
+                    if res is None:
+                        st.error("Could not be saved. Nothing was changed.")
+                    elif res.get("dup"):
+                        st.error("This chemical + mix material already has a physical quantity for this month and unit. Use Edit below to change it.")
+                    else:
+                        st.session_state["cso_ph_ver"] = ver + 1
+                        done(f"✅ Saved {res['uid']} · {chem} · {kg:,.2f} KG {mix} · saving {_cso_bdt(cal['saving'], 2)}")
+    elif not rows:
+        pass
+    # ---- edit / delete
+    if rows and (_cso_can("edit") or _cso_can("delete")):
+        with st.expander("✏️ Edit / delete a physical entry"):
+            opts = {f"{r['Chemical']} · {r['Mix Material']} · {r['Physical (KG)']:,.2f} KG · {r['Unit']}": r for r in rows}
+            pick = st.selectbox("Entry", list(opts), key="cso_ph_pick")
+            r = opts[pick]
+            ek = f"cso_phe_{r['id']}"
+            e1 = st.columns(3)
+            nkg = e1[0].number_input("Physical quantity (KG)", min_value=0.0, max_value=CSO_MAX_QTY, value=float(r["Physical (KG)"]), step=1.0, format="%.2f", key=f"{ek}_kg")
+            ncr = e1[1].number_input("Chemical Cost Per KG (BDT)", min_value=0.0, max_value=CSO_MAX_RATE, value=float(r["Chemical rate"]), step=1.0, format="%.2f", key=f"{ek}_cr")
+            nmr = e1[2].number_input("Mix Cost Per KG (BDT)", min_value=0.0, max_value=CSO_MAX_RATE, value=float(r["Mix rate"]), step=0.5, format="%.2f", key=f"{ek}_mr")
+            nrem = st.text_area("Remarks", value=str(r["Remarks"] or ""), max_chars=CSO_REMARK_MAX, height=60, key=f"{ek}_rem")
+            reason = st.text_input("Reason for the change (required)", key=f"{ek}_reason", max_chars=200)
+            sure = st.checkbox("I confirm I want to delete this entry", key=f"{ek}_sure")
+            b = st.columns([1, 1, 3])
+            user, _label = _cso_actor()
+            role = st.session_state.get("role") or ""
+            if b[0].button("💾 Update", key=f"{ek}_upd", disabled=not _cso_can("edit")):
+                errs = _cso_phys_validate(r["Chemical"], r["Mix Material"], nkg, ncr, nmr, nrem)
+                if len(reason.strip()) < 3:
+                    errs.append("Please give the reason for the change.")
+                blk = _cso_write_block(r["Unit"])
+                if blk:
+                    errs.append(blk)
+                if errs:
+                    for e in errs:
+                        st.error(e)
+                else:
+                    p = {"kg": nkg, "chem_rate": ncr, "mix_rate": nmr, "remarks": nrem}
+                    res = _cso_tx_phys_edit(r["id"], p, _cso_phys_calc(nkg, ncr, nmr), user, role, _cso_now(), reason.strip())
+                    if res:
+                        done("✅ Physical entry updated.")
+            if b[1].button("🗑 Delete", key=f"{ek}_del", disabled=not (sure and _cso_can("delete"))):
+                blk = _cso_write_block(r["Unit"])
+                if len(reason.strip()) < 3:
+                    st.error("Please give the reason for deleting.")
+                elif blk:
+                    st.error(blk)
+                else:
+                    res = _cso_tx_phys_delete(r["id"], user, role, _cso_now(), reason.strip())
+                    if res:
+                        done("✅ Physical entry deleted.")
 
 
 
