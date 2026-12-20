@@ -44936,7 +44936,7 @@ import json as _cso_json
 import uuid as _cso_uuid
 from decimal import Decimal as _CsoDec, ROUND_HALF_UP as _CSO_RHU
 
-CSO_SCHEMA_V = 5
+CSO_SCHEMA_V = 6   # v6: re-runs the (IF NOT EXISTS) table setup so cso_substore is created on servers that had cached the v5 check
 CSO_TITLE = "Chemical Cost Saving & Optimization Dashboard"
 CSO_PERMS = {
     "view":   ("Store Manager", "Executive", "Store Officer", "Auditor", "Accounts", "Admin"),
