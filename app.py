@@ -21039,13 +21039,12 @@ def _rr_req_pending(fac, rq_no):
     return out
 
 
-def _rr_req_add(fac, rq_no, gen, ed_key):
-    """Button: only the qty the officer typed in 'Received now' goes into the challan list (linked to that requisition)."""
+def _rr_req_add(fac, rq_no, gen, qtys):
+    """Form submit: only the qty typed in 'Received now' (qtys, same order as the table) goes into the challan list."""
     cur = st.session_state.get("rr_lines", [])
-    edits = (st.session_state.get(ed_key) or {}).get("edited_rows", {})
     added, skipped = 0, []
-    for i, p in enumerate(_rr_req_pending(fac, rq_no)):
-        qty = min(max(float(edits.get(i, {}).get("Receive now", 0) or 0), 0.0), float(p["pend"]))
+    for p, qv in zip(_rr_req_pending(fac, rq_no), qtys):
+        qty = min(max(float(qv or 0), 0.0), float(p["pend"]))
         if qty <= 1e-9:
             continue
         if p["sl"] is None:
@@ -21071,7 +21070,7 @@ def _rr_req_add(fac, rq_no, gen, ed_key):
         added += 1
     st.session_state["rr_lines"] = cur
     if added == 0 and not skipped:
-        st.session_state["rr_msg"] = ("error", "'Received now'-te actual received qty likhe tarpor add korun.")
+        st.session_state["rr_msg"] = ("error", "'Received now'-te actual received qty likhe tarpor add korun (0-er beshi).")
         return
     txt = f"Requisition {rq_no}: {added} ti item actual received qty diye challan-e add hoyeche."
     if skipped:
@@ -21079,24 +21078,8 @@ def _rr_req_add(fac, rq_no, gen, ed_key):
     st.session_state["rr_msg"] = ("ok" if added else "error", txt)
 
 
-def _rr_req_match_nos(fac, txt):
-    """Full requisition number (WWL-RQSN-26-00436) or just its last part (436 / 00436) -> matching requisition numbers of this unit."""
-    t = str(txt or "").strip()
-    if not t:
-        return []
-    exact = q_c("SELECT DISTINCT TRIM(req_no) AS n FROM requisition_tracking WHERE factory_name=%s AND TRIM(req_no)=%s", (fac, t))
-    if exact:
-        return [r["n"] for r in exact]
-    if t.isdigit():
-        rows = q_c("""SELECT DISTINCT TRIM(req_no) AS n FROM requisition_tracking
-                      WHERE factory_name=%s AND LTRIM(REGEXP_REPLACE(TRIM(req_no), '^.*-', ''), '0') = LTRIM(%s, '0')
-                      ORDER BY 1""", (fac, t))
-        return [r["n"] for r in rows]
-    return []
-
-
 def _rr_req_panel(fac, gen):
-    """Requisition No. diye pending item khunje, je qty actually receive korlen shudhu sheta challan-e aana."""
+    """Requisition No. diye pending item khunje, je qty actually receive korlen shudhu sheta challan-e aana (form: submit-e ekbare)."""
     with st.expander("📑 Requisition No. diye item aanun (actual received qty diye)", expanded=False):
         rc1, rc2 = st.columns([3, 1.2])
         rq_no = rc1.text_input("Requisition No. (SR No.)", key=f"rr_reqno_{gen}", placeholder="e.g. 1745").strip()
@@ -21118,14 +21101,30 @@ def _rr_req_panel(fac, gen):
         df = pd.DataFrame([{"Item": p["name"], "Size": p["size"], "Requisition qty": p["req"], "Already received": p["rec"],
                             "Pending": p["pend"], "Received now": 0.0, "Budget month": p["bm"],
                             "Inventory": p["inv_name"] or "⚠ match nei"} for p in pend])
-        ed_key = f"rr_reqtbl_{gen}_{rq_no}"
-        st.caption("👇 'Received now' column-e shudhu actual receive kora qty likhun (0 = receive hoyni, add hobe na).")
-        st.data_editor(df, key=ed_key, hide_index=True, use_container_width=True,
-                       disabled=[c for c in df.columns if c != "Received now"],
-                       column_config={"Received now": st.column_config.NumberColumn("Received now", min_value=0.0, step=1.0, format="%g")})
-        rc2.markdown("<div style='height:1.7rem'></div>", unsafe_allow_html=True)
-        rc2.button("➕ Received qty-r item add korun", key=f"rr_reqadd_{gen}", type="primary", use_container_width=True,
-                   on_click=_rr_req_add, args=(fac, rq_no, gen, ed_key))
+        st.caption("👇 'Received now' column-e shudhu actual receive kora qty likhun (0 = receive hoyni, add hobe na), tarpor niche button chapun.")
+        with st.form(key=f"rr_reqform_{gen}_{rq_no}", clear_on_submit=False, border=False):
+            edited = st.data_editor(df, key=f"rr_reqtbl_{gen}_{rq_no}", hide_index=True, use_container_width=True,
+                                    disabled=[c for c in df.columns if c != "Received now"],
+                                    column_config={"Received now": st.column_config.NumberColumn("Received now", min_value=0.0, step=1.0, format="%g")})
+            sub = st.form_submit_button("➕ Received qty-r item challan-e add korun", type="primary", use_container_width=True)
+        if sub:
+            _rr_req_add(fac, rq_no, gen, [float(v or 0) for v in edited["Received now"].tolist()])
+
+
+def _rr_req_match_nos(fac, txt):
+    """Full requisition number (WWL-RQSN-26-00436) or just its last part (436 / 00436) -> matching requisition numbers of this unit."""
+    t = str(txt or "").strip()
+    if not t:
+        return []
+    exact = q_c("SELECT DISTINCT TRIM(req_no) AS n FROM requisition_tracking WHERE factory_name=%s AND TRIM(req_no)=%s", (fac, t))
+    if exact:
+        return [r["n"] for r in exact]
+    if t.isdigit():
+        rows = q_c("""SELECT DISTINCT TRIM(req_no) AS n FROM requisition_tracking
+                      WHERE factory_name=%s AND LTRIM(REGEXP_REPLACE(TRIM(req_no), '^.*-', ''), '0') = LTRIM(%s, '0')
+                      ORDER BY 1""", (fac, t))
+        return [r["n"] for r in rows]
+    return []
 
 
 def _rr_form():
