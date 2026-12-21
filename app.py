@@ -21079,6 +21079,22 @@ def _rr_req_add(fac, rq_no, gen, ed_key):
     st.session_state["rr_msg"] = ("ok" if added else "error", txt)
 
 
+def _rr_req_match_nos(fac, txt):
+    """Full requisition number (WWL-RQSN-26-00436) or just its last part (436 / 00436) -> matching requisition numbers of this unit."""
+    t = str(txt or "").strip()
+    if not t:
+        return []
+    exact = q_c("SELECT DISTINCT TRIM(req_no) AS n FROM requisition_tracking WHERE factory_name=%s AND TRIM(req_no)=%s", (fac, t))
+    if exact:
+        return [r["n"] for r in exact]
+    if t.isdigit():
+        rows = q_c("""SELECT DISTINCT TRIM(req_no) AS n FROM requisition_tracking
+                      WHERE factory_name=%s AND LTRIM(REGEXP_REPLACE(TRIM(req_no), '^.*-', ''), '0') = LTRIM(%s, '0')
+                      ORDER BY 1""", (fac, t))
+        return [r["n"] for r in rows]
+    return []
+
+
 def _rr_req_panel(fac, gen):
     """Requisition No. diye pending item khunje, je qty actually receive korlen shudhu sheta challan-e aana."""
     with st.expander("📑 Requisition No. diye item aanun (actual received qty diye)", expanded=False):
@@ -21087,9 +21103,17 @@ def _rr_req_panel(fac, gen):
         if not rq_no:
             st.caption("Requisition number likhle oi requisition-er pending item gulo ekhane dekhabe.")
             return
+        nos = _rr_req_match_nos(fac, rq_no)
+        if not nos:
+            st.warning(f"Requisition {rq_no}-er kono match nei. Puro number (jemon WWL-RQSN-26-00436) ba shudhu shesh shonkhya (436) likhun.")
+            return
+        if len(nos) > 1:
+            rq_no = st.selectbox("Ei shonkhya-r ekadhik requisition ache, kon-ta?", nos, key=f"rr_reqpick_{gen}_{rq_no}")
+        else:
+            rq_no = nos[0]
         pend = _rr_req_pending(fac, rq_no)
         if not pend:
-            st.warning(f"Requisition {rq_no}-e pending item nei (sob received hoye gechhe ba requisition number thik nai).")
+            st.warning(f"Requisition {rq_no}-e pending item nei (sob received hoye gechhe).")
             return
         df = pd.DataFrame([{"Item": p["name"], "Size": p["size"], "Requisition qty": p["req"], "Already received": p["rec"],
                             "Pending": p["pend"], "Received now": 0.0, "Budget month": p["bm"],
