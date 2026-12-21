@@ -4087,9 +4087,81 @@ def _rcv_fix_ddl():
     _bump_data_version()
 
 
+def _rcv_later_ensure():
+    """Receive FIX: 'requisition pore asbe' mark - extra columns on receipt_req_fix (additive, run once)."""
+    def _ddl():
+        for s_ in ("ALTER TABLE receipt_req_fix ADD COLUMN IF NOT EXISTS later_bm TEXT DEFAULT ''",
+                   "ALTER TABLE receipt_req_fix ADD COLUMN IF NOT EXISTS later_by TEXT DEFAULT ''",
+                   "ALTER TABLE receipt_req_fix ADD COLUMN IF NOT EXISTS later_at TEXT DEFAULT ''"):
+            run(s_)
+    run_once_per_process("rcv_fix_later_cols_v1", _ddl)
+
+
+def _bm_label(s_):
+    try:
+        return date(int(str(s_)[:4]), int(str(s_)[5:7]), 1).strftime("%B %Y")
+    except Exception:
+        return str(s_ or "-")
+
+
+def rcv_mark_later(fid, bm, note=""):
+    """Receipt line whose requisition will be raised later (for this budget month): status Later, kept out of the Open list."""
+    run("UPDATE receipt_req_fix SET status='Later', later_bm=%s, later_by=%s, later_at=%s, fixed_note=%s WHERE id=%s AND status='Open'",
+        (bm, st.session_state.get("user") or "", datetime.now().strftime("%Y-%m-%d %H:%M"), note or "", int(fid)))
+    audit("RCV_FIX_LATER", f"Receipt #{fid} requisition pore asbe, budget month {bm} {note or ''}".strip())
+    _bump_data_version()
+
+
+def rcv_reopen_later(fid):
+    run("UPDATE receipt_req_fix SET status='Open', later_bm='', later_by='', later_at='' WHERE id=%s AND status='Later'", (int(fid),))
+    audit("RCV_FIX_REOPEN", f"Receipt #{fid} 'requisition pore asbe' mark uthie Open-e ferano hoyeche")
+    _bump_data_version()
+
+
+def _rcv_later_list(fac):
+    """Receive FIX: marked receipts (requisition later), grouped by budget month, with a way to reopen one."""
+    try:
+        fsql, fp = fw(fac, "f.")
+        lrows = q(f"SELECT f.* FROM receipt_req_fix f WHERE f.status='Later'{fsql} ORDER BY f.later_bm, f.id", fp)
+    except Exception:
+        return
+    if not lrows:
+        return
+    with st.expander(f"📌 Requisition pore asbe — mark kora {len(lrows)} line (budget month wise)", expanded=False):
+        for bm in sorted({str(r["later_bm"] or "") for r in lrows}):
+            grp = [r for r in lrows if str(r["later_bm"] or "") == bm]
+            st.markdown(f"**{_bm_label(bm)}** · {len(grp)} line · {sum(float(r['remaining_qty'] or 0) for r in grp):,.0f} qty")
+            st.dataframe(pd.DataFrame([{"ID": r["id"], "Receipt date": r["rec_date"], "Challan": r["challan_no"], "Supplier": r["supplier_name"],
+                                        "Item": r["item_name"], "Size": r["size"], "Qty": float(r["remaining_qty"] or 0),
+                                        "Marked by": r["later_by"], "Note": r["fixed_note"]} for r in grp]),
+                         hide_index=True, use_container_width=True)
+        ids = {int(r["id"]): r for r in lrows}
+        pick = st.selectbox("↩ Open-e ferate chan (requisition ekhon pawa gele)", list(ids), key="rcvlater_reopen_pick",
+                            format_func=lambda i: f"#{i} · {ids[i]['item_name']} [{ids[i]['size'] or '-'}] · {_bm_label(ids[i]['later_bm'])}")
+        if st.button("↩ Receive FIX list-e ferao", key="rcvlater_reopen_go") and guard():
+            rcv_reopen_later(pick)
+            done(f"✅ #{pick} abar Receive FIX list-e ferey eseche.")
+
+
+def _rcv_later_match(fac, prod_id, name, size):
+    """Receipts already received and marked 'requisition pore asbe' for the same item (code, or name + size)."""
+    rows = q_c("""SELECT id, item_name, COALESCE(size,'') AS size, COALESCE(prod_id,'') AS prod_id, rec_date, challan_no, supplier_name,
+                  remaining_qty, later_bm FROM receipt_req_fix WHERE factory_name=%s AND status='Later' ORDER BY id""", (fac,))
+    key = norm_name(name)[:5]
+    out = []
+    for r in rows:
+        same_code = bool(str(prod_id or "").strip()) and str(r["prod_id"]).strip() == str(prod_id).strip()
+        same_name = norm_name(r["item_name"])[:5] == key and (not r["size"] or not str(size or "").strip()
+                                                             or str(r["size"]).strip().lower() == str(size).strip().lower())
+        if same_code or same_name:
+            out.append(r)
+    return out
+
+
 def _rcv_fix_ensure():
     _req_bm_ensure()
     run_once_per_process("receipt_req_fix_tbl", _rcv_fix_ddl)
+    _rcv_later_ensure()
 
 
 def _req_open_lines(fac, sl, fresh=False):
@@ -21106,6 +21178,7 @@ def _ri_receive_fix():
     fac = FAC
     st.markdown("##### 🧩 Receive FIX — Product receive hoyeche kintu requisition number nei: requisition number set korun")
     _rcv_relink_ui(fac)
+    _rcv_later_list(fac)
     fsql, fp = fw(fac, "f.")
     rows = q(f"""SELECT f.* FROM receipt_req_fix f WHERE f.status='Open'
                  AND (f.tx_id IS NULL OR EXISTS (SELECT 1 FROM transactions t WHERE t.id=f.tx_id)){fsql} ORDER BY f.id""", fp)
@@ -21137,6 +21210,14 @@ def _ri_receive_fix():
                 got = rcv_fix_apply(pick, o["id"], take, note)
                 if got:
                     done(f"✅ {f['item_name']}: {got:g} qty Req {o['req_no']} (Budget {o['bm']})-e set hoyeche - tracking update.")
+        with st.expander("📌 Ei receipt-er requisition pore asbe? Budget month bachun ar mark korun (Receive FIX list theke sorbe)"):
+            _cur = pd.Timestamp(local_now().date()).to_period("M")
+            _bms = [(_cur + k).strftime("%Y-%m") for k in range(0, 6)]
+            lbm = st.selectbox("Requisition kon budget month-er hobe", _bms, format_func=_bm_label, key=f"rcvlater_bm_{pick}")
+            lnote = st.text_input("Note (optional) — jemon: requisition Jan-e hobe", key=f"rcvlater_note_{pick}")
+            if st.button("📌 Mark korun — requisition pore asbe", key=f"rcvlater_go_{pick}") and guard():
+                rcv_mark_later(pick, lbm, lnote)
+                done(f"📌 {f['item_name']} — requisition {_bm_label(lbm)} budget-e pore asbe, mark hoyeche.")
         # ---- manual pick: the requisition was typed with another item name, so the automatic name match finds nothing ----
         with st.expander("🔓 Requisition-e item-er naam alada? Je kono requisition-er line nijei bachun (name match lagbe na)", expanded=not openl):
             st.caption(f"Receipt: **{f['item_name']}** [{f['size'] or '-'}] · baki {float(f['remaining_qty']):g} qty. "
@@ -44778,6 +44859,18 @@ def _am_req_check_view():
              ("🔁", "Earlier pending", f"{earlier_tot:g}", f"{len(earlier)} line", "red")])
     st.markdown(f"**Requisition {rn} — item-wise**")
     st.dataframe(pd.DataFrame(cur), hide_index=True, use_container_width=True)
+    _waits = []
+    for _c in lines:
+        try:
+            for _w in _rcv_later_match(fac, _c.get("prod_id"), _c["item_name"], _c.get("size") or ""):
+                _waits.append({"Item": _c["item_name"], "Size": _c.get("size") or "—", "Budget month (requisition pore)": _bm_label(_w["later_bm"]),
+                               "Receipt date": _w["rec_date"], "Challan": _w["challan_no"], "Supplier": _w["supplier_name"],
+                               "Qty ache (receipt)": float(_w["remaining_qty"] or 0)})
+        except Exception:
+            pass
+    if _waits:
+        st.markdown("**📌 Ei requisition-er item-er receipt agei ese ache (requisition pore asbe mark kora)**")
+        st.dataframe(pd.DataFrame(_waits), hide_index=True, use_container_width=True)
     st.markdown("**Ei item-er purber requisition-e pending (je requisition-e ekhono pending)**")
     if earlier:
         st.dataframe(pd.DataFrame(earlier), hide_index=True, use_container_width=True)
