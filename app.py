@@ -44366,10 +44366,10 @@ def _am_dashboard():
     if cover:
         st.error(f"⏰ {cover} ti corrective action overdue - CAPA section dekhun.")
     vt_fac, vt_d1, vt_d2, vt_label = _am_value_top(fac)
-    _am_status_cards(vt_fac)
     _am_budget_cards(vt_fac, vt_d1, vt_d2, vt_label)
-    _am_other_cards(vt_fac, vt_d1, vt_d2, vt_label)
     _am_monthly_req(vt_fac, vt_d1, vt_d2, vt_label)
+    _am_other_cards(vt_fac, vt_d1, vt_d2, vt_label)
+    _am_status_cards(vt_fac)
     cr = q("SELECT COUNT(*) FILTER (WHERE status IN ('Requested','Reviewed')) AS pend, COUNT(*) FILTER (WHERE status='Approved') AS appr FROM audit_correction_requests")[0]
     st.caption(f"Correction requests: {cr['pend']} review/approval-er opekkhay · {cr['appr']} approved (execute baki). Period: {label}. Unresolved = Open / Under Review / Action Required / In Progress.")
     st.markdown("**🏢 Department-wise Audit Summary**")
@@ -44713,13 +44713,61 @@ def _am_req_check_view():
         st.success("Ei requisition-er kono item-er purber requisition-e pending nei.")
 
 
+def _am_audit_approve_view():
+    """Audit Management: enter Audit Approved Qty per requisition line (same save + audit log as the Requisition tab)."""
+    fac = _am_unit_pick("amap_fac", allow_all=False)
+    txt = st.text_input("Requisition No. (poro: 436 ba WWL-RQSN-26-00436)", key="amap_no")
+    if not str(txt or "").strip():
+        st.info("Requisition number likhe search korun, tarpor item-wise Audit Approved Qty din.")
+        return
+    nos = _rr_req_match_nos(fac, txt)
+    if not nos:
+        st.warning("Ei unit-e ei number-er requisition paoa jay nai.")
+        return
+    rn = nos[0] if len(nos) == 1 else st.selectbox("Ekadhik requisition milse, ekta bachhun", nos, key="amap_pick")
+    lines = q_c("""SELECT id, factory_name, req_no, req_date, COALESCE(department,'') AS department, item_name, COALESCE(size,'') AS size,
+                   COALESCE(prod_id,'') AS prod_id, req_qty, COALESCE(audit_approved_qty,0) AS aud_qty,
+                   COALESCE(actual_received_qty,0) AS rec_qty
+                   FROM requisition_tracking WHERE factory_name=%s AND TRIM(req_no)=%s ORDER BY id""", (fac, rn))
+    if not lines:
+        st.info("Ei requisition-e line nei.")
+        return
+    st.caption(f"Requisition **{rn}** · {fac} · {lines[0]['department'] or '-'} · Requested-er beshi approved dewa jabe na.")
+    if not _am_can("work"):
+        st.info("Ei role-e Audit Approved Qty dewar permission nei (Auditor / Audit Manager / Audit Head).")
+        for r in lines:
+            st.write(f"{r['item_name']} {r['size']} — Requested {r['req_qty']:g} · Approved {r['aud_qty']:g} · Received {r['rec_qty']:g}")
+        return
+    with st.form(f"amap_form_{rn}"):
+        new_q = {}
+        for r in lines:
+            a, b = st.columns([3, 1.2])
+            a.markdown(f"**{r['item_name']}**  \n<span style='color:#64748b;font-size:12.5px'>Size: <b>{r['size'] or 'নেই'}</b> · Code: {r['prod_id'] or '-'} · "
+                       f"Requested {r['req_qty']:g} · Received {r['rec_qty']:g}</span>" + _req_prev_pending_html(r["factory_name"], r),
+                       unsafe_allow_html=True)
+            new_q[r["id"]] = b.number_input("Approved", 0.0, float(r["req_qty"] or 0), float(r["aud_qty"] or 0),
+                                            key=f"amap_{r['id']}", label_visibility="collapsed")
+        submit = st.form_submit_button("💾 Audit approved qty save", type="primary")
+    if submit:
+        changed = [r for r in lines if abs(new_q[r["id"]] - float(r["aud_qty"] or 0)) > 1e-9]
+        if not changed:
+            st.info("Kono poriborton nei.")
+            return
+        for r in changed:
+            set_audit_qty(int(r["id"]), new_q[r["id"]], float(r["aud_qty"] or 0), r["item_name"], r["req_no"])
+        done(f"✅ Requisition {rn}: {len(changed)} item-er Audit Approved Qty save hoyeche.")
+
+
 def _am_requisition_section():
     st.markdown("#### 📑 Requisition & Department Issue Audit")
     fac = _am_unit_pick("amr_fac")
     d1, d2, lab = report_period("amr", default="এই মাস", label="📅 Period (requisition date / issue date)")
-    sub = lazy_tab_select(["🔎 Exceptions", "📋 Requisition vs Issue", "🧬 Req → Issue history", "🔍 Requisition check"], "lz_am_ri")
+    sub = lazy_tab_select(["🔎 Exceptions", "📋 Requisition vs Issue", "🧬 Req → Issue history", "🔍 Requisition check", "✔️ Audit approve"], "lz_am_ri")
     if sub == 3:
         _am_req_check_view()
+        return
+    if sub == 4:
+        _am_audit_approve_view()
         return
     if sub == 0:
         _am_exception_panel("amr_x", AM_REQ_CHECKS, fac, d1, d2, _am_can("work"))
