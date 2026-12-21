@@ -21039,11 +21039,15 @@ def _rr_req_pending(fac, rq_no):
     return out
 
 
-def _rr_req_add(fac, rq_no, gen):
-    """Button: every pending line of this requisition goes into the challan list (qty = pending, editable there), linked to that requisition."""
+def _rr_req_add(fac, rq_no, gen, ed_key):
+    """Button: only the qty the officer typed in 'Received now' goes into the challan list (linked to that requisition)."""
     cur = st.session_state.get("rr_lines", [])
+    edits = (st.session_state.get(ed_key) or {}).get("edited_rows", {})
     added, skipped = 0, []
-    for p in _rr_req_pending(fac, rq_no):
+    for i, p in enumerate(_rr_req_pending(fac, rq_no)):
+        qty = min(max(float(edits.get(i, {}).get("Receive now", 0) or 0), 0.0), float(p["pend"]))
+        if qty <= 1e-9:
+            continue
         if p["sl"] is None:
             skipped.append(f"{p['name']} {p['size']} (inventory-te match nei)")
             continue
@@ -21061,20 +21065,23 @@ def _rr_req_add(fac, rq_no, gen):
         cur.append({"sl": p["sl"], "pid": iv["prod_id"], "name": iv["item_name"], "size": iv["size"],
                     "stock": float(iv["stock"]), "price": float(iv["price"] or 0), "unit": _u})
         st.session_state[f"rr_u_{gen}_{p['sl']}"] = _u
-        st.session_state[f"rr_q_{gen}_{p['sl']}"] = float(p["pend"])
+        st.session_state[f"rr_q_{gen}_{p['sl']}"] = qty
         st.session_state[f"rr_r_{gen}_{p['sl']}"] = float(iv["price"] or 0)
         st.session_state.setdefault("rr_req_pref", {})[p["sl"]] = p["id"]
         added += 1
     st.session_state["rr_lines"] = cur
-    txt = f"Requisition {rq_no}: {added} ti item challan-e add hoyeche. Received qty edit kore thik korun, ja receive hoyni tar line remove korun."
+    if added == 0 and not skipped:
+        st.session_state["rr_msg"] = ("error", "'Received now'-te actual received qty likhe tarpor add korun.")
+        return
+    txt = f"Requisition {rq_no}: {added} ti item actual received qty diye challan-e add hoyeche."
     if skipped:
         txt += " Baad: " + "; ".join(skipped)
-    st.session_state["rr_msg"] = ("ok" if added else "error", txt if added or skipped else f"Requisition {rq_no}-e pending item nei.")
+    st.session_state["rr_msg"] = ("ok" if added else "error", txt)
 
 
 def _rr_req_panel(fac, gen):
-    """Requisition No. diye pending item khunje challan-e ekbare aana (Store officer shudhu received qty dibe)."""
-    with st.expander("📑 Requisition No. diye item aanun (requisition-er pending item-gulo ekbare)", expanded=False):
+    """Requisition No. diye pending item khunje, je qty actually receive korlen shudhu sheta challan-e aana."""
+    with st.expander("📑 Requisition No. diye item aanun (actual received qty diye)", expanded=False):
         rc1, rc2 = st.columns([3, 1.2])
         rq_no = rc1.text_input("Requisition No. (SR No.)", key=f"rr_reqno_{gen}", placeholder="e.g. 1745").strip()
         if not rq_no:
@@ -21084,13 +21091,17 @@ def _rr_req_panel(fac, gen):
         if not pend:
             st.warning(f"Requisition {rq_no}-e pending item nei (sob received hoye gechhe ba requisition number thik nai).")
             return
-        st.dataframe(pd.DataFrame([{"Item": p["name"], "Size": p["size"], "Requisition qty": p["req"], "Already received": p["rec"],
-                                    "Pending": p["pend"], "Budget month": p["bm"],
-                                    "Inventory": p["inv_name"] or "⚠ match nei"} for p in pend]),
-                     hide_index=True, use_container_width=True)
+        df = pd.DataFrame([{"Item": p["name"], "Size": p["size"], "Requisition qty": p["req"], "Already received": p["rec"],
+                            "Pending": p["pend"], "Received now": 0.0, "Budget month": p["bm"],
+                            "Inventory": p["inv_name"] or "⚠ match nei"} for p in pend])
+        ed_key = f"rr_reqtbl_{gen}_{rq_no}"
+        st.caption("👇 'Received now' column-e shudhu actual receive kora qty likhun (0 = receive hoyni, add hobe na).")
+        st.data_editor(df, key=ed_key, hide_index=True, use_container_width=True,
+                       disabled=[c for c in df.columns if c != "Received now"],
+                       column_config={"Received now": st.column_config.NumberColumn("Received now", min_value=0.0, step=1.0, format="%g")})
         rc2.markdown("<div style='height:1.7rem'></div>", unsafe_allow_html=True)
-        rc2.button(f"➕ {len(pend)} item add korun", key=f"rr_reqadd_{gen}", type="primary", use_container_width=True,
-                   on_click=_rr_req_add, args=(fac, rq_no, gen))
+        rc2.button("➕ Received qty-r item add korun", key=f"rr_reqadd_{gen}", type="primary", use_container_width=True,
+                   on_click=_rr_req_add, args=(fac, rq_no, gen, ed_key))
 
 
 def _rr_form():
@@ -21240,11 +21251,13 @@ def _rr_form():
             _pk, _pk_bad = _pk_ui(f"rr_pk_{gen}_{ln['sl']}", _pks.get(int(ln["sl"])), float(q_))   # Pkt/Box/Roll question
             packs.append(_pk)
             bad = bad or _pk_bad
-            _xq, _xbad = _rx_xfer_ui(f"rr_xf_{gen}_{ln['sl']}", fac, {"item_name": ln["name"], "prod_id": ln["pid"], "size": ln["size"]},
-                                     float(q_), has_pack=bool(_pk), compact=True)
+            # compact: requisition / budget / transfer boxes sit in one collapsed panel per line (open only when needed)
+            with st.expander(f"📑 Requisition · 💰 Budget · 🔁 Transfer — {ln['name']} {ln['size'] or ''}".strip(), expanded=False):
+                _xq, _xbad = _rx_xfer_ui(f"rr_xf_{gen}_{ln['sl']}", fac, {"item_name": ln["name"], "prod_id": ln["pid"], "size": ln["size"]},
+                                         float(q_), has_pack=bool(_pk), compact=True)
+                _bcx, _rqx, _bcbad = _rr_line_req_ui(fac, gen, ln, float(q_))      # Budget category + requisition of this receipt
             xfers.append(_xq)
             bad = bad or _xbad
-            _bcx, _rqx, _bcbad = _rr_line_req_ui(fac, gen, ln, float(q_))      # Budget category + requisition of this receipt
             bcats.append(_bcx)
             rqs.append(_rqx)
             bad = bad or _bcbad
