@@ -11237,7 +11237,7 @@ def rp_req_monthly(P):
     """Reports tab: Monthly Requisition Status - category-wise Requested / Approved / Received / Pending (per unit)."""
     sel = ("SELECT id, factory_name, req_no, department, req_date, item_name, req_qty, audit_approved_qty AS aud_qty, "
            "actual_received_qty AS rec_qty, po_date, COALESCE(prod_id,'') AS prod_id, COALESCE(size,'') AS size, "
-           "COALESCE(budget_category,'') AS budget_category FROM requisition_tracking WHERE factory_name = ANY(%s) ORDER BY id")
+           "COALESCE(budget_category,'') AS budget_category, COALESCE(budget_month,'') AS bm FROM requisition_tracking WHERE factory_name = ANY(%s) ORDER BY id")
     try:
         raw = q_c(sel, (list(P["units"]),))
     except psycopg2.errors.UndefinedColumn:
@@ -11246,9 +11246,14 @@ def rp_req_monthly(P):
         raw = q_c(sel, (list(P["units"]),))
     rows = [req_calc({**dict(x), "department": _clean_dept(x["department"])}) for x in raw]
     stf, d1, d2 = P.get("status") or "Shob", P["d1"], P["d2"]
+    bm_mode = bool(P.get("_bm"))          # budget-month basis: a requisition is counted under the month whose budget it uses
+    if bm_mode and d1 and d2:
+        rows = [r for r in rows if (_req_bm_date(r.get("bm"), r["req_date"]) or date.min) >= d1
+                and (_req_bm_date(r.get("bm"), r["req_date"]) or date.max) <= d2]
+    rq_d1, rq_d2 = (None, None) if bm_mode else (d1, d2)
 
     def build(u):
-        summ, items, tot = _rqm_split([r for r in rows if r["factory_name"] == u], d1, d2, stf)
+        summ, items, tot = _rqm_split([r for r in rows if r["factory_name"] == u], rq_d1, rq_d2, stf)
         if not summ:
             return []
         c_sum = [("SL", "i"), ("Budget Category", "t"), ("Requisitions", "i"), ("Item Lines", "i"), ("Requested", "q"),
@@ -44307,6 +44312,30 @@ def _am_other_cards(fac, d1, d2, label):
              ("🗂", "Hold Bill in Store", _pur_money(hb["v"]), f"{int(hb['n'])} open line · এখনো সমাধান হয়নি", "red")])
 
 
+def _am_monthly_doc(rows, label, dsel):
+    """Premium report (same look as the other reports: company header, unit blocks, category + item-wise tables)."""
+    units = sorted({str(r["factory_name"]) for r in rows}) or ["All units"]
+    c_sum = [("SL", "i"), ("Budget Category", "t"), ("Requisitions", "i"), ("Item Lines", "i"), ("Requested", "q"),
+             ("Audit Approved", "q"), ("Received", "q"), ("Pending", "q"), ("Received %", "p")]
+    c_itm = [("SL", "i"), ("Budget Category", "t"), ("Req No", "t"), ("Req Date", "t"), ("Department", "t"), ("Item", "t"),
+             ("Size", "t"), ("Requested", "q"), ("Audit Approved", "q"), ("Received", "q"), ("Pending", "q"), ("Status", "t")]
+    blocks = []
+    for u in units:
+        summ, items, tot = _rqm_split([dict(r) for r in rows if r["factory_name"] == u], None, None, "Shob")
+        if not summ:
+            continue
+        srows = [[n] + s_ for n, s_ in enumerate(summ, 1)]
+        stot = [f"TOTAL - {u}", None, tot["nreq"], tot["n"], tot["req"], tot["aud"], tot["rec"], tot["pend"], tot["pct"]]
+        irows = [[n] + it for n, it in enumerate(items, 1)]
+        itot = [f"Total ({len(items)} item line)", None, None, None, None, None, None, tot["req"], tot["aud"], tot["rec"], tot["pend"], None]
+        blocks.append({"unit": u, "sections": [_rp_sec(c_sum, srows, stot, heading="CATEGORY-WISE SUMMARY"),
+                                               _rp_sec(c_itm, irows, itot, heading="ITEM-WISE STATUS (category -> requisition -> item)")]})
+    filt = [f"Budget month: {label}", f"Department: {dsel}"]
+    notes = ["Budget month wise: requisition raised in one month for another month's budget is counted under that budget month.",
+             "Pending = Audit Approved (or Requested if not yet approved) minus Received. Received % = Received / Audit Approved (or Requested)."]
+    return _rp_doc("Monthly Requisition Status (Audit)", "monthly_req_audit", units, label, filt, "L", blocks, notes)
+
+
 def _am_monthly_req(fac, d1, d2, label):
     """Monthly Requisition status (Requested / Received / Pending) and the pending lines with their supporting documents."""
     st.markdown("##### 📅 Monthly Requisition status")
@@ -44334,26 +44363,9 @@ def _am_monthly_req(fac, d1, d2, label):
         sdf = pd.DataFrame(summ, columns=["Budget category", "Requisitions", "Item lines", "Requested", "Audit approved", "Received", "Pending", "Received %"])
         st.dataframe(sdf, hide_index=True, use_container_width=True, column_config={"Received %": st.column_config.ProgressColumn("Received %", min_value=0, max_value=100, format="%.0f%%")})
 
-    # ---- status for the audit department + mail / export to the Sourcing department (same month & unit as above)
-    from urllib.parse import quote as _mq
-    _unit_txt = (fac or "All units") + ("" if _dsel == "All departments" else f" · {_dsel}")
-    _pend_rows = [r for r in rows if r["pending"] > 1e-9]
-    st.markdown("**📧 Sourcing department-ke mail / export**")
-    if summ:
-        _sdf = pd.DataFrame(summ, columns=["Budget category", "Requisitions", "Item lines", "Requested", "Audit approved", "Received", "Pending", "Received %"])
-        export_buttons(_sdf, "requisition_status_" + label.replace(" ", "_"), f"Requisition status - {_unit_txt} - {label}")
-    _to = st.text_input("Sourcing department-er email (kama diye ekadhik)", key="amm_to", placeholder="sourcing@company.com")
-    _subj = f"Requisition status - {_unit_txt} - {label}"
-    _lines = [_subj, "", f"Requisitions raised: {tot['nreq']} requisition ({tot['n']} item lines)",
-              f"Requested: {tot['req']:g} pcs | Audit approved: {tot['aud']:g} pcs",
-              f"Received: {tot['rec']:g} pcs ({tot['pct']:.0f}%)", f"Pending: {tot['pend']:g} pcs ({len(_pend_rows)} lines)", "", "Category-wise:"]
-    _lines += [f"- {c[0]}: requested {c[3]:g}, received {c[5]:g}, pending {c[6]:g}" for c in summ]
-    _lines += ["", "Pending lines (top 40):"] + [f"- {r['req_no']} | {r['item_name']} {r['size'] or ''} | pending {r['pending']:g}" for r in _pend_rows[:40]]
-    _lines += ["", "Please arrange PO / receiving for the pending items.", "", f"Regards, {st.session_state.get('user') or 'Audit Department'}"]
-    _body = "\n".join(_lines)
-    st.text_area("Mail-er lekha (copy kora jabe)", _body, height=220)
-    st.markdown(f"[📧 Mail app-এ খুলুন](mailto:{_mq(_to.strip())}?subject={_mq(_subj)}&body={_mq(_body)})  ·  "
-                "Mail-এর সাথে ওপরের Export ফাইলটি attach করে পাঠান।")
+    # ---- premium PDF / Excel of this status (same unit, budget month and department as above)
+    st.markdown("**📄 Premium PDF / Excel** — item, pcs, received, pending ek jaygay")
+    _rp_show(_am_monthly_doc(rows, label, _dsel))
 
 
     # pending lines + the documents that support them
@@ -48459,6 +48471,15 @@ def _cso_phys_export(units, m1):
                     lambda: _rp_html(doc).encode("utf-8"), f"{slug}.html", "text/html", sig)
 
 
+def rp_req_monthly_bm(P):
+    """Reports tab: Monthly Requisition Pending Status by BUDGET MONTH (the month whose budget the requisition uses)."""
+    return rp_req_monthly({**P, "_bm": True})
+
+
+RP_REGISTRY.append(dict(key="reqmonth_bm", label="Monthly Requisition Pending Status (Budget-month wise: Requested / Received / Pending)",
+                        title="MONTHLY REQUISITION PENDING STATUS - BUDGET MONTH", type="Requisition Report (Budget month, category-wise)",
+                        dates=True, flt=("item", "status"), orient="L", fn=rp_req_monthly_bm,
+                        status=["Shob", "Pending (balance > 0)", "Fully Received"]))
 RP_REGISTRY.append(dict(key="reqmonth", label="Monthly Requisition Status (Category-wise: Requested / Received / Pending)",
                         title="MONTHLY REQUISITION STATUS - CATEGORY-WISE", type="Requisition Report (Monthly, category-wise)",
                         dates=True, flt=("item", "status"), orient="L", fn=rp_req_monthly,
