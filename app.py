@@ -44219,42 +44219,72 @@ def _am_appr_map():
     return m
 
 
-def _am_value_panel(fac, d1, d2, label):
-    """Audit Dashboard: budget / requisition / received value, budget-audit figures, Machine Cost, Repair & Returns, Hold Bill,
-    monthly requisition status and the pending lines with their supporting documents. Read-only; uses existing engines."""
+def _am_value_top(fac):
+    """Top of Audit Dashboard: Budget / Requisition / Received / Pending receive value for ONE unit and ONE budget month.
+    Default = the unit you are working in + current month. Returns (unit filter or None, d1, d2, label) for the blocks below."""
     st.markdown("##### 💰 Budget · Requisition · Received value")
-    if d1:
-        months = list(pd.period_range(pd.Timestamp(d1), pd.Timestamp(d2), freq="M"))[:36]
+    cur = pd.Timestamp(local_now().date()).to_period("M")
+    months_desc = [cur + k for k in (2, 1, 0)] + [cur - i for i in range(1, 18)]
+    unit_opts = ["All units"] + list(FACTORIES)
+    default_unit = FAC if FAC in FACTORIES else "All units"
+    c = st.columns(2)
+    u = c[0].selectbox("🏭 Unit", unit_opts, index=unit_opts.index(default_unit), key="amv_unit")
+    mopts = ["All months"] + [m.strftime("%B %Y") for m in months_desc]
+    ms = c[1].selectbox("📅 Budget month", mopts, index=mopts.index(cur.strftime("%B %Y")), key="amv_month")
+    if ms == "All months":
+        months, d1, d2, label = months_desc, None, None, "All months"
     else:
-        cur = pd.Timestamp(local_now().date()).to_period("M")
-        months = [cur + k for k in range(-17, 3)]
+        m = months_desc[mopts.index(ms) - 1]
+        months, d1, d2, label = [m], m.start_time.date(), m.end_time.date(), ms
     bud = req = rec = pend = 0.0
-    for m in months:       # same engine as the 🔁 Requisition Vs Budget page, month by month
-        df, _l, _a, _b, _c = _pur_bc_data(fac or "All units", m.start_time.date(), m.end_time.date())
+    for m in months:       # same engine as the 🔁 Requisition Vs Budget page
+        df, _l, _a, _b, _c = _pur_bc_data(u, m.start_time.date(), m.end_time.date())
         if df is not None and len(df):
             bud += float(df["Budget"].sum()); req += float(df["Submitted"].sum())
             rec += float(df["Store Received"].sum()); pend += float(df["Pending Receive"].sum())
-    _am_kpi([("💰", "Budget ৳", _pur_money(bud), label, "blue"), ("📑", "Requisition ৳", _pur_money(req), "Submitted requisition value", "amber"),
-             ("📥", "Received ৳", _pur_money(rec), "Store received value", "green"), ("⏳", "Pending receive ৳", _pur_money(pend), "Requisition − received", "red")])
+    _am_kpi([("💰", "Budget ৳", _pur_money(bud), f"{u} · {label}", "blue"), ("📑", "Requisition ৳", _pur_money(req), "Submitted requisition value", "amber"),
+             ("📥", "Received ৳", _pur_money(rec), "Store received value", "green"),
+             ("⏳", "Pending receive ৳", _pur_money(pend), "(approved/requested − received) × rate", "red")])
+    st.caption("Pending receive = jeta ekhono factory-te ase nai: (Audit approved, na thakle requested) − Received, PO/estimated rate diye ৳. Budget month-er hisab, Requisition Vs Budget page-er shathe mille.")
+    return (None if u == "All units" else u), d1, d2, label
 
+
+def _am_budget_cards(fac, d1, d2, label):
+    """Consumption status (spent vs allocated) + Allocated / Spent / Remaining / Over-budget."""
+    st.markdown("##### 📊 Consumption status")
     bt = _am_budget_table(fac, d1, d2)
-    if not bt.empty:
-        _am_kpi([("🧾", "Allocated Budget", _pur_money(bt["Allocated Budget"].sum()), "Budget line total", "blue"),
-                 ("💸", "Spent Value", _pur_money(bt["Spent Amount"].sum()), "Issued qty × inventory rate", "amber"),
-                 ("📉", "Remaining Value", _pur_money(bt["Remaining Budget"].sum()), "", "green"),
-                 ("🔴", "Over-budget", _pur_money(bt["Over-budget Amount"].sum()), f"{int((bt['Over-budget Amount'] > 0.5).sum())} line", "red")])
-    else:
+    if bt.empty:
         st.caption("Ei period-e budget / spending nei.")
+        return
+    alloc, spent = float(bt["Allocated Budget"].sum()), float(bt["Spent Amount"].sum())
+    pct = spent / alloc * 100 if alloc > 0 else 0.0
+    tone = "🟢 ঠিক আছে" if pct < 80 else ("🟡 সতর্ক (৮০%+ খরচ)" if pct <= 100 else "🔴 বাজেট ছাড়িয়ে গেছে")
+    st.markdown(f"**{label}:** ৳{spent:,.0f} খরচ হয়েছে ৳{alloc:,.0f} বাজেটের মধ্যে → **{pct:.0f}%** ব্যবহৃত · {tone}")
+    cat = bt.groupby("Budget Line", as_index=False)[["Allocated Budget", "Spent Amount", "Remaining Budget", "Over-budget Amount"]].sum()
+    cat["Used %"] = [round(s / a * 100, 1) if a > 0 else (100.0 if s > 0 else 0.0) for a, s in zip(cat["Allocated Budget"], cat["Spent Amount"])]
+    cat["Status"] = ["🔴 Over" if u_ > 100 else "🟡 80%+" if u_ >= 80 else "🟢 OK" for u_ in cat["Used %"]]
+    st.dataframe(cat.sort_values("Used %", ascending=False), hide_index=True, use_container_width=True, height=min(90 + 35 * len(cat), 420))
+    _am_kpi([("🧾", "Allocated Budget", _pur_money(alloc), "Budget line total", "blue"),
+             ("💸", "Spent Value", _pur_money(spent), "Issued qty × inventory rate", "amber"),
+             ("📉", "Remaining Value", _pur_money(bt["Remaining Budget"].sum()), "", "green"),
+             ("🔴", "Over-budget", _pur_money(bt["Over-budget Amount"].sum()), f"{int((bt['Over-budget Amount'] > 0.5).sum())} line", "red")])
 
+
+def _am_other_cards(fac, d1, d2, label):
+    """Total Machine Cost (same as the Machine Cost tab), Repair & Returns, Hold Bill in Store."""
+    units = [fac] if fac else list(FACTORIES)
+    mdf = _mc_tx_df(units, d1, d2)
+    mc_total = float(mdf["amount"].sum()) if (mdf is not None and not mdf.empty and "amount" in mdf.columns) else 0.0
     wf, wp = (" AND factory_name=%s", [fac]) if fac else ("", [])
-    dd, dp = (" AND send_date BETWEEN %s AND %s", [d1, d2]) if d1 else ("", [])
-    mc = q_c(f"SELECT COUNT(*) AS n, COALESCE(SUM(total_value),0) AS v FROM machine_repairs WHERE 1=1{wf}{dd}", tuple(wp + dp))[0]
     rr = q_c(f"SELECT COUNT(*) FILTER (WHERE COALESCE(status,'') ILIKE 'Pending%%') AS pn, COUNT(*) AS n FROM repair_returns WHERE 1=1{wf}", tuple(wp))[0]
     hb = q_c(f"SELECT COUNT(*) AS n, COALESCE(SUM(total_value),0) AS v FROM hold_bills WHERE COALESCE(status,'Open')='Open'{wf}", tuple(wp))[0]
-    _am_kpi([("🛠", "Machine Cost (repair)", _pur_money(mc["v"]), f"{int(mc['n'])} repair · {label}", "violet"),
+    _am_kpi([("⚙️", "Total Machine Cost", _pur_money(mc_total), f"{label} · Machine Cost tab-er Total", "violet"),
              ("🔁", "Repair & Returns", f"{int(rr['pn'])} pending", f"মোট {int(rr['n'])} record · Gate Pass-এ বাইরে", "amber"),
              ("🗂", "Hold Bill in Store", _pur_money(hb["v"]), f"{int(hb['n'])} open line · এখনো সমাধান হয়নি", "red")])
 
+
+def _am_monthly_req(fac, d1, d2, label):
+    """Monthly Requisition status (Requested / Received / Pending) and the pending lines with their supporting documents."""
     st.markdown("##### 📅 Monthly Requisition status")
     rows = [dict(r) for r in load_requisitions() if not fac or r["factory_name"] == fac]
     summ, _items, tot = _rqm_split([dict(r) for r in rows], d1, d2, "Shob")
@@ -44292,6 +44322,8 @@ def _am_value_panel(fac, d1, d2, label):
     st.dataframe(pdf_, hide_index=True, use_container_width=True, height=min(90 + 35 * len(pdf_), 520))
     export_buttons(pdf_, "pending_requisition_lines", "Pending requisition lines")
     st.caption("Supporting documents: Receipts = Supplier Receipt-er challan (req_receipt_links); Approved by · when = Audit Approved Qty save-er log; PO date = PO tarikh.")
+
+
 
 
 def _am_dashboard():
@@ -44333,8 +44365,11 @@ def _am_dashboard():
     cover = int(((cap["status"].isin(AM_CAPA_PENDING)) & (pd.to_datetime(cap["target_date"]).dt.date < today)).sum()) if not cap.empty else 0
     if cover:
         st.error(f"⏰ {cover} ti corrective action overdue - CAPA section dekhun.")
-    _am_status_cards(fac)
-    _am_value_panel(fac, d1, d2, label)
+    vt_fac, vt_d1, vt_d2, vt_label = _am_value_top(fac)
+    _am_status_cards(vt_fac)
+    _am_budget_cards(vt_fac, vt_d1, vt_d2, vt_label)
+    _am_other_cards(vt_fac, vt_d1, vt_d2, vt_label)
+    _am_monthly_req(vt_fac, vt_d1, vt_d2, vt_label)
     cr = q("SELECT COUNT(*) FILTER (WHERE status IN ('Requested','Reviewed')) AS pend, COUNT(*) FILTER (WHERE status='Approved') AS appr FROM audit_correction_requests")[0]
     st.caption(f"Correction requests: {cr['pend']} review/approval-er opekkhay · {cr['appr']} approved (execute baki). Period: {label}. Unresolved = Open / Under Review / Action Required / In Progress.")
     st.markdown("**🏢 Department-wise Audit Summary**")
