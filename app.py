@@ -41577,7 +41577,7 @@ def _pur_budget_view(unit, full=True):
 
 def _pur_audit_trail(unit):
     """Read-only: month x Budget category -> requisition taka / received taka -> each requisition item and its challans."""
-    st.markdown("#### 📒 Budget Trail · কোন budget-এর against-এ কোন requisition, কোন item, কত receive")
+    st.markdown("#### 🔁 Requisition Vs Budget · কোন budget-এর against-এ কোন requisition, কোন item, কত receive")
     cur = pd.Timestamp(local_now().date()).to_period("M")
     months = [cur + k for k in (2, 1, 0)] + [cur - i for i in range(1, 18)]
     sel = st.multiselect("📅 Budget month", months, default=[cur], format_func=lambda x: x.strftime("%B %Y"), key="bt_m")
@@ -41615,6 +41615,16 @@ def _pur_audit_trail(unit):
     k = st.columns(3)
     for col, label in zip(k, ("Budget ৳", "Requisition ৳", "Received ৳")):
         col.metric(label, _pur_money(sdf[label].sum() if sums else 0))
+    if dets and len(ddf):
+        st.markdown("**কোন category-র Requisition ৳ কোন কোন requisition-এর under-এ** (requisition-wise total)")
+        rq = ddf.groupby(["Unit", "Budget Category", "Req No", "Req Date"], as_index=False).agg(
+            **{"Items": ("Item", "count"), "Req Qty": ("Req Qty", "sum"), "Approved Qty": ("Approved Qty", "sum"),
+               "Received Qty": ("Received Qty", "sum"), "Requisition ৳": ("Requisition ৳", "sum"), "Received ৳": ("Received ৳", "sum")})
+        rq["Requisition ৳"] = rq["Requisition ৳"].round(2)
+        rq = rq.sort_values(["Unit", "Budget Category", "Requisition ৳"], ascending=[True, True, False])
+        st.dataframe(rq, hide_index=True, use_container_width=True)
+        st.caption(f"মোট Requisition ৳ (এই filter-এ): {_pur_money(float(rq['Requisition ৳'].sum()))} · requisition: {rq['Req No'].nunique()} টি")
+        st.download_button("⬇ requisition_wise.csv", rq.to_csv(index=False).encode("utf-8-sig"), "requisition_wise.csv", "text/csv", key="bt_rq_csv")
     for title, data, fn in (("Month ও Category অনুযায়ী", sdf, "budget_summary.csv"), ("Requisition ও item অনুযায়ী", ddf, "budget_items.csv")):
         st.markdown(f"**{title}**")
         st.dataframe(data, hide_index=True, use_container_width=True)
@@ -42828,9 +42838,9 @@ def tab_purchase():
         labels = ["📊 Dashboard", "📥 Requisition Inbox", "🔎 Purchase Tracking", "🧾 Purchase Orders", "🏢 Suppliers", "⚖ Quotations", "✅ Approvals", "📦 Material Receiving"]
         if role == "Store Manager" or _pur_can("flow"):
             labels.append("⚙ Settings")
-        labels += ["💰 Budget Status", "🧭 Manager Desk", "🏆 Budget Control (Premium)", "📅 Budget-Wise Analysis", "🔁 Value Match & Rate Fix", "📒 Budget Trail (Audit)"]
+        labels += ["💰 Budget Status", "🧭 Manager Desk", "🏆 Budget Control (Premium)", "📅 Budget-Wise Analysis", "🔁 Value Match & Rate Fix", "🔁 Requisition Vs Budget"]
         sec = lazy_tab_select(labels, "lz_pur")
-        if labels[sec] == "📒 Budget Trail (Audit)":
+        if labels[sec] == "🔁 Requisition Vs Budget":
             _pur_audit_trail(unit)
         elif labels[sec] == "🏆 Budget Control (Premium)":
             _pur_budget_control(unit)
@@ -44149,6 +44159,141 @@ def _am_dwhere(col, d1, d2):
 
 
 # ---------------------------------------------------------------- 1. DASHBOARD (all figures come from the database)
+def _am_price_jumps(units, thr=15.0, win=180, recent=90):
+    """Items whose latest Supplier Receipt rate jumped >= thr% over the average of the previous win days (same rule as Price History alerts)."""
+    df = _ph_df(list(units))
+    if df is None or df.empty:
+        return []
+    today = pd.Timestamp(local_now().date())
+    out = []
+    for key, g in df.groupby("key"):
+        g = g.sort_values("dt")
+        if len(g) < 2:
+            continue
+        last = g.iloc[-1]
+        if (today - last["dt"]).days > recent:
+            continue
+        prev = g.iloc[:-1]
+        prev = prev[prev["dt"] >= last["dt"] - pd.Timedelta(days=win)]
+        if prev.empty or prev["qty"].sum() <= 0:
+            continue
+        base = float((prev["qty"] * prev["rate"]).sum() / prev["qty"].sum())
+        if base <= 0:
+            continue
+        jump = (float(last["rate"]) / base - 1) * 100
+        if jump >= thr:
+            out.append({"Item": f"{last['item']} [{last['size'] or '-'}]", "Unit": short_fac(last["factory_name"]),
+                        "Last buy": last["date"], "Last rate ৳": float(last["rate"]), "Previous avg ৳": round(base, 2), "Jump %": round(jump, 1)})
+    return sorted(out, key=lambda x: -x["Jump %"])
+
+
+def _am_status_cards(fac):
+    """Audit Dashboard: Sub-Contract Chemicals bill / paid / pending and Price History jumps (read-only)."""
+    st.markdown("##### 🧪 Sub-Contract Chemicals · 📈 Price History")
+    try:
+        b = q_c("SELECT COALESCE(SUM(amount),0) AS v, COUNT(*) AS n FROM subcon_bills")[0]
+        p = q_c("SELECT COALESCE(SUM(amount),0) AS v FROM subcon_payments")[0]
+        bv, pv = float(b["v"] or 0), float(p["v"] or 0)
+        _am_kpi([("🧪", "Sub-Contract bill ৳", _pur_money(bv), f"{int(b['n'])} bill · সব সময়, সব unit", "blue"),
+                 ("💵", "Paid ৳", _pur_money(pv), "Sub-Contract factory-te paid", "green"),
+                 ("⏳", "Pending bill ৳", _pur_money(bv - pv), "payment baki", "red")])
+    except Exception as ex:
+        st.caption(f"Sub-Contract Chemicals data load kora jayni: {ex}")
+    try:
+        jumps = _am_price_jumps([fac] if fac else list(FACTORIES))
+        _am_kpi([("📈", "Price jump (≥15%)", f"{len(jumps)} item", "শেষ 90 দিনের কেনা, আগের 180 দিনের গড়ের চেয়ে বেশি", "amber")])
+        if jumps:
+            st.dataframe(pd.DataFrame(jumps[:10]), hide_index=True, use_container_width=True)
+            st.caption("পুরো তালিকা: Price History page → 🚨 হঠাৎ লাফ.")
+    except Exception as ex:
+        st.caption(f"Price History data load kora jayni: {ex}")
+
+
+def _am_appr_map():
+    """{'Req <no> / <item>': (timestamp, username)} - latest Audit Approved Qty save per requisition line (from the audit log)."""
+    m = {}
+    for a in q_c("SELECT timestamp, username, details FROM audit_logs WHERE action_type='EDIT_AUDIT_APPROVED' ORDER BY id"):
+        d = str(a["details"] or "")
+        if d.startswith("Req "):
+            m[d.split(":", 1)[0]] = (str(a["timestamp"] or "")[:16], a["username"])
+    return m
+
+
+def _am_value_panel(fac, d1, d2, label):
+    """Audit Dashboard: budget / requisition / received value, budget-audit figures, Machine Cost, Repair & Returns, Hold Bill,
+    monthly requisition status and the pending lines with their supporting documents. Read-only; uses existing engines."""
+    st.markdown("##### 💰 Budget · Requisition · Received value")
+    if d1:
+        months = list(pd.period_range(pd.Timestamp(d1), pd.Timestamp(d2), freq="M"))[:36]
+    else:
+        cur = pd.Timestamp(local_now().date()).to_period("M")
+        months = [cur + k for k in range(-17, 3)]
+    bud = req = rec = pend = 0.0
+    for m in months:       # same engine as the 🔁 Requisition Vs Budget page, month by month
+        df, _l, _a, _b, _c = _pur_bc_data(fac or "All units", m.start_time.date(), m.end_time.date())
+        if df is not None and len(df):
+            bud += float(df["Budget"].sum()); req += float(df["Submitted"].sum())
+            rec += float(df["Store Received"].sum()); pend += float(df["Pending Receive"].sum())
+    _am_kpi([("💰", "Budget ৳", _pur_money(bud), label, "blue"), ("📑", "Requisition ৳", _pur_money(req), "Submitted requisition value", "amber"),
+             ("📥", "Received ৳", _pur_money(rec), "Store received value", "green"), ("⏳", "Pending receive ৳", _pur_money(pend), "Requisition − received", "red")])
+
+    bt = _am_budget_table(fac, d1, d2)
+    if not bt.empty:
+        _am_kpi([("🧾", "Allocated Budget", _pur_money(bt["Allocated Budget"].sum()), "Budget line total", "blue"),
+                 ("💸", "Spent Value", _pur_money(bt["Spent Amount"].sum()), "Issued qty × inventory rate", "amber"),
+                 ("📉", "Remaining Value", _pur_money(bt["Remaining Budget"].sum()), "", "green"),
+                 ("🔴", "Over-budget", _pur_money(bt["Over-budget Amount"].sum()), f"{int((bt['Over-budget Amount'] > 0.5).sum())} line", "red")])
+    else:
+        st.caption("Ei period-e budget / spending nei.")
+
+    wf, wp = (" AND factory_name=%s", [fac]) if fac else ("", [])
+    dd, dp = (" AND send_date BETWEEN %s AND %s", [d1, d2]) if d1 else ("", [])
+    mc = q_c(f"SELECT COUNT(*) AS n, COALESCE(SUM(total_value),0) AS v FROM machine_repairs WHERE 1=1{wf}{dd}", tuple(wp + dp))[0]
+    rr = q_c(f"SELECT COUNT(*) FILTER (WHERE COALESCE(status,'') ILIKE 'Pending%%') AS pn, COUNT(*) AS n FROM repair_returns WHERE 1=1{wf}", tuple(wp))[0]
+    hb = q_c(f"SELECT COUNT(*) AS n, COALESCE(SUM(total_value),0) AS v FROM hold_bills WHERE COALESCE(status,'Open')='Open'{wf}", tuple(wp))[0]
+    _am_kpi([("🛠", "Machine Cost (repair)", _pur_money(mc["v"]), f"{int(mc['n'])} repair · {label}", "violet"),
+             ("🔁", "Repair & Returns", f"{int(rr['pn'])} pending", f"মোট {int(rr['n'])} record · Gate Pass-এ বাইরে", "amber"),
+             ("🗂", "Hold Bill in Store", _pur_money(hb["v"]), f"{int(hb['n'])} open line · এখনো সমাধান হয়নি", "red")])
+
+    st.markdown("##### 📅 Monthly Requisition status")
+    rows = [dict(r) for r in load_requisitions() if not fac or r["factory_name"] == fac]
+    summ, _items, tot = _rqm_split([dict(r) for r in rows], d1, d2, "Shob")
+    _am_kpi([("📦", "Requested", _rq_n(tot["req"]), f"{tot['nreq']} requisition · {label}", "blue"),
+             ("✔️", "Audit approved", _rq_n(tot["aud"]), "", "teal"),
+             ("📥", "Received", _rq_n(tot["rec"]), f"{tot['pct']:.0f}% received", "green"),
+             ("⏳", "Pending", _rq_n(tot["pend"]), "ekhono factory-te ase nai", "red")])
+    if summ:
+        sdf = pd.DataFrame(summ, columns=["Budget category", "Requisitions", "Item lines", "Requested", "Audit approved", "Received", "Pending", "Received %"])
+        st.dataframe(sdf, hide_index=True, use_container_width=True, column_config={"Received %": st.column_config.ProgressColumn("Received %", min_value=0, max_value=100, format="%.0f%%")})
+
+    # pending lines + the documents that support them
+    if d1:
+        pl = [r for r in rows if r["pending"] > 1e-9 and (parse_date(r["req_date"]) or datetime.min).date() >= d1
+              and (parse_date(r["req_date"]) or datetime.max).date() <= d2]
+    else:
+        pl = [r for r in rows if r["pending"] > 1e-9]
+    st.markdown(f"**⏳ Pending pcs — kon requisition-er under, kon item, koto pending ({len(pl)} line)**")
+    if not pl:
+        st.success("Ei period-e kono pending nei.")
+        return
+    appr = _am_appr_map()
+    rcpt = {}
+    for x in q_c("SELECT k.req_id, t.challan_no, t.date, k.qty, t.id FROM req_receipt_links k JOIN transactions t ON t.id=k.tx_id ORDER BY t.id"):
+        rcpt.setdefault(int(x["req_id"]), []).append(f"{x['challan_no'] or '-'} · {x['date']} · {float(x['qty'] or 0):g} (TX-{x['id']})")
+    out = []
+    for r in sorted(pl, key=lambda z: (str(z["factory_name"]), str(z["req_no"] or ""), z["id"])):
+        a = appr.get(f"Req {r['req_no']} / {r['item_name']}")
+        out.append({"Unit": r["factory_name"], "Req No": r["req_no"], "Req Date": str(r["req_date"] or "")[:10],
+                    "Budget Category": r.get("budget_category") or "", "Item": r["item_name"], "Size": r.get("size") or "",
+                    "Requested": r["req_qty"], "Audit approved": r["aud_qty"], "Approved by · when": f"{a[1]} · {a[0]}" if a else "—",
+                    "Received": r["rec_qty"], "Pending": r["pending"], "PO date": str(r.get("po_date") or "")[:10],
+                    "Receipts (challan · date · qty)": " | ".join(rcpt.get(int(r["id"]), [])) or "—", "Status": r["calc_status"]})
+    pdf_ = pd.DataFrame(out)
+    st.dataframe(pdf_, hide_index=True, use_container_width=True, height=min(90 + 35 * len(pdf_), 520))
+    export_buttons(pdf_, "pending_requisition_lines", "Pending requisition lines")
+    st.caption("Supporting documents: Receipts = Supplier Receipt-er challan (req_receipt_links); Approved by · when = Audit Approved Qty save-er log; PO date = PO tarikh.")
+
+
 def _am_dashboard():
     st.markdown("#### 📊 Audit Dashboard")
     c = st.columns([1.2, 1.2, 1.2])
@@ -44186,15 +44331,10 @@ def _am_dashboard():
     awaiting = cnt(fnd, fnd["status"] == "Resolved") if not fnd.empty else 0
     cpend = int(cap["status"].isin(AM_CAPA_PENDING).sum()) if not cap.empty else 0
     cover = int(((cap["status"].isin(AM_CAPA_PENDING)) & (pd.to_datetime(cap["target_date"]).dt.date < today)).sum()) if not cap.empty else 0
-    _am_kpi([("🗓", "Total Audits", f"{tot_a:,}", "Audit plans (excl. cancelled)", "blue"), ("⏳", "Pending Audits", f"{pend_a:,}", "Planned + In progress", "amber"),
-             ("✅", "Completed Audits", f"{comp_a:,}", "Status Completed", "green"), ("🔴", "Critical Findings", f"{sev('Critical'):,}", f"{sev_open('Critical')} unresolved", "red"),
-             ("🟠", "High Priority", f"{sev('High'):,}", f"{sev_open('High')} unresolved", "amber"), ("🟡", "Medium Priority", f"{sev('Medium'):,}", f"{sev_open('Medium')} unresolved", "violet"),
-             ("🟢", "Low Priority", f"{sev('Low'):,}", f"{sev_open('Low')} unresolved", "teal"),
-             ("❗", "Unresolved Findings", f"{unres:,}", f"+ {awaiting} awaiting verification", "red"),
-             ("🛠", "Corrective Actions Pending", f"{cpend:,}", "Assigned / in progress / submitted", "amber"),
-             ("⏰", "Overdue Corrective Actions", f"{cover:,}", "Target date passed, not verified", "red")])
     if cover:
         st.error(f"⏰ {cover} ti corrective action overdue - CAPA section dekhun.")
+    _am_status_cards(fac)
+    _am_value_panel(fac, d1, d2, label)
     cr = q("SELECT COUNT(*) FILTER (WHERE status IN ('Requested','Reviewed')) AS pend, COUNT(*) FILTER (WHERE status='Approved') AS appr FROM audit_correction_requests")[0]
     st.caption(f"Correction requests: {cr['pend']} review/approval-er opekkhay · {cr['appr']} approved (execute baki). Period: {label}. Unresolved = Open / Under Review / Action Required / In Progress.")
     st.markdown("**🏢 Department-wise Audit Summary**")
@@ -45354,13 +45494,13 @@ def tab_audit_mgmt():
     st.markdown(f"<div class='am-hero'><div class='ic'>🛡</div><div><div class='t'>WINDY GROUP · Audit Management System</div>"
                 f"<div class='s'>KC & Windy Smart Inventory Management System · Scope: All departments + Store + Purchase · {html_lib.escape(lv)}"
                 f"{' (view only)' if lv == 'Viewer' else ''}</div></div></div>", unsafe_allow_html=True)
-    labels = ["📊 Dashboard", "📦 Physical Stock", "🛒 Purchase & Receipt", "📑 Requisition & Issue", "💰 Budget Audit", "📒 Budget Trail (Audit)",
+    labels = ["📊 Dashboard", "📦 Physical Stock", "🛒 Purchase & Receipt", "📑 Requisition & Issue", "💰 Budget Audit", "🔁 Requisition Vs Budget",
               "🕵 Activity Log", "📝 Findings", "🛠 CAPA", "✅ Correction Center", "🗓 Schedule", "🧾 Reports"]
     if _am_role() == "Store Manager":
         labels.append("⚙ Access")
     sec = lazy_tab_select(labels, "lz_am")
     fns = {"📊 Dashboard": _am_dashboard, "📦 Physical Stock": _am_stock_section, "🛒 Purchase & Receipt": _am_purchase_section,
-           "📑 Requisition & Issue": _am_requisition_section, "💰 Budget Audit": _am_budget_section, "📒 Budget Trail (Audit)": _am_budget_trail_section,
+           "📑 Requisition & Issue": _am_requisition_section, "💰 Budget Audit": _am_budget_section, "🔁 Requisition Vs Budget": _am_budget_trail_section,
            "🕵 Activity Log": _am_activity_section, "📝 Findings": _am_findings_section, "🛠 CAPA": _am_capa_section, "✅ Correction Center": _am_correction_section,
            "🗓 Schedule": _am_schedule_section, "🧾 Reports": _am_reports_section, "⚙ Access": _am_access_section}
     try:
