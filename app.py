@@ -9809,11 +9809,12 @@ def _req_prev_pending_html(fac, r):
     tot, parts = req_prev_pending(fac, r)
     if tot <= 1e-9:
         return ""
-    req = float(r.get("req_qty") or 0)
-    net = max(req - tot, 0.0)
+    req, aud, rec = float(r.get("req_qty") or 0), float(r.get("aud_qty") or 0), float(r.get("rec_qty") or 0)
+    now_pend = max((aud if aud > 0 else req) - rec, 0.0)      # still not received on THIS requisition
+    net = max(now_pend - tot, 0.0)
     return (f"<div style='margin-top:4px;color:#B45309;font-size:12.5px;font-weight:600'>⏳ Aager requisition-e ei item-er pending: {tot:g} pcs "
             f"<span style='font-weight:400;color:#92400E'>({html_lib.escape(', '.join(parts))})</span>"
-            f"<br>Requested {req:g} − aager pending {tot:g} = <b>notun purchase/requisition lagbe {net:g} pcs</b></div>")
+            f"<br>Ei requisition-er pending {now_pend:g} − aager pending {tot:g} = <b>notun purchase/requisition lagbe {net:g} pcs</b></div>")
 
 
 def set_audit_qty(rid, new_q, old_q, name, req_no):
@@ -44765,7 +44766,8 @@ def _am_req_check_view():
                                 "Audit status": f"✅ {_appr_txt(pn, p['item_name'])}" if paud > 0 else "⏳ Audit approval baki (auditor-er kache)",
                                 "Received": prec, "Pending": pend})
         cur[-1]["Earlier pending"] = line_pend
-        cur[-1]["New purchase / requisition needed"] = max(req - line_pend, 0.0)
+        _now_pend = max((aud if aud > 0 else req) - rec, 0.0)
+        cur[-1]["New purchase / requisition needed"] = max(_now_pend - line_pend, 0.0)
 
     total_pend = sum(c["Pending now"] for c in cur)
     earlier_tot = sum(e["Pending"] for e in earlier)
@@ -44780,6 +44782,31 @@ def _am_req_check_view():
     if earlier:
         st.dataframe(pd.DataFrame(earlier), hide_index=True, use_container_width=True)
         export_buttons(pd.DataFrame(earlier), f"req_earlier_pending_{rn}", "Earlier pending")
+        # full view of the earlier requisition the pending belongs to (all its items, approval, receipts)
+        _opts = list(dict.fromkeys(e["Earlier Req No"] for e in earlier))
+        _pick = st.selectbox("🔎 Purber requisition-er full details dekhun", _opts, key="amrc_earlier_pick")
+        _full = q_c("""SELECT id, req_no, req_date, COALESCE(department,'') AS department, item_name, COALESCE(size,'') AS size,
+                       req_qty, COALESCE(audit_approved_qty,0) AS aud_qty, COALESCE(actual_received_qty,0) AS rec_qty
+                       FROM requisition_tracking WHERE factory_name=%s AND TRIM(req_no)=%s ORDER BY id""", (fac, _pick))
+        _appr = _am_appr_map()
+        _rc = {}
+        for x in q_c("SELECT k.req_id, t.challan_no, t.date, k.qty FROM req_receipt_links k JOIN transactions t ON t.id=k.tx_id ORDER BY t.id"):
+            _rc.setdefault(int(x["req_id"]), []).append(f"{x['challan_no'] or '-'} · {x['date']} · {float(x['qty'] or 0):g}")
+        _frows = []
+        for x in _full:
+            rq, au, rc_ = float(x["req_qty"] or 0), float(x["aud_qty"] or 0), float(x["rec_qty"] or 0)
+            pnd = max((au if au > 0 else rq) - rc_, 0.0)
+            _a = _appr.get(f"Req {_pick} / {x['item_name']}")
+            _frows.append({"Item": x["item_name"], "Size": x["size"] or "—", "Requested": rq, "Audit approved": au,
+                           "Approved by · when": f"{_a[1]} · {_a[0]}" if _a else "⏳ approve hoy nai",
+                           "Received": rc_, "Pending": pnd,
+                           "Status": "✅ Received" if pnd <= 1e-9 and rc_ > 0 else ("🟡 Partial" if rc_ > 0 else "❌ Not received"),
+                           "Receipts (challan · date · qty)": " | ".join(_rc.get(int(x["id"]), [])) or "—"})
+        if _full:
+            st.markdown(f"**Requisition {_pick}** · Department: {_clean_dept(_full[0]['department']) or '-'} · "
+                        f"Date: {str(_full[0]['req_date'] or '')[:10]} · {len(_full)} item line")
+            st.dataframe(pd.DataFrame(_frows), hide_index=True, use_container_width=True)
+            export_buttons(pd.DataFrame(_frows), f"req_full_{_pick}", f"Requisition {_pick}")
     else:
         st.success("Ei requisition-er kono item-er purber requisition-e pending nei.")
 
