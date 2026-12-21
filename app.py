@@ -4087,14 +4087,26 @@ def _rcv_fix_ddl():
     _bump_data_version()
 
 
+def _ddl_commit(stmts):
+    """Schema statements that are committed at once (the shared connection does not autocommit)."""
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            for s_ in stmts:
+                cur.execute(s_)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def _rcv_later_ensure():
-    """Receive FIX: 'requisition pore asbe' mark - extra columns on receipt_req_fix (additive, run once)."""
-    def _ddl():
-        for s_ in ("ALTER TABLE receipt_req_fix ADD COLUMN IF NOT EXISTS later_bm TEXT DEFAULT ''",
-                   "ALTER TABLE receipt_req_fix ADD COLUMN IF NOT EXISTS later_by TEXT DEFAULT ''",
-                   "ALTER TABLE receipt_req_fix ADD COLUMN IF NOT EXISTS later_at TEXT DEFAULT ''"):
-            run(s_)
-    run_once_per_process("rcv_fix_later_cols_v1", _ddl)
+    """Receive FIX: 'requisition pore asbe' mark - extra columns on receipt_req_fix (additive, committed, run once)."""
+    run_once_per_process("rcv_fix_later_cols_v2", lambda: _ddl_commit([
+        "ALTER TABLE receipt_req_fix ADD COLUMN IF NOT EXISTS later_bm TEXT DEFAULT ''",
+        "ALTER TABLE receipt_req_fix ADD COLUMN IF NOT EXISTS later_by TEXT DEFAULT ''",
+        "ALTER TABLE receipt_req_fix ADD COLUMN IF NOT EXISTS later_at TEXT DEFAULT ''",
+    ]))
 
 
 def _bm_label(s_):
@@ -4106,14 +4118,30 @@ def _bm_label(s_):
 
 def rcv_mark_later(fid, bm, note=""):
     """Receipt line whose requisition will be raised later (for this budget month): status Later, kept out of the Open list."""
-    run("UPDATE receipt_req_fix SET status='Later', later_bm=%s, later_by=%s, later_at=%s, fixed_note=%s WHERE id=%s AND status='Open'",
-        (bm, st.session_state.get("user") or "", datetime.now().strftime("%Y-%m-%d %H:%M"), note or "", int(fid)))
+    _rcv_later_ensure()
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE receipt_req_fix SET status='Later', later_bm=%s, later_by=%s, later_at=%s, fixed_note=%s WHERE id=%s AND status='Open'",
+                        (bm, st.session_state.get("user") or "", datetime.now().strftime("%Y-%m-%d %H:%M"), note or "", int(fid)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     audit("RCV_FIX_LATER", f"Receipt #{fid} requisition pore asbe, budget month {bm} {note or ''}".strip())
     _bump_data_version()
 
 
 def rcv_reopen_later(fid):
-    run("UPDATE receipt_req_fix SET status='Open', later_bm='', later_by='', later_at='' WHERE id=%s AND status='Later'", (int(fid),))
+    _rcv_later_ensure()
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE receipt_req_fix SET status='Open', later_bm='', later_by='', later_at='' WHERE id=%s AND status='Later'", (int(fid),))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     audit("RCV_FIX_REOPEN", f"Receipt #{fid} 'requisition pore asbe' mark uthie Open-e ferano hoyeche")
     _bump_data_version()
 
@@ -41741,11 +41769,11 @@ def _bill_map_tx(tx_ids):
 
 
 def _sd_ensure():
-    def _ddl():
-        run("""CREATE TABLE IF NOT EXISTS req_delivery (req_id INTEGER PRIMARY KEY, delivery_status TEXT DEFAULT '', eta TEXT DEFAULT '',
-               arranged_by TEXT DEFAULT '', arranged_at TEXT DEFAULT '', bill_status TEXT DEFAULT '', bill_no TEXT DEFAULT '',
-               bill_by TEXT DEFAULT '', bill_at TEXT DEFAULT '')""")
-    run_once_per_process("req_delivery_v1", _ddl)
+    run_once_per_process("req_delivery_v2", lambda: _ddl_commit([
+        """CREATE TABLE IF NOT EXISTS req_delivery (req_id INTEGER PRIMARY KEY, delivery_status TEXT DEFAULT '', eta TEXT DEFAULT '',
+           arranged_by TEXT DEFAULT '', arranged_at TEXT DEFAULT '', bill_status TEXT DEFAULT '', bill_no TEXT DEFAULT '',
+           bill_by TEXT DEFAULT '', bill_at TEXT DEFAULT '')""",
+    ]))
 
 
 SD_DELIVERY = ["Not arranged", "Delivery arranged", "Delivery processing"]
@@ -41782,18 +41810,34 @@ def _sd_load(name, unit):
 
 
 def _sd_save_delivery(rid, status, eta, req_no, item):
-    run("""INSERT INTO req_delivery (req_id, delivery_status, eta, arranged_by, arranged_at) VALUES (%s,%s,%s,%s,%s)
-           ON CONFLICT (req_id) DO UPDATE SET delivery_status=EXCLUDED.delivery_status, eta=EXCLUDED.eta,
-           arranged_by=EXCLUDED.arranged_by, arranged_at=EXCLUDED.arranged_at""",
-        (int(rid), status, eta or "", st.session_state.get("user") or "", datetime.now().strftime("%Y-%m-%d %H:%M")))
+    _sd_ensure()
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""INSERT INTO req_delivery (req_id, delivery_status, eta, arranged_by, arranged_at) VALUES (%s,%s,%s,%s,%s)
+                           ON CONFLICT (req_id) DO UPDATE SET delivery_status=EXCLUDED.delivery_status, eta=EXCLUDED.eta,
+                           arranged_by=EXCLUDED.arranged_by, arranged_at=EXCLUDED.arranged_at""",
+                        (int(rid), status, eta or "", st.session_state.get("user") or "", datetime.now().strftime("%Y-%m-%d %H:%M")))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     audit("SD_DELIVERY", f"Req {req_no} / {item}: delivery = {status}, ETA {eta or '-'}")
 
 
 def _sd_save_bill(rid, status, bill_no, req_no, item):
-    run("""INSERT INTO req_delivery (req_id, bill_status, bill_no, bill_by, bill_at) VALUES (%s,%s,%s,%s,%s)
-           ON CONFLICT (req_id) DO UPDATE SET bill_status=EXCLUDED.bill_status, bill_no=EXCLUDED.bill_no,
-           bill_by=EXCLUDED.bill_by, bill_at=EXCLUDED.bill_at""",
-        (int(rid), status, bill_no or "", st.session_state.get("user") or "", datetime.now().strftime("%Y-%m-%d %H:%M")))
+    _sd_ensure()
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""INSERT INTO req_delivery (req_id, bill_status, bill_no, bill_by, bill_at) VALUES (%s,%s,%s,%s,%s)
+                           ON CONFLICT (req_id) DO UPDATE SET bill_status=EXCLUDED.bill_status, bill_no=EXCLUDED.bill_no,
+                           bill_by=EXCLUDED.bill_by, bill_at=EXCLUDED.bill_at""",
+                        (int(rid), status, bill_no or "", st.session_state.get("user") or "", datetime.now().strftime("%Y-%m-%d %H:%M")))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     audit("SD_BILL", f"Req {req_no} / {item}: bill = {status}, bill no {bill_no or '-'}")
 
 
