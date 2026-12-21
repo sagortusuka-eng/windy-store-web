@@ -44320,6 +44320,10 @@ def _am_monthly_req(fac, d1, d2, label):
         if d1 and (bd is None or not (d1 <= bd <= d2)):
             continue
         rows.append(dict(r))
+    _deps = sorted({_clean_dept(r.get("department")) or "(Department nei)" for r in rows})
+    _dsel = st.selectbox("🏷 Department (ekta department bachhun — tar item list dekhabe)", ["All departments"] + _deps, key="amm_dept")
+    if _dsel != "All departments":
+        rows = [r for r in rows if (_clean_dept(r.get("department")) or "(Department nei)") == _dsel]
     summ, _items, tot = _rqm_split([dict(r) for r in rows], None, None, "Shob")
     st.caption("Budget month onujayi (requisition tarikh noy) — December-e January budget-e requisition korle January-te dekhabe.")
     _am_strip([("📦", "Requested", _rq_n(tot["req"]), f"{tot['nreq']} requisition · {label}", "blue"),
@@ -44329,6 +44333,28 @@ def _am_monthly_req(fac, d1, d2, label):
     if summ:
         sdf = pd.DataFrame(summ, columns=["Budget category", "Requisitions", "Item lines", "Requested", "Audit approved", "Received", "Pending", "Received %"])
         st.dataframe(sdf, hide_index=True, use_container_width=True, column_config={"Received %": st.column_config.ProgressColumn("Received %", min_value=0, max_value=100, format="%.0f%%")})
+
+    # ---- status for the audit department + mail / export to the Sourcing department (same month & unit as above)
+    from urllib.parse import quote as _mq
+    _unit_txt = (fac or "All units") + ("" if _dsel == "All departments" else f" · {_dsel}")
+    _pend_rows = [r for r in rows if r["pending"] > 1e-9]
+    st.markdown("**📧 Sourcing department-ke mail / export**")
+    if summ:
+        _sdf = pd.DataFrame(summ, columns=["Budget category", "Requisitions", "Item lines", "Requested", "Audit approved", "Received", "Pending", "Received %"])
+        export_buttons(_sdf, "requisition_status_" + label.replace(" ", "_"), f"Requisition status - {_unit_txt} - {label}")
+    _to = st.text_input("Sourcing department-er email (kama diye ekadhik)", key="amm_to", placeholder="sourcing@company.com")
+    _subj = f"Requisition status - {_unit_txt} - {label}"
+    _lines = [_subj, "", f"Requisitions raised: {tot['nreq']} requisition ({tot['n']} item lines)",
+              f"Requested: {tot['req']:g} pcs | Audit approved: {tot['aud']:g} pcs",
+              f"Received: {tot['rec']:g} pcs ({tot['pct']:.0f}%)", f"Pending: {tot['pend']:g} pcs ({len(_pend_rows)} lines)", "", "Category-wise:"]
+    _lines += [f"- {c[0]}: requested {c[3]:g}, received {c[5]:g}, pending {c[6]:g}" for c in summ]
+    _lines += ["", "Pending lines (top 40):"] + [f"- {r['req_no']} | {r['item_name']} {r['size'] or ''} | pending {r['pending']:g}" for r in _pend_rows[:40]]
+    _lines += ["", "Please arrange PO / receiving for the pending items.", "", f"Regards, {st.session_state.get('user') or 'Audit Department'}"]
+    _body = "\n".join(_lines)
+    st.text_area("Mail-er lekha (copy kora jabe)", _body, height=220)
+    st.markdown(f"[📧 Mail app-এ খুলুন](mailto:{_mq(_to.strip())}?subject={_mq(_subj)}&body={_mq(_body)})  ·  "
+                "Mail-এর সাথে ওপরের Export ফাইলটি attach করে পাঠান।")
+
 
     # pending lines + the documents that support them
     pl = [r for r in rows if r["pending"] > 1e-9]
@@ -44346,7 +44372,7 @@ def _am_monthly_req(fac, d1, d2, label):
         out.append({"Unit": r["factory_name"], "Req No": r["req_no"], "Req Date": str(r["req_date"] or "")[:10],
                     "Budget Category": r.get("budget_category") or "", "Item": r["item_name"], "Size": r.get("size") or "",
                     "Requested": r["req_qty"], "Audit approved": r["aud_qty"], "Approved by · when": f"{a[1]} · {a[0]}" if a else "—",
-                    "Received": r["rec_qty"], "Pending": r["pending"], "PO date": str(r.get("po_date") or "")[:10],
+                    "Department": _clean_dept(r.get("department")) or "-", "Received": r["rec_qty"], "Pending": r["pending"], "PO date": str(r.get("po_date") or "")[:10],
                     "Receipts (challan · date · qty)": " | ".join(rcpt.get(int(r["id"]), [])) or "—", "Status": r["calc_status"]})
     pdf_ = pd.DataFrame(out)
     st.dataframe(pdf_, hide_index=True, use_container_width=True, height=min(90 + 35 * len(pdf_), 520))
