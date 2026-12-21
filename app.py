@@ -6837,6 +6837,8 @@ def erp_product_received_view():
         out.insert(8, "amount", (out["qty"] * out["purchase_rate"]).round(2))
         out.columns = ["ID", "Date", "Item Name", "Serial No", "SL No", "ERP Code", "Qty", "Purchase Rate (৳)", "Amount (৳)",
                        "Factory", "Supplier", "Challan No", "ERP Status", "Officer", "ERP Product Name", "ERP SL / ID", "Remarks"]
+        _bm_tx = _bill_map_tx(out["ID"].tolist())
+        out["Bill status"] = [_bm_tx.get(int(i), "—") for i in out["ID"]]
         st.dataframe(out, hide_index=True, use_container_width=True, height=380)
         export_buttons(out, "product_received")
     if _tab == 1:
@@ -11310,7 +11312,7 @@ def rp_req_monthly(P):
     """Reports tab: Monthly Requisition Status - category-wise Requested / Approved / Received / Pending (per unit)."""
     sel = ("SELECT id, factory_name, req_no, department, req_date, item_name, req_qty, audit_approved_qty AS aud_qty, "
            "actual_received_qty AS rec_qty, po_date, COALESCE(prod_id,'') AS prod_id, COALESCE(size,'') AS size, "
-           "COALESCE(budget_category,'') AS budget_category, COALESCE(budget_month,'') AS bm FROM requisition_tracking WHERE factory_name = ANY(%s) ORDER BY id")
+           "COALESCE(budget_category,'') AS budget_category, COALESCE(budget_month,'') AS bm, COALESCE(sourcing_manager,'') AS sourcing_manager FROM requisition_tracking WHERE factory_name = ANY(%s) ORDER BY id")
     try:
         raw = q_c(sel, (list(P["units"]),))
     except psycopg2.errors.UndefinedColumn:
@@ -11324,6 +11326,9 @@ def rp_req_monthly(P):
         rows = [r for r in rows if (_req_bm_date(r.get("bm"), r["req_date"]) or date.min) >= d1
                 and (_req_bm_date(r.get("bm"), r["req_date"]) or date.max) <= d2]
     rq_d1, rq_d2 = (None, None) if bm_mode else (d1, d2)
+    _sm = str(P.get("sourcing") or "").strip().lower()
+    if _sm:                                   # Sourcing Manager filter (name, partial match)
+        rows = [r for r in rows if _sm in str(r.get("sourcing_manager") or "").lower()]
 
     def build(u):
         summ, items, tot = _rqm_split([r for r in rows if r["factory_name"] == u], rq_d1, rq_d2, stf)
@@ -21196,6 +21201,32 @@ def _ri_receive_fix():
         pick = st.selectbox("Kon receive-er requisition set korben?", list(by_id), key="rcvfix_pick",
                             format_func=lambda i: f"#{i} · {by_id[i]['item_name']} [{by_id[i]['size'] or '-'}] · {float(by_id[i]['remaining_qty']):g} qty · Challan {by_id[i]['challan_no'] or '-'}")
         f = by_id[pick]
+        with st.expander("📌 Requisition ekhono nei? Ei receipt-ke 'requisition pore asbe' hisebe mark korun (budget month bachun)", expanded=True):
+            _cur = pd.Timestamp(local_now().date()).to_period("M")
+            _bms = [(_cur + k).strftime("%Y-%m") for k in range(0, 6)]
+            lbm = st.selectbox("Requisition kon budget month-er hobe", _bms, format_func=_bm_label, key=f"rcvlater_bm_{pick}")
+            lnote = st.text_input("Note (optional) — jemon: requisition Jan-e hobe", key=f"rcvlater_note_{pick}")
+            if st.button("📌 Mark korun — requisition pore asbe", key=f"rcvlater_go_{pick}") and guard():
+                rcv_mark_later(pick, lbm, lnote)
+                done(f"📌 {f['item_name']} — requisition {_bm_label(lbm)} budget-e pore asbe, mark hoyeche.")
+        with st.expander("🧾 Challan number dhore ekshathe sob line 'requisition pore asbe' hisebe mark korun", expanded=False):
+            _chq = st.text_input("Challan number likhun", key="rcvlater_chq").strip()
+            _exact = [r for r in rows if _chq and str(r["challan_no"] or "").strip().lower() == _chq.lower()]
+            _cm = _exact or [r for r in rows if _chq and _chq.lower() in str(r["challan_no"] or "").lower()]
+            if _chq and not _cm:
+                st.info("Ei challan-e kono Open receipt nei (already mark ba requisition set hoye gele ekhane ashbe na).")
+            if _cm:
+                st.dataframe(pd.DataFrame([{"ID": r["id"], "Challan": r["challan_no"], "Item": r["item_name"], "Size": r["size"],
+                                            "Qty": float(r["remaining_qty"] or 0), "Supplier": r["supplier_name"]} for r in _cm]),
+                             hide_index=True, use_container_width=True)
+                _cur2 = pd.Timestamp(local_now().date()).to_period("M")
+                _cbm = st.selectbox("Requisition kon budget month-er hobe", [(_cur2 + k).strftime("%Y-%m") for k in range(0, 6)],
+                                    format_func=_bm_label, key="rcvlater_chq_bm")
+                _cnote = st.text_input("Note (optional)", key="rcvlater_chq_note")
+                if st.button(f"📌 Ei challan-er {len(_cm)} line mark korun", key="rcvlater_chq_go") and guard():
+                    for _r in _cm:
+                        rcv_mark_later(int(_r["id"]), _cbm, _cnote)
+                    done(f"📌 Challan {_chq}: {len(_cm)} line requisition {_bm_label(_cbm)} budget-e pore asbe, mark hoyeche.")
         openl = _req_open_lines(fac, int(f["sl_no"]), fresh=True)
         if not openl:
             st.info("Ei item-er kono open requisition ekhono nei. Requisition tab-e requisition import korun, tarpor ekhane asun - requisition list-e dekha jabe.")
@@ -21210,14 +21241,6 @@ def _ri_receive_fix():
                 got = rcv_fix_apply(pick, o["id"], take, note)
                 if got:
                     done(f"✅ {f['item_name']}: {got:g} qty Req {o['req_no']} (Budget {o['bm']})-e set hoyeche - tracking update.")
-        with st.expander("📌 Ei receipt-er requisition pore asbe? Budget month bachun ar mark korun (Receive FIX list theke sorbe)"):
-            _cur = pd.Timestamp(local_now().date()).to_period("M")
-            _bms = [(_cur + k).strftime("%Y-%m") for k in range(0, 6)]
-            lbm = st.selectbox("Requisition kon budget month-er hobe", _bms, format_func=_bm_label, key=f"rcvlater_bm_{pick}")
-            lnote = st.text_input("Note (optional) — jemon: requisition Jan-e hobe", key=f"rcvlater_note_{pick}")
-            if st.button("📌 Mark korun — requisition pore asbe", key=f"rcvlater_go_{pick}") and guard():
-                rcv_mark_later(pick, lbm, lnote)
-                done(f"📌 {f['item_name']} — requisition {_bm_label(lbm)} budget-e pore asbe, mark hoyeche.")
         # ---- manual pick: the requisition was typed with another item name, so the automatic name match finds nothing ----
         with st.expander("🔓 Requisition-e item-er naam alada? Je kono requisition-er line nijei bachun (name match lagbe na)", expanded=not openl):
             st.caption(f"Receipt: **{f['item_name']}** [{f['size'] or '-'}] · baki {float(f['remaining_qty']):g} qty. "
@@ -26861,6 +26884,10 @@ def _tab_reports_body():
             chosen = c.multiselect("Transaction Type", names, default=[RP_NAMES[t] for t in R["tt_def"]], key=f"rp_tt_{R['key']}")
             P["ttypes"] = [t for t in R["tt"] if RP_NAMES[t] in chosen] or list(R["tt_def"])
             lines.append(("Transaction Type", ", ".join(RP_NAMES[t] for t in P["ttypes"])))
+        elif f == "sourcing":
+            P["sourcing"] = c.text_input("Sourcing Manager (nam, khali = shob)", key=f"rp_sm_{R['key']}")
+            if P["sourcing"]:
+                lines.append(("Sourcing Manager", P["sourcing"]))
         elif f == "basis":
             P["basis"] = c.selectbox("Month basis (kon mash dhore)", ["Budget month", "Requisition date"], key=f"rp_basis_{R['key']}")
             lines.append(("Month basis", P["basis"]))
@@ -26870,7 +26897,7 @@ def _tab_reports_body():
             if P["status"] not in ("All", "All items"):
                 lines.append(("Status", P["status"]))
     period = (f"{d1:%d-%b-%Y} to {d2:%d-%b-%Y}" if d1 else "All dates") if R["dates"] else f"As on {today:%d-%b-%Y} (current balance)"
-    sig = repr((R["key"], units, d1, d2, P["item"], P["sup_raw"], P["pcat"], P["bcat"], P["ttypes"], P["status"], P["section"], P["group"], P["itemwise"], P["dept"], P["subcon"], P.get("basis")))
+    sig = repr((R["key"], units, d1, d2, P["item"], P["sup_raw"], P["pcat"], P["bcat"], P["ttypes"], P["status"], P["section"], P["group"], P["itemwise"], P["dept"], P["subcon"], P.get("basis"), P.get("sourcing")))
     if st.button("▶ Generate Report", type="primary", key="rp_gen"):
         with st.spinner("Preparing report..."):
             try:
@@ -41665,6 +41692,207 @@ def _pur_budget_view(unit, full=True):
 
 
 
+# ---------------------------------------------------------------- Sourcing Desk (Purchase Management): delivery + bill status per requisition line
+def _bill_label(rec, pend, has_po, bs):
+    """Automatic bill status of a requisition line. Hold 'No PO' and partial receipt are decided from data; the store sets the rest."""
+    bs = str(bs or "")
+    if rec <= 1e-9:
+        return "⏳ Receive baki"
+    if not has_po:
+        return "🔴 Hold — No PO"
+    if bs in ("Bill sending done", "Sent to Head Office"):
+        return "✅ Bill sending done"
+    if pend > 1e-9:
+        return "🟡 Partial received — bill processing nai"
+    if bs in ("Audit processing", "Bill submitted - Audit processing"):
+        return "🔵 Audit processing"
+    if bs == "Hold in Store":
+        return "🟠 Hold in Store"
+    return "🟢 Full received — store theke 'Audit processing' select korun"
+
+
+_BILL_SQL = """SELECT r.id, r.factory_name, r.req_no, r.req_date, r.item_name, COALESCE(r.size,'') AS size, r.req_qty,
+               COALESCE(r.audit_approved_qty,0) AS aud_qty, COALESCE(r.actual_received_qty,0) AS rec_qty, r.po_date,
+               COALESCE(r.sourcing_manager,'') AS sourcing_manager, COALESCE(d.bill_status,'') AS bill_status,
+               COALESCE(d.bill_no,'') AS bill_no,
+               EXISTS(SELECT 1 FROM pur_po_line pl JOIN pur_po pp ON pp.id=pl.po_id WHERE pl.req_item_id=r.id AND pp.status<>'Cancelled') AS has_po
+               FROM requisition_tracking r LEFT JOIN req_delivery d ON d.req_id=r.id"""
+
+
+def _bill_map_tx(tx_ids):
+    """Receiving History: transaction id -> automatic bill status of the requisition line it was linked to."""
+    ids = [int(x) for x in tx_ids if str(x).strip().lstrip("-").isdigit()]
+    if not ids:
+        return {}
+    _sd_ensure()
+    links = q_c("SELECT k.tx_id, k.req_id FROM req_receipt_links k WHERE k.tx_id = ANY(%s)", (ids,))
+    rq_ids = list({int(x["req_id"]) for x in links})
+    if not rq_ids:
+        return {}
+    rq = {int(r["id"]): r for r in q_c(_BILL_SQL + " WHERE r.id = ANY(%s)", (rq_ids,))}
+    out = {}
+    for x in links:
+        r = rq.get(int(x["req_id"]))
+        if not r:
+            continue
+        c = req_calc(dict(r))
+        out.setdefault(int(x["tx_id"]), _bill_label(c["rec_qty"], c["pending"], bool(r["po_date"]) or bool(r["has_po"]), r["bill_status"]))
+    return out
+
+
+def _sd_ensure():
+    def _ddl():
+        run("""CREATE TABLE IF NOT EXISTS req_delivery (req_id INTEGER PRIMARY KEY, delivery_status TEXT DEFAULT '', eta TEXT DEFAULT '',
+               arranged_by TEXT DEFAULT '', arranged_at TEXT DEFAULT '', bill_status TEXT DEFAULT '', bill_no TEXT DEFAULT '',
+               bill_by TEXT DEFAULT '', bill_at TEXT DEFAULT '')""")
+    run_once_per_process("req_delivery_v1", _ddl)
+
+
+SD_DELIVERY = ["Not arranged", "Delivery arranged", "Delivery processing"]
+SD_BILL = ["Bill pending", "Audit processing", "Bill sending done", "Hold in Store"]
+
+
+def _sd_load(name, unit):
+    fsql, fp = ("", []) if not unit or unit == "All units" else (" AND r.factory_name=%s", [unit])
+    rows = q_c(f"""SELECT r.id, r.factory_name, r.req_no, r.req_date, r.item_name, COALESCE(r.size,'') AS size, r.req_qty,
+                   COALESCE(r.audit_approved_qty,0) AS aud_qty, COALESCE(r.actual_received_qty,0) AS rec_qty, r.po_date,
+                   COALESCE(r.sourcing_manager,'') AS sourcing_manager, COALESCE(d.delivery_status,'') AS delivery_status,
+                   COALESCE(d.eta,'') AS eta, COALESCE(d.bill_status,'') AS bill_status, COALESCE(d.bill_no,'') AS bill_no,
+                   EXISTS(SELECT 1 FROM pur_po_line pl JOIN pur_po pp ON pp.id=pl.po_id WHERE pl.req_item_id=r.id AND pp.status<>'Cancelled') AS has_po
+                   FROM requisition_tracking r LEFT JOIN req_delivery d ON d.req_id=r.id
+                   WHERE r.sourcing_manager ILIKE %s{fsql} ORDER BY r.factory_name, r.req_no, r.id""", tuple([f"%{name.strip()}%"] + fp))
+    out = []
+    for r in rows:
+        c = req_calc(dict(r))
+        rec, pend = c["rec_qty"], c["pending"]
+        if rec > 0 and pend <= 1e-9:
+            dl = "✅ Delivery complete (factory received)"
+        elif rec > 0:
+            dl = "🟡 Partially received at factory"
+        elif r["delivery_status"] == "Delivery processing":
+            dl = "🚚 Delivery processing"
+        elif r["delivery_status"] == "Delivery arranged":
+            dl = f"🚚 Delivery arranged{' · ETA ' + r['eta'] if r['eta'] else ''}"
+        else:
+            dl = "⏳ Not arranged"
+        out.append({**c, "id": int(r["id"]), "Delivery": dl, "delivery_status": r["delivery_status"], "eta": r["eta"],
+                    "bill_status": r["bill_status"] or "Bill pending", "bill_no": r["bill_no"],
+                    "bill_label": _bill_label(rec, pend, bool(r["po_date"]) or bool(r["has_po"]), r["bill_status"]), })
+    return out
+
+
+def _sd_save_delivery(rid, status, eta, req_no, item):
+    run("""INSERT INTO req_delivery (req_id, delivery_status, eta, arranged_by, arranged_at) VALUES (%s,%s,%s,%s,%s)
+           ON CONFLICT (req_id) DO UPDATE SET delivery_status=EXCLUDED.delivery_status, eta=EXCLUDED.eta,
+           arranged_by=EXCLUDED.arranged_by, arranged_at=EXCLUDED.arranged_at""",
+        (int(rid), status, eta or "", st.session_state.get("user") or "", datetime.now().strftime("%Y-%m-%d %H:%M")))
+    audit("SD_DELIVERY", f"Req {req_no} / {item}: delivery = {status}, ETA {eta or '-'}")
+
+
+def _sd_save_bill(rid, status, bill_no, req_no, item):
+    run("""INSERT INTO req_delivery (req_id, bill_status, bill_no, bill_by, bill_at) VALUES (%s,%s,%s,%s,%s)
+           ON CONFLICT (req_id) DO UPDATE SET bill_status=EXCLUDED.bill_status, bill_no=EXCLUDED.bill_no,
+           bill_by=EXCLUDED.bill_by, bill_at=EXCLUDED.bill_at""",
+        (int(rid), status, bill_no or "", st.session_state.get("user") or "", datetime.now().strftime("%Y-%m-%d %H:%M")))
+    audit("SD_BILL", f"Req {req_no} / {item}: bill = {status}, bill no {bill_no or '-'}")
+
+
+def _pur_sourcing_desk(unit):
+    """Sourcing Manager's own desk: his / her requisition lines, factory-wise totals, delivery and bill status."""
+    _sd_ensure()
+    st.markdown("#### 🧑‍💼 Sourcing Desk · নিজের নামে handover করা requisition: কত পাঠানো, কত received, কত pending, delivery ও bill অবস্থা")
+    name = st.text_input("🔎 Sourcing Manager-er nam (search)", value=st.session_state.get("user") or "", key="sd_name")
+    if not str(name or "").strip():
+        st.info("Sourcing Manager-er nam likhun.")
+        return
+    lines = _sd_load(name, unit)
+    if not lines:
+        st.info(f"'{name}' er nam-e kono requisition handover kora nei (Requisition tab-e 'Sourcing Manager' e nam thakle ekhane dekhabe).")
+        return
+    req_n = len({(x["factory_name"], str(x["req_no"]).strip()) for x in lines})
+    req_t = sum(x["req_qty"] for x in lines)
+    rec_t = sum(x["rec_qty"] for x in lines)
+    pen_t = sum(x["pending"] for x in lines)
+    bill_hold = sum(1 for x in lines if x["bill_label"].startswith(("🔴", "🟠")))
+    bill_pend = sum(1 for x in lines if x["bill_status"] == "Bill pending" and x["rec_qty"] > 0)
+    st.markdown(_px_kpis([("Requisition", f"{req_n}", "requisition (handover)", "#13367F"),
+                          ("Requested", _rq_n(req_t), "pcs", "#0F766E"),
+                          ("Received", _rq_n(rec_t), "factory-te ese gese", "#059669"),
+                          ("Pending", _rq_n(pen_t), "ekhono ase nai", "#DC2626"),
+                          ("Bill hold (store)", f"{bill_hold}", f"bill pending {bill_pend}", "#D99A06")]), unsafe_allow_html=True)
+    sdf = pd.DataFrame(lines)
+    fac_tab = sdf.groupby("factory_name", as_index=False).agg(
+        Requisitions=("req_no", "nunique"), Items=("item_name", "count"), Requested=("req_qty", "sum"),
+        Received=("rec_qty", "sum"), Pending=("pending", "sum")).rename(columns={"factory_name": "Unit"})
+    st.markdown("**🏭 Factory-wise**")
+    st.dataframe(fac_tab, hide_index=True, use_container_width=True)
+    st.markdown("**📋 Requisition line-wise**")
+    show = pd.DataFrame([{"Unit": x["factory_name"], "Req No": x["req_no"], "Req Date": str(x["req_date"] or "")[:10], "Item": x["item_name"],
+                          "Size": x["size"], "Requested": x["req_qty"], "Approved": x["aud_qty"], "Received": x["rec_qty"], "Pending": x["pending"],
+                          "Delivery": x["Delivery"], "Bill": x["bill_label"], "Bill no": x["bill_no"]} for x in lines])
+    st.dataframe(show, hide_index=True, use_container_width=True, height=min(90 + 35 * len(show), 480))
+    export_buttons(show, "sourcing_desk_" + re.sub(r"\W+", "_", name), f"Sourcing Desk - {name}")
+    if not can_set_audit_qty():
+        st.caption("Ei role-e delivery / bill status update korte parben na.")
+        return
+    labels = {x["id"]: f"{x['req_no']} · {x['item_name']} [{x['size'] or '-'}] · pending {x['pending']:g} · {x['factory_name']}" for x in lines}
+    st.markdown("**🚚 Delivery arrange / bill status**")
+    c1, c2 = st.columns(2)
+    with c1.form("sd_delivery_form"):
+        rid = st.selectbox("Requisition line", list(labels), format_func=lambda i: labels[i], key="sd_rid_d")
+        dstat = st.selectbox("Delivery status", SD_DELIVERY, key="sd_dstat")
+        eta = st.text_input("ETA / delivery tarikh (jemon 25-Dec-2026)", key="sd_eta")
+        if st.form_submit_button("💾 Delivery save", type="primary"):
+            x = next(z for z in lines if z["id"] == rid)
+            _sd_save_delivery(rid, dstat, eta, x["req_no"], x["item_name"])
+            done("✅ Delivery status save hoyeche.")
+    with c2.form("sd_bill_form"):
+        rid2 = st.selectbox("Requisition line (bill)", list(labels), format_func=lambda i: labels[i], key="sd_rid_b")
+        bstat = st.selectbox("Bill status", SD_BILL, key="sd_bstat")
+        bno = st.text_input("Bill no. (optional)", key="sd_bno")
+        if st.form_submit_button("💾 Bill status save"):
+            x = next(z for z in lines if z["id"] == rid2)
+            _sd_save_bill(rid2, bstat, bno, x["req_no"], x["item_name"])
+            done("✅ Bill status save hoyeche.")
+
+
+def _pur_bill_status(unit):
+    """Purchase Management → 🧾 Bill Status: every received / pending line with its automatic bill status; store sets the manual steps."""
+    _sd_ensure()
+    fsql, fp = ("", []) if not unit or unit == "All units" else (" WHERE r.factory_name=%s", [unit])
+    rows = [dict(r) for r in q_c(_BILL_SQL + fsql + " ORDER BY r.id DESC LIMIT 4000", tuple(fp))]
+    data = []
+    for r in rows:
+        c = req_calc(dict(r))
+        if c["rec_qty"] <= 0 and c["pending"] <= 1e-9:
+            continue
+        data.append({"id": int(r["id"]), "Unit": r["factory_name"], "Req No": r["req_no"], "Item": r["item_name"], "Size": r["size"],
+                     "Received": c["rec_qty"], "Pending": c["pending"], "PO": "✅" if (r["po_date"] or r["has_po"]) else "❌ nei",
+                     "Sourcing Manager": r["sourcing_manager"], "Bill status": _bill_label(c["rec_qty"], c["pending"], bool(r["po_date"]) or bool(r["has_po"]), r["bill_status"]),
+                     "Bill no": r["bill_no"], "_req": r["req_no"], "_item": r["item_name"]})
+    if not data:
+        st.info("Ekhono kono received / pending requisition line nei.")
+        return
+    bdf = pd.DataFrame(data)
+    cnt = bdf.groupby("Bill status", as_index=False).agg(Lines=("id", "count"), Received=("Received", "sum"))
+    st.markdown("**📊 Bill status summary**")
+    st.dataframe(cnt, hide_index=True, use_container_width=True)
+    st.markdown("**📋 Line-wise bill status**")
+    st.dataframe(bdf.drop(columns=["id", "_req", "_item"]), hide_index=True, use_container_width=True, height=min(90 + 35 * len(bdf), 480))
+    export_buttons(bdf.drop(columns=["id", "_req", "_item"]), "bill_status", "Bill status")
+    if not can_set_audit_qty():
+        return
+    labels = {x["id"]: f"{x['_req']} · {x['_item']} · {x['Unit']} · {x['Bill status']}" for x in data}
+    with st.form("pur_bill_form"):
+        rid = st.selectbox("Line bachun", list(labels), format_func=lambda i: labels[i], key="pbs_rid")
+        bstat = st.selectbox("Store theke status", SD_BILL, key="pbs_stat")
+        bno = st.text_input("Bill no. (optional)", key="pbs_no")
+        if st.form_submit_button("💾 Bill status save", type="primary"):
+            x = next(z for z in data if z["id"] == rid)
+            _sd_save_bill(rid, bstat, bno, x["_req"], x["_item"])
+            done("✅ Bill status save hoyeche.")
+
+
 def _pur_audit_trail(unit):
     """Read-only: month x Budget category -> requisition taka / received taka -> each requisition item and its challans."""
     st.markdown("#### 🔁 Requisition Vs Budget · কোন budget-এর against-এ কোন requisition, কোন item, কত receive")
@@ -42928,10 +43156,14 @@ def tab_purchase():
         labels = ["📊 Dashboard", "📥 Requisition Inbox", "🔎 Purchase Tracking", "🧾 Purchase Orders", "🏢 Suppliers", "⚖ Quotations", "✅ Approvals", "📦 Material Receiving"]
         if role == "Store Manager" or _pur_can("flow"):
             labels.append("⚙ Settings")
-        labels += ["💰 Budget Status", "🧭 Manager Desk", "🏆 Budget Control (Premium)", "📅 Budget-Wise Analysis", "🔁 Value Match & Rate Fix", "🔁 Requisition Vs Budget"]
+        labels += ["🧑‍💼 Sourcing Desk", "🧾 Bill Status", "💰 Budget Status", "🧭 Manager Desk", "🏆 Budget Control (Premium)", "📅 Budget-Wise Analysis", "🔁 Value Match & Rate Fix", "🔁 Requisition Vs Budget"]
         sec = lazy_tab_select(labels, "lz_pur")
         if labels[sec] == "🔁 Requisition Vs Budget":
             _pur_audit_trail(unit)
+        elif labels[sec] == "🧑‍💼 Sourcing Desk":
+            _pur_sourcing_desk(unit)
+        elif labels[sec] == "🧾 Bill Status":
+            _pur_bill_status(unit)
         elif labels[sec] == "🏆 Budget Control (Premium)":
             _pur_budget_control(unit)
         elif labels[sec] == "📅 Budget-Wise Analysis":
@@ -48601,7 +48833,7 @@ def rp_req_monthly_bm(P):
 
 RP_REGISTRY.append(dict(key="reqmonth", label="Monthly Requisition Status (Category-wise: Requested / Received / Pending)",
                         title="MONTHLY REQUISITION STATUS - CATEGORY-WISE", type="Requisition Report (Monthly, category-wise)",
-                        dates=True, flt=("item", "status", "basis"), orient="L", fn=rp_req_monthly,
+                        dates=True, flt=("item", "status", "basis", "sourcing"), orient="L", fn=rp_req_monthly,
                         status=["Shob", "Pending (balance > 0)", "Fully Received"]))
 RP_REGISTRY.append(dict(key="chemsaving", label="Chemical Saving Report (Consumption vs Physical)", title="CHEMICAL SAVING REPORT - CONSUMPTION vs PHYSICAL STOCK",
                         type="Chemical Cost Saving Report (Consumption vs Physical)", dates=True, flt=(), orient="L", fn=_cso_rp_chem_saving, sign=CSO_SIGN))
