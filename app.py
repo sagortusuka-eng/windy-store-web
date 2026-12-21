@@ -11246,7 +11246,7 @@ def rp_req_monthly(P):
         raw = q_c(sel, (list(P["units"]),))
     rows = [req_calc({**dict(x), "department": _clean_dept(x["department"])}) for x in raw]
     stf, d1, d2 = P.get("status") or "Shob", P["d1"], P["d2"]
-    bm_mode = bool(P.get("_bm"))          # budget-month basis: a requisition is counted under the month whose budget it uses
+    bm_mode = bool(P.get("_bm")) or P.get("basis", "Budget month") == "Budget month"   # budget-month basis: a requisition is counted under the month whose budget it uses
     if bm_mode and d1 and d2:
         rows = [r for r in rows if (_req_bm_date(r.get("bm"), r["req_date"]) or date.min) >= d1
                 and (_req_bm_date(r.get("bm"), r["req_date"]) or date.max) <= d2]
@@ -26779,13 +26779,16 @@ def _tab_reports_body():
             chosen = c.multiselect("Transaction Type", names, default=[RP_NAMES[t] for t in R["tt_def"]], key=f"rp_tt_{R['key']}")
             P["ttypes"] = [t for t in R["tt"] if RP_NAMES[t] in chosen] or list(R["tt_def"])
             lines.append(("Transaction Type", ", ".join(RP_NAMES[t] for t in P["ttypes"])))
+        elif f == "basis":
+            P["basis"] = c.selectbox("Month basis (kon mash dhore)", ["Budget month", "Requisition date"], key=f"rp_basis_{R['key']}")
+            lines.append(("Month basis", P["basis"]))
         elif f == "status":
             so = _rp_status_opts(R, units)
             P["status"] = c.selectbox("Status", so, key=f"rp_st_{R['key']}")
             if P["status"] not in ("All", "All items"):
                 lines.append(("Status", P["status"]))
     period = (f"{d1:%d-%b-%Y} to {d2:%d-%b-%Y}" if d1 else "All dates") if R["dates"] else f"As on {today:%d-%b-%Y} (current balance)"
-    sig = repr((R["key"], units, d1, d2, P["item"], P["sup_raw"], P["pcat"], P["bcat"], P["ttypes"], P["status"], P["section"], P["group"], P["itemwise"], P["dept"], P["subcon"]))
+    sig = repr((R["key"], units, d1, d2, P["item"], P["sup_raw"], P["pcat"], P["bcat"], P["ttypes"], P["status"], P["section"], P["group"], P["itemwise"], P["dept"], P["subcon"], P.get("basis")))
     if st.button("▶ Generate Report", type="primary", key="rp_gen"):
         with st.spinner("Preparing report..."):
             try:
@@ -48476,13 +48479,9 @@ def rp_req_monthly_bm(P):
     return rp_req_monthly({**P, "_bm": True})
 
 
-RP_REGISTRY.append(dict(key="reqmonth_bm", label="Monthly Requisition Pending Status (Budget-month wise: Requested / Received / Pending)",
-                        title="MONTHLY REQUISITION PENDING STATUS - BUDGET MONTH", type="Requisition Report (Budget month, category-wise)",
-                        dates=True, flt=("item", "status"), orient="L", fn=rp_req_monthly_bm,
-                        status=["Shob", "Pending (balance > 0)", "Fully Received"]))
 RP_REGISTRY.append(dict(key="reqmonth", label="Monthly Requisition Status (Category-wise: Requested / Received / Pending)",
                         title="MONTHLY REQUISITION STATUS - CATEGORY-WISE", type="Requisition Report (Monthly, category-wise)",
-                        dates=True, flt=("item", "status"), orient="L", fn=rp_req_monthly,
+                        dates=True, flt=("item", "status", "basis"), orient="L", fn=rp_req_monthly,
                         status=["Shob", "Pending (balance > 0)", "Fully Received"]))
 RP_REGISTRY.append(dict(key="chemsaving", label="Chemical Saving Report (Consumption vs Physical)", title="CHEMICAL SAVING REPORT - CONSUMPTION vs PHYSICAL STOCK",
                         type="Chemical Cost Saving Report (Consumption vs Physical)", dates=True, flt=(), orient="L", fn=_cso_rp_chem_saving, sign=CSO_SIGN))
