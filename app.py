@@ -20810,6 +20810,11 @@ def _rr_line_req_ui(fac, gen, ln, qty):
     if openl or sugg:
         ropts[SPLIT] = "split"
     ropts[NONE] = "none"
+    _pref = st.session_state.get("rr_req_pref", {}).pop(sl, None)     # line added from a Requisition No. search -> pre-select that requisition
+    if _pref is not None:
+        _lab = next((k_ for k_, v_ in ropts.items() if v_ == _pref), None)
+        if _lab:
+            st.session_state[kr] = _lab
     if st.session_state.get(kr) not in ropts:
         st.session_state[kr] = AUTO
     c1, c2 = st.columns([1.4, 2.6])
@@ -21009,6 +21014,85 @@ def _ri_receive_fix():
                                                         "fixed_by": "By", "fixed_at": "At", "fixed_note": "Note"}), hide_index=True, use_container_width=True)
 
 
+def _rr_req_pending(fac, rq_no):
+    """Requisition No. -> its lines that still wait for quantity (pending = approved/requested - received), each matched to the inventory item."""
+    rows = q_c("""SELECT id, req_no, COALESCE(budget_month,'') AS bm, req_date, req_qty,
+                         COALESCE(audit_approved_qty,0) AS aud, COALESCE(actual_received_qty,0) AS rec,
+                         COALESCE(prod_id,'') AS prod_id, COALESCE(item_name,'') AS item_name, COALESCE(size,'') AS size
+                  FROM requisition_tracking WHERE factory_name=%s AND TRIM(req_no)=%s ORDER BY id""", (fac, str(rq_no).strip()))
+    if not rows:
+        return []
+    inv_rows = [dict(x) for x in q_c(f"SELECT {INV_COLS} FROM inventory WHERE factory_name=%s", (fac,))]
+    out = []
+    for r in rows:
+        r = dict(r)
+        pend = (float(r["aud"] or 0) if float(r["aud"] or 0) > 0 else float(r["req_qty"] or 0)) - float(r["rec"] or 0)
+        if pend <= 1e-9:
+            continue
+        match = next((iv for iv in inv_rows if r["prod_id"] and str(iv["prod_id"]) == r["prod_id"]), None)
+        if match is None:
+            match = next((iv for iv in inv_rows if _req_line_matches(iv, r)), None)
+        bd = _req_bm_date(r["bm"], r["req_date"])
+        out.append({"id": int(r["id"]), "req_no": r["req_no"], "name": r["item_name"], "size": r["size"], "bm": bd.strftime("%b-%Y") if bd else "-",
+                    "req": float(r["req_qty"] or 0), "rec": float(r["rec"] or 0), "pend": pend,
+                    "sl": int(match["sl_no"]) if match else None, "inv_name": match["item_name"] if match else ""})
+    return out
+
+
+def _rr_req_add(fac, rq_no, gen):
+    """Button: every pending line of this requisition goes into the challan list (qty = pending, editable there), linked to that requisition."""
+    cur = st.session_state.get("rr_lines", [])
+    added, skipped = 0, []
+    for p in _rr_req_pending(fac, rq_no):
+        if p["sl"] is None:
+            skipped.append(f"{p['name']} {p['size']} (inventory-te match nei)")
+            continue
+        if any(int(x["sl"]) == p["sl"] for x in cur):
+            skipped.append(f"{p['name']} (agei-i challan-e ache)")
+            continue
+        if len(cur) >= RR_MAX_LINES:
+            skipped.append(f"{p['name']} (challan-e {RR_MAX_LINES}-er beshi item hoy na)")
+            continue
+        r0 = q(f"SELECT {INV_COLS} FROM inventory WHERE sl_no=%s AND factory_name=%s", (p["sl"], fac))
+        if not r0:
+            continue
+        iv = dict(r0[0])
+        _u = _unit_of(fac, p["sl"])
+        cur.append({"sl": p["sl"], "pid": iv["prod_id"], "name": iv["item_name"], "size": iv["size"],
+                    "stock": float(iv["stock"]), "price": float(iv["price"] or 0), "unit": _u})
+        st.session_state[f"rr_u_{gen}_{p['sl']}"] = _u
+        st.session_state[f"rr_q_{gen}_{p['sl']}"] = float(p["pend"])
+        st.session_state[f"rr_r_{gen}_{p['sl']}"] = float(iv["price"] or 0)
+        st.session_state.setdefault("rr_req_pref", {})[p["sl"]] = p["id"]
+        added += 1
+    st.session_state["rr_lines"] = cur
+    txt = f"Requisition {rq_no}: {added} ti item challan-e add hoyeche. Received qty edit kore thik korun, ja receive hoyni tar line remove korun."
+    if skipped:
+        txt += " Baad: " + "; ".join(skipped)
+    st.session_state["rr_msg"] = ("ok" if added else "error", txt if added or skipped else f"Requisition {rq_no}-e pending item nei.")
+
+
+def _rr_req_panel(fac, gen):
+    """Requisition No. diye pending item khunje challan-e ekbare aana (Store officer shudhu received qty dibe)."""
+    with st.expander("📑 Requisition No. diye item aanun (requisition-er pending item-gulo ekbare)", expanded=False):
+        rc1, rc2 = st.columns([3, 1.2])
+        rq_no = rc1.text_input("Requisition No. (SR No.)", key=f"rr_reqno_{gen}", placeholder="e.g. 1745").strip()
+        if not rq_no:
+            st.caption("Requisition number likhle oi requisition-er pending item gulo ekhane dekhabe.")
+            return
+        pend = _rr_req_pending(fac, rq_no)
+        if not pend:
+            st.warning(f"Requisition {rq_no}-e pending item nei (sob received hoye gechhe ba requisition number thik nai).")
+            return
+        st.dataframe(pd.DataFrame([{"Item": p["name"], "Size": p["size"], "Requisition qty": p["req"], "Already received": p["rec"],
+                                    "Pending": p["pend"], "Budget month": p["bm"],
+                                    "Inventory": p["inv_name"] or "⚠ match nei"} for p in pend]),
+                     hide_index=True, use_container_width=True)
+        rc2.markdown("<div style='height:1.7rem'></div>", unsafe_allow_html=True)
+        rc2.button(f"➕ {len(pend)} item add korun", key=f"rr_reqadd_{gen}", type="primary", use_container_width=True,
+                   on_click=_rr_req_add, args=(fac, rq_no, gen))
+
+
 def _rr_form():
     fac = FAC
     gen = st.session_state.get("rr_gen", 0)
@@ -21049,6 +21133,7 @@ def _rr_form():
 
     with _ri_card("rr_add"):
         _ri_step(2, "Add items", "Pick a category or search, set quantity and rate, then add")
+        _rr_req_panel(fac, gen)
         # ---- add one item
         ALL_CAT = "সব Category"
         cat_rows = q_c("""SELECT DISTINCT COALESCE(NULLIF(TRIM(category),''),'(Category নেই)') AS c FROM inventory
@@ -24024,7 +24109,7 @@ table.sig{{width:100%;border-collapse:collapse;margin-top:18px;break-inside:avoi
     for n in doc["notes"]:
         h.append(f"<div class='note'>{e(n)}</div>")
     _sg = doc.get("sign") or ["Prepared by (Store)", "Checked by", "Approved by"]
-    h.append("<table class='sig'><tr>" + "".join(f"<td>{e(x)}</td>" for x in _sg) + "</tr></table>")
+    h.append("<table class='sig'><tr>" + "".join("<td>" + e(x).replace("\n", "<br>") + "</td>" for x in _sg) + "</tr></table>")
     h.append(f"<div class='gen'>Generated {e(doc['generated'])} · KC &amp; Windy Smart Inventory</div>")
     h.append("</td></tr></tbody></table></div></body></html>")
     return "".join(h)
@@ -24189,7 +24274,7 @@ def _rp_pdf(doc):
         story.append(Paragraph(_rp_pdftxt(n), ParagraphStyle("nt2", parent=base, fontSize=fs - 0.6, textColor=colors.HexColor("#444444"), spaceBefore=2)))
     _sg = doc.get("sign") or ["Prepared by (Store)", "Checked by", "Approved by"]
     sw = avail / len(_sg)
-    sig = Table([[P(x, bold) for x in _sg], [""] * len(_sg)], colWidths=[sw] * len(_sg), rowHeights=[14, 34])
+    sig = Table([[Paragraph("<br/>".join(_rp_pdftxt(s) for s in x.split("\n")), bold) for x in _sg], [""] * len(_sg)], colWidths=[sw] * len(_sg), rowHeights=[14, 34])
     sig.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.4, colors.grey), ("INNERGRID", (0, 0), (-1, -1), 0.4, colors.grey)]))
     story += [Spacer(1, 12), sig]
 
@@ -47634,8 +47719,8 @@ def _cso_verify_overview(df, units):
 
 # ================================================================ 12. CHEMICAL SAVING REPORT: CONSUMPTION vs PHYSICAL
 # Reports tab entry + PDF / print of the Physical Baseline. Read-only: uses the same figures as _cso_month_facts (no new table, nothing written).
-# signature boxes of the Chemical Cost Saving reports: Audit verifies, Admin approves, then it goes to Head Office
-CSO_SIGN = ["Prepared by (Store)", "Verified by (Audit Department)", "Approved by (Admin Department)"]
+# signature boxes of the Chemical Cost Saving reports (left to right)
+CSO_SIGN = ["Prepared by (Store)", "Store Manager", "Admin Department", "Verified by (Audit Department)", "Unit Head"]
 
 
 def _cso_month_range(a, b):
