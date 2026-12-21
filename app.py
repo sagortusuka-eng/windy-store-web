@@ -21018,7 +21018,8 @@ def _rr_req_pending(fac, rq_no):
     """Requisition No. -> its lines that still wait for quantity (pending = approved/requested - received), each matched to the inventory item."""
     rows = q_c("""SELECT id, req_no, COALESCE(budget_month,'') AS bm, req_date, req_qty,
                          COALESCE(audit_approved_qty,0) AS aud, COALESCE(actual_received_qty,0) AS rec,
-                         COALESCE(prod_id,'') AS prod_id, COALESCE(item_name,'') AS item_name, COALESCE(size,'') AS size
+                         COALESCE(prod_id,'') AS prod_id, COALESCE(item_name,'') AS item_name, COALESCE(size,'') AS size,
+                         COALESCE(budget_category,'') AS bcat
                   FROM requisition_tracking WHERE factory_name=%s AND TRIM(req_no)=%s ORDER BY id""", (fac, str(rq_no).strip()))
     if not rows:
         return []
@@ -21035,15 +21036,17 @@ def _rr_req_pending(fac, rq_no):
         bd = _req_bm_date(r["bm"], r["req_date"])
         out.append({"id": int(r["id"]), "req_no": r["req_no"], "name": r["item_name"], "size": r["size"], "bm": bd.strftime("%b-%Y") if bd else "-",
                     "req": float(r["req_qty"] or 0), "rec": float(r["rec"] or 0), "pend": pend,
-                    "sl": int(match["sl_no"]) if match else None, "inv_name": match["item_name"] if match else ""})
+                    "sl": int(match["sl_no"]) if match else None, "inv_name": match["item_name"] if match else "",
+                    "price": float(match["price"] or 0) if match else 0.0, "bcat": str(r["bcat"] or "").strip()})
     return out
 
 
-def _rr_req_add(fac, rq_no, gen, qtys):
+def _rr_req_add(fac, rq_no, gen, qtys, rates):
     """Form submit: only the qty typed in 'Received now' (qtys, same order as the table) goes into the challan list."""
     cur = st.session_state.get("rr_lines", [])
     added, skipped = 0, []
-    for p, qv in zip(_rr_req_pending(fac, rq_no), qtys):
+    bmap = budget_line_map(fac)
+    for p, qv, rv in zip(_rr_req_pending(fac, rq_no), qtys, rates):
         qty = min(max(float(qv or 0), 0.0), float(p["pend"]))
         if qty <= 1e-9:
             continue
@@ -21065,7 +21068,12 @@ def _rr_req_add(fac, rq_no, gen, qtys):
                     "stock": float(iv["stock"]), "price": float(iv["price"] or 0), "unit": _u})
         st.session_state[f"rr_u_{gen}_{p['sl']}"] = _u
         st.session_state[f"rr_q_{gen}_{p['sl']}"] = qty
-        st.session_state[f"rr_r_{gen}_{p['sl']}"] = float(iv["price"] or 0)
+        new_rate = float(rv or 0)
+        # rate changed -> it becomes the receipt rate (Unit Price update); unchanged -> 0 = keep current price
+        st.session_state[f"rr_r_{gen}_{p['sl']}"] = new_rate if abs(new_rate - p["price"]) > 1e-9 else 0.0
+        st.session_state[f"rr_rbc_{gen}_{p['sl']}"] = p["bcat"]     # the requisition's own budget category (for the colour flag)
+        if p["bcat"] and p["bcat"] in bmap:      # budget category comes from the requisition itself
+            st.session_state[f"rr_bc_{gen}_{p['sl']}"] = p["bcat"]
         st.session_state.setdefault("rr_req_pref", {})[p["sl"]] = p["id"]
         added += 1
     st.session_state["rr_lines"] = cur
@@ -21099,16 +21107,19 @@ def _rr_req_panel(fac, gen):
             st.warning(f"Requisition {rq_no}-e pending item nei (sob received hoye gechhe).")
             return
         df = pd.DataFrame([{"Item": p["name"], "Size": p["size"], "Requisition qty": p["req"], "Already received": p["rec"],
-                            "Pending": p["pend"], "Received now": 0.0, "Budget month": p["bm"],
-                            "Inventory": p["inv_name"] or "⚠ match nei"} for p in pend])
+                            "Pending": p["pend"], "Received now": 0.0, "Current rate": p["price"], "Rate (new)": p["price"],
+                            "Budget month": p["bm"], "Inventory": p["inv_name"] or "⚠ match nei"} for p in pend])
         st.caption("👇 'Received now' column-e shudhu actual receive kora qty likhun (0 = receive hoyni, add hobe na), tarpor niche button chapun.")
         with st.form(key=f"rr_reqform_{gen}_{rq_no}", clear_on_submit=False, border=False):
             edited = st.data_editor(df, key=f"rr_reqtbl_{gen}_{rq_no}", hide_index=True, use_container_width=True,
-                                    disabled=[c for c in df.columns if c != "Received now"],
-                                    column_config={"Received now": st.column_config.NumberColumn("Received now", min_value=0.0, step=1.0, format="%g")})
+                                    disabled=[c for c in df.columns if c not in ("Received now", "Rate (new)")],
+                                    column_config={"Received now": st.column_config.NumberColumn("Received now", min_value=0.0, step=1.0, format="%g"),
+                                                   "Rate (new)": st.column_config.NumberColumn("Rate (new) ৳", min_value=0.0, step=1.0, format="%.2f"),
+                                                   "Current rate": st.column_config.NumberColumn("Current rate ৳", format="%.2f")})
             sub = st.form_submit_button("➕ Received qty-r item challan-e add korun", type="primary", use_container_width=True)
         if sub:
-            _rr_req_add(fac, rq_no, gen, [float(v or 0) for v in edited["Received now"].tolist()])
+            _rr_req_add(fac, rq_no, gen, [float(v or 0) for v in edited["Received now"].tolist()],
+                        [float(v or 0) for v in edited["Rate (new)"].tolist()])
 
 
 def _rr_req_match_nos(fac, txt):
@@ -21242,7 +21253,13 @@ def _rr_form():
         for i, ln in enumerate(lines):
             r = st.columns([0.4, 2.7, 1.1, 0.8, 1.1, 1.1, 1.1, 1.6, 0.7])
             r[0].markdown(f'<span class="pv-idx">{i + 1}</span>', unsafe_allow_html=True)
-            r[1].markdown(f'<div class="pv-item">{html_lib.escape(str(ln["name"]))} <span style="color:#64748B;font-weight:500">[{html_lib.escape(str(ln["size"] or "-"))}]</span></div>', unsafe_allow_html=True)
+            _chosen_bc = st.session_state.get(f"rr_bc_{gen}_{ln['sl']}") or ""
+            _base_bc = st.session_state.get(f"rr_rbc_{gen}_{ln['sl']}") or inv_budget_category(fac, sl=ln["sl"]) or ""
+            _bc_diff = bool(_chosen_bc) and _chosen_bc != "— Budget category bachun —" and bool(_base_bc) and _chosen_bc != _base_bc
+            _nm_style = "color:#DC2626;font-weight:800" if _bc_diff else "color:inherit"
+            _nm_tip = html_lib.escape(f"Budget category alada: {_base_bc} -> {_chosen_bc}", quote=True) if _bc_diff else ""
+            r[1].markdown(f'<div class="pv-item" title="{_nm_tip}" style="{_nm_style}">{html_lib.escape(str(ln["name"]))} <span style="color:#64748B;font-weight:500">[{html_lib.escape(str(ln["size"] or "-"))}]</span>'
+                          + (f' <span style="color:#DC2626;font-size:0.78rem">⚠ {html_lib.escape(_chosen_bc)}</span>' if _bc_diff else "") + '</div>', unsafe_allow_html=True)
             r[2].markdown(f'<span class="pv-code">{html_lib.escape(str(ln["pid"]))}</span>', unsafe_allow_html=True)
             r[3].write(f"{ln['stock']:g}")
             _cu = ln.get("unit") or _unit_of(fac, ln["sl"])
