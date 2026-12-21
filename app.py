@@ -1252,11 +1252,24 @@ div[class*='st-key-lz_'] label[data-baseweb='radio']:has(input:checked) p{color:
 </style>"""
 
 
+@st.cache_resource
+def _tab_label_registry():
+    """Every sub-tab label the app has shown since the server started (feeds the Settings -> Menu names editor)."""
+    return set()
+
+
 def lazy_tab_select(labels, key):
     """Drop-in for st.tabs: pill buttons that return the INDEX of the open section, so only that section's code runs
     (st.tabs runs every tab on every click). Use:  _tab = lazy_tab_select([...], "lz_x");  if _tab == 0: ..."""
     st.markdown(_LZ_CSS, unsafe_allow_html=True)
-    choice = st.radio(key, labels, horizontal=True, key=key, label_visibility="collapsed")
+    try:
+        _tab_label_registry().update(str(x) for x in labels)
+        _tm = ui_labels_map()
+    except Exception:
+        _tm = {}
+    # shows the custom name from Settings -> Menu names; the value underneath (and the returned index) stays the original label
+    choice = st.radio(key, labels, horizontal=True, key=key, label_visibility="collapsed",
+                      format_func=lambda x: ui_lbl(_tm, "tab:" + str(x), str(x)))
     return labels.index(choice) if choice in labels else 0
 
 
@@ -9768,6 +9781,41 @@ def _pur_ensure_safe():
 
 
 @tx
+def req_prev_pending(fac, r):
+    """Same item's still-pending qty on EARLIER requisitions of this unit (rows with a smaller id than this line).
+    Matches by prod_id, or by item name + size when there is no prod_id. Returns (total pending, ['REQ (qty)', ...])."""
+    pid = str(r.get("prod_id") or "").strip()
+    name = str(r.get("item_name") or "").strip()
+    size = str(r.get("size") or "").strip()
+    cols = "req_no, req_qty, audit_approved_qty AS aud_qty, actual_received_qty AS rec_qty"
+    if pid:
+        rows = q_c(f"SELECT {cols} FROM requisition_tracking WHERE factory_name=%s AND id < %s AND prod_id=%s ORDER BY id",
+                   (fac, int(r["id"]), pid))
+    else:
+        rows = q_c(f"SELECT {cols} FROM requisition_tracking WHERE factory_name=%s AND id < %s "
+                   "AND LOWER(TRIM(item_name))=LOWER(%s) AND LOWER(TRIM(COALESCE(size,'')))=LOWER(%s) ORDER BY id",
+                   (fac, int(r["id"]), name, size))
+    tot, parts = 0.0, []
+    for x in rows or []:
+        req, aud, rec = float(x["req_qty"] or 0), float(x["aud_qty"] or 0), float(x["rec_qty"] or 0)
+        pend = (aud if aud > 0 else req) - rec
+        if pend > 1e-9:
+            tot += pend
+            parts.append(f"{str(x['req_no']).strip()} ({pend:g})")
+    return tot, parts
+
+
+def _req_prev_pending_html(fac, r):
+    tot, parts = req_prev_pending(fac, r)
+    if tot <= 1e-9:
+        return ""
+    req = float(r.get("req_qty") or 0)
+    net = max(req - tot, 0.0)
+    return (f"<div style='margin-top:4px;color:#B45309;font-size:12.5px;font-weight:600'>⏳ Aager requisition-e ei item-er pending: {tot:g} pcs "
+            f"<span style='font-weight:400;color:#92400E'>({html_lib.escape(', '.join(parts))})</span>"
+            f"<br>Requested {req:g} − aager pending {tot:g} = <b>notun purchase/requisition lagbe {net:g} pcs</b></div>")
+
+
 def set_audit_qty(rid, new_q, old_q, name, req_no):
     _pur_ensure_safe()
     run("UPDATE requisition_tracking SET audit_approved_qty=%s WHERE id=%s", (new_q, rid))
@@ -10374,8 +10422,8 @@ def req_tracker_view():
             new_q = {}
             for r in lines:
                 a, b = st.columns([3, 1.2])
-                a.markdown(f"**{r['item_name']}**  \n<span style='color:#64748b;font-size:12px'>{(r.get('size') or '').strip() or 'size nei'} · Requested {_rq_n(r['req_qty'])} · Received {_rq_n(r['rec_qty'])}</span>",
-                           unsafe_allow_html=True)
+                a.markdown(f"**{r['item_name']}**  \n<span style='color:#64748b;font-size:12px'>{(r.get('size') or '').strip() or 'size nei'} · Requested {_rq_n(r['req_qty'])} · Received {_rq_n(r['rec_qty'])}</span>"
+                           + _req_prev_pending_html(r["factory_name"], r), unsafe_allow_html=True)
                 new_q[r["id"]] = b.number_input("Approved", 0.0, float(r["req_qty"]), float(r["aud_qty"]), key=f"rqt_a_{r['id']}",
                                                label_visibility="collapsed")
             if st.form_submit_button("💾 Save approved qty", type="primary"):
@@ -11188,7 +11236,7 @@ def req_monthly_category_view():
 def rp_req_monthly(P):
     """Reports tab: Monthly Requisition Status - category-wise Requested / Approved / Received / Pending (per unit)."""
     sel = ("SELECT id, factory_name, req_no, department, req_date, item_name, req_qty, audit_approved_qty AS aud_qty, "
-           "actual_received_qty AS rec_qty, COALESCE(prod_id,'') AS prod_id, COALESCE(size,'') AS size, "
+           "actual_received_qty AS rec_qty, po_date, COALESCE(prod_id,'') AS prod_id, COALESCE(size,'') AS size, "
            "COALESCE(budget_category,'') AS budget_category FROM requisition_tracking WHERE factory_name = ANY(%s) ORDER BY id")
     try:
         raw = q_c(sel, (list(P["units"]),))
@@ -11346,7 +11394,8 @@ def tab_requisition():
                     _sz = str(x.get("size") or "").strip()
                     a_, b_ = st.columns([3, 1.2])
                     a_.markdown(f"**{x['item_name']}**  \n<span style='color:#64748b;font-size:12.5px'>"
-                                f"Size: <b>{_sz or 'নেই'}</b> · Code: {x.get('prod_id') or '-'} · Requested {x['req_qty']:g} · Received {x['rec_qty']:g}</span>",
+                                f"Size: <b>{_sz or 'নেই'}</b> · Code: {x.get('prod_id') or '-'} · Requested {x['req_qty']:g} · Received {x['rec_qty']:g}</span>"
+                                + _req_prev_pending_html(x["factory_name"], x),
                                 unsafe_allow_html=True)
                     _newq[x["id"]] = b_.number_input("Approved", 0.0, float(x["req_qty"]), float(x["aud_qty"]),
                                                      key=f"aud_{x['id']}", label_visibility="collapsed")
@@ -36289,6 +36338,59 @@ def _st_activity_view():
 
 
 # ---------------------------------------------------------------- page
+# ---- Menu names: sidebar group & page names can be renamed from Settings (saved in DB -> no code change / deploy needed)
+try:
+    run("CREATE TABLE IF NOT EXISTS ui_labels (k TEXT PRIMARY KEY, label TEXT, updated_by TEXT, updated_at TEXT)")
+except Exception:
+    pass
+
+
+def ui_labels_map():
+    """{key: custom label}. Keys: 'grp:<group name>' and 'pg:<route>'. Empty dict if the table is not reachable."""
+    try:
+        return {r["k"]: r["label"] for r in q("SELECT k, label FROM ui_labels")}
+    except Exception:
+        return {}
+
+
+def ui_lbl(m, key, default):
+    v = (m or {}).get(key)
+    return v if (v and str(v).strip()) else default
+
+
+def _st_menu_names_view():
+    st.caption("Sidebar-er group ar page-er naam ekhane bodlano jabe. Khali rakhle asol naam-i thakbe. Save korar por page refresh korun.")
+    m = ui_labels_map()
+    vals = {}
+    with st.form("ui_names_form"):
+        for gi, (g, pages) in enumerate(NAV_GROUPS):
+            with st.expander(f"{gi + 1:02d}  {ui_lbl(m, 'grp:' + g, g)}", expanded=False):
+                vals[f"grp:{g}"] = (st.text_input("Group name", value=ui_lbl(m, "grp:" + g, g), key=f"un_g{gi}"), g)
+                for pi, (pl, pr) in enumerate(pages):
+                    if pr not in TAB_NAMES:
+                        continue
+                    vals[f"pg:{pr}"] = (st.text_input(f"Page · {pl}", value=ui_lbl(m, "pg:" + pr, pl), key=f"un_p{gi}_{pi}"), pl)
+        subs = sorted(_tab_label_registry(), key=str.lower)
+        if subs:
+            with st.expander(f"Sub-tab naam ({len(subs)})  — ekhon je sub-tab-gulo app-e dekha hoyeche", expanded=False):
+                st.caption("Ekbar sub-tab-e click korle oi naam ekhane ashbe. Ekhon ei list-e Requisition-er Req Tracker, Department Report, Approval Timeline ইত্যাদি thakbe.")
+                for i, lbl in enumerate(subs):
+                    vals[f"tab:{lbl}"] = (st.text_input(lbl, value=ui_lbl(m, "tab:" + lbl, lbl), key=f"un_t{i}"), lbl)
+        ok = st.form_submit_button("💾 Naam save korun", type="primary")
+    if ok:
+        me = st.session_state.get("user", "")
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for k, (val, default) in vals.items():
+            v = (val or "").strip()
+            if not v or v == default:
+                run("DELETE FROM ui_labels WHERE k=%s", (k,))
+            else:
+                run("""INSERT INTO ui_labels (k, label, updated_by, updated_at) VALUES (%s,%s,%s,%s)
+                       ON CONFLICT (k) DO UPDATE SET label=EXCLUDED.label, updated_by=EXCLUDED.updated_by, updated_at=EXCLUDED.updated_at""",
+                    (k, v, me, now))
+        st.success("Naam save hoyeche. Page refresh (F5) dile notun naam dekhabe.")
+
+
 def tab_settings():
     st.markdown(_MC_CSS + _AS_CSS + _ST_CSS, unsafe_allow_html=True)
     if st.session_state.get("role") != "Store Manager" or not st.session_state.get("user"):
@@ -36304,7 +36406,7 @@ def tab_settings():
         st.error(f"Settings load করা যায়নি: {ex}")
         return
     pend = int((users["status"] == "Pending").sum())
-    labels = ["🏠 Overview", "👥 Users", f"📝 Approvals{f' ({pend})' if pend else ''}", "🔐 Access Control", "🧾 Activity Log"]
+    labels = ["🏠 Overview", "👥 Users", f"📝 Approvals{f' ({pend})' if pend else ''}", "🔐 Access Control", "🧾 Activity Log", "🏷 Menu names"]
     t = lazy_tab_select(labels, "lz_set")
     if t == 0:
         _st_overview(users)
@@ -36314,8 +36416,10 @@ def tab_settings():
         _st_approvals_view(users)
     elif t == 3:
         _st_acl_view(users)
-    else:
+    elif t == 4:
         _st_activity_view()
+    else:
+        _st_menu_names_view()
 
 
 def render_access_denied(route):
@@ -44356,11 +44460,92 @@ def _am_purchase_section():
         export_buttons(df, "receipt_audit_" + ["supplier", "challan", "date"][sub - 2], "Supplier Receipt Audit")
 
 
+def _am_req_check_view():
+    """Requisition check: type a requisition no -> each item's requested / audit-approved (who, when) / received / pending,
+    plus the pending qty of the same item on EARLIER requisitions and which of those are still waiting for audit approval."""
+    fac = _am_unit_pick("amrc_fac", allow_all=False)
+    txt = st.text_input("Requisition No. (poro: 436 ba WWL-RQSN-26-00436)", key="amrc_no")
+    if not str(txt or "").strip():
+        st.info("Requisition number likhe search korun.")
+        return
+    nos = _rr_req_match_nos(fac, txt)
+    if not nos:
+        st.warning("Ei unit-e ei number-er requisition paoa jay nai.")
+        return
+    rn = nos[0] if len(nos) == 1 else st.selectbox("Ekadhik requisition milse, ekta bachhun", nos, key="amrc_pick")
+    lines = q_c("""SELECT id, req_no, req_date, COALESCE(department,'') AS department, item_name, COALESCE(size,'') AS size,
+                   COALESCE(prod_id,'') AS prod_id, req_qty, COALESCE(audit_approved_qty,0) AS aud_qty,
+                   COALESCE(actual_received_qty,0) AS rec_qty, factory_name
+                   FROM requisition_tracking WHERE factory_name=%s AND TRIM(req_no)=%s ORDER BY id""", (fac, rn))
+    if not lines:
+        st.info("Ei requisition-e line nei.")
+        return
+    # latest audit approval save per (req_no, item) from the audit log
+    appr = {}
+    for a in q_c("SELECT timestamp, username, details FROM audit_logs WHERE action_type='EDIT_AUDIT_APPROVED' ORDER BY id"):
+        d = str(a["details"] or "")
+        if d.startswith("Req "):
+            key_txt = d.split(":", 1)[0]          # "Req <no> / <item>"
+            appr[key_txt] = (str(a["timestamp"] or "")[:16], a["username"])
+    def _appr_txt(req_no, item):
+        v = appr.get(f"Req {req_no} / {item}")
+        return f"{v[1]} · {v[0]}" if v else "—"
+
+    cur, earlier = [], []
+    for r in lines:
+        req, aud, rec = float(r["req_qty"] or 0), float(r["aud_qty"] or 0), float(r["rec_qty"] or 0)
+        base = aud if aud > 0 else req
+        cur.append({"Item": r["item_name"], "Size": r["size"] or "—", "Requested": req,
+                    "Audit approved": aud, "Approved by · when": _appr_txt(rn, r["item_name"]) if aud > 0 else "⏳ approve hoy nai",
+                    "Received": rec, "Pending now": max(base - rec, 0.0)})
+        pid, name, size = str(r["prod_id"]).strip(), str(r["item_name"]).strip(), str(r["size"]).strip()
+        line_pend = 0.0
+        if pid:
+            prev = q_c("""SELECT req_no, req_date, item_name, req_qty, audit_approved_qty AS aud_qty, actual_received_qty AS rec_qty
+                          FROM requisition_tracking WHERE factory_name=%s AND id < %s AND prod_id=%s ORDER BY id""", (fac, int(r["id"]), pid))
+        else:
+            prev = q_c("""SELECT req_no, req_date, item_name, req_qty, audit_approved_qty AS aud_qty, actual_received_qty AS rec_qty
+                          FROM requisition_tracking WHERE factory_name=%s AND id < %s
+                          AND LOWER(TRIM(item_name))=LOWER(%s) AND LOWER(TRIM(COALESCE(size,'')))=LOWER(%s) ORDER BY id""",
+                       (fac, int(r["id"]), name, size))
+        for p in prev:
+            preq, paud, prec = float(p["req_qty"] or 0), float(p["aud_qty"] or 0), float(p["rec_qty"] or 0)
+            pend = (paud if paud > 0 else preq) - prec
+            if pend > 1e-9:
+                line_pend += pend
+                pn = str(p["req_no"]).strip()
+                earlier.append({"Item": r["item_name"], "Earlier Req No": pn, "Req date": str(p["req_date"] or "")[:10],
+                                "Requested": preq, "Audit approved": paud,
+                                "Audit status": f"✅ {_appr_txt(pn, p['item_name'])}" if paud > 0 else "⏳ Audit approval baki (auditor-er kache)",
+                                "Received": prec, "Pending": pend})
+        cur[-1]["Earlier pending"] = line_pend
+        cur[-1]["New purchase / requisition needed"] = max(req - line_pend, 0.0)
+
+    total_pend = sum(c["Pending now"] for c in cur)
+    earlier_tot = sum(e["Pending"] for e in earlier)
+    _am_kpi([("📦", "Requested", f"{sum(c['Requested'] for c in cur):g}", f"Req {rn}", "blue"),
+             ("✔️", "Audit approved", f"{sum(c['Audit approved'] for c in cur):g}", "", "green"),
+             ("📥", "Received", f"{sum(c['Received'] for c in cur):g}", "", "teal"),
+             ("⏳", "Pending now", f"{total_pend:g}", "ei requisition-er", "amber"),
+             ("🔁", "Earlier pending", f"{earlier_tot:g}", f"{len(earlier)} line", "red")])
+    st.markdown(f"**Requisition {rn} — item-wise**")
+    st.dataframe(pd.DataFrame(cur), hide_index=True, use_container_width=True)
+    st.markdown("**Ei item-er purber requisition-e pending (je requisition-e ekhono pending)**")
+    if earlier:
+        st.dataframe(pd.DataFrame(earlier), hide_index=True, use_container_width=True)
+        export_buttons(pd.DataFrame(earlier), f"req_earlier_pending_{rn}", "Earlier pending")
+    else:
+        st.success("Ei requisition-er kono item-er purber requisition-e pending nei.")
+
+
 def _am_requisition_section():
     st.markdown("#### 📑 Requisition & Department Issue Audit")
     fac = _am_unit_pick("amr_fac")
     d1, d2, lab = report_period("amr", default="এই মাস", label="📅 Period (requisition date / issue date)")
-    sub = lazy_tab_select(["🔎 Exceptions", "📋 Requisition vs Issue", "🧬 Req → Issue history"], "lz_am_ri")
+    sub = lazy_tab_select(["🔎 Exceptions", "📋 Requisition vs Issue", "🧬 Req → Issue history", "🔍 Requisition check"], "lz_am_ri")
+    if sub == 3:
+        _am_req_check_view()
+        return
     if sub == 0:
         _am_exception_panel("amr_x", AM_REQ_CHECKS, fac, d1, d2, _am_can("work"))
     elif sub == 1:
@@ -48182,6 +48367,7 @@ html body section[data-testid="stSidebar"] div[class*="st-key-sidebar_nav_"] but
             _og.append(_cur_group)
         st.session_state["nav_open_groups"] = _og
     _open_grps = st.session_state["nav_open_groups"]
+    _UL = ui_labels_map()
 
     for _gi, (_gname, _gpages) in enumerate(NAV_GROUPS):
         # pages this user may open (Settings -> Access Control); Edit Center / Settings stay Store Manager only
@@ -48191,12 +48377,12 @@ html body section[data-testid="stSidebar"] div[class*="st-key-sidebar_nav_"] but
         if not _vis:
             continue
         _is_open = _gname in _open_grps
-        st.button(f"`{_gi + 1:02d}` {_gname}",
+        st.button(f"`{_gi + 1:02d}` {ui_lbl(_UL, 'grp:' + _gname, _gname)}",
                   key=f"sidebar_nav_g{_gi}_{'open' if _is_open else 'shut'}_{'act' if _gname == _cur_group else 'off'}",
                   on_click=_nav_toggle_group, args=(_gname,), use_container_width=True)
         if _is_open:
             for _pi, _plabel, _proute in _vis:
-                st.button(_plabel, key=f"sidebar_nav_p{_gi}_{_pi}",
+                st.button(ui_lbl(_UL, 'pg:' + _proute, _plabel), key=f"sidebar_nav_p{_gi}_{_pi}",
                           type="primary" if _proute == _cur_route else "secondary",
                           on_click=_nav_go, args=(_proute,), use_container_width=True)
     st.markdown("---")
@@ -48211,8 +48397,8 @@ st.markdown(
     '.nav-crumb .g{background:#E8F5F2;color:#0F766E;border:1px solid #B7E2D8;border-radius:999px;padding:3px 12px;font-weight:700;font-size:12.5px;letter-spacing:.2px}'
     '.nav-crumb .s{color:#94A3B8;font-weight:700}.nav-crumb .p{color:#172033;font-weight:800;font-size:15px}</style>'
     '<div class="nav-crumb">'
-    + (f'<span class="g">{_bc_esc(_cur_group)}</span><span class="s">&gt;</span>' if _cur_group else '')
-    + f'<span class="p">{_bc_esc(_bc_page)}</span></div>',
+    + (f'<span class="g">{_bc_esc(ui_lbl(ui_labels_map(), "grp:" + _cur_group, _cur_group))}</span><span class="s">&gt;</span>' if _cur_group else '')
+    + f'<span class="p">{_bc_esc(ui_lbl(ui_labels_map(), "pg:" + str(_cur_route), _bc_page))}</span></div>',
     unsafe_allow_html=True)
 
 FAC = render_header()
