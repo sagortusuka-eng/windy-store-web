@@ -44154,6 +44154,30 @@ def _am_kpi(items):
     st.markdown(_DBX_CSS + '<div class="dbx-grid">' + "".join(_dbx_card(i[0], i[1], i[2], html_lib.escape(i[3]), i[4]) for i in items) + "</div>", unsafe_allow_html=True)
 
 
+_AM_STRIP_CSS = """<style>
+.am-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:2px 0 10px}
+.am-k{background:linear-gradient(180deg,#FFFFFF,#F7F9FC);border:1px solid #E2E8F0;border-left:4px solid var(--c);border-radius:12px;
+ padding:9px 12px 8px;box-shadow:0 2px 8px rgba(10,31,77,.05)}
+.am-k .l{font-size:11px;font-weight:800;color:#51638A;letter-spacing:.35px;text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.am-k .v{font-size:19px;font-weight:800;color:#0A1F4D;margin-top:3px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.am-k .d{font-size:11px;color:#64748B;margin-top:2px;line-height:1.3}
+.am-band{display:flex;align-items:center;gap:8px;margin:12px 0 6px;font-size:15px;font-weight:800;color:#0A1F4D}
+.am-band span{font-size:12px;font-weight:600;color:#64748B}
+@media(max-width:900px){.am-strip{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>"""
+_AM_TONE = {"blue": "#2563EB", "amber": "#D97706", "green": "#059669", "red": "#DC2626", "teal": "#0F766E", "violet": "#7C3AED"}
+
+
+def _am_strip(items):
+    """Compact premium card row for the Audit Dashboard. items = [(icon, label, value, sub, tone)]."""
+    e = html_lib.escape
+    cards = "".join(
+        f"<div class='am-k' style='--c:{_AM_TONE.get(t, '#0A1F4D')}'><div class='l'>{e(str(ic))} {e(str(lb))}</div>"
+        f"<div class='v'>{e(str(v))}</div>" + (f"<div class='d'>{e(str(sb))}</div>" if sb else "") + "</div>"
+        for ic, lb, v, sb, t in items)
+    st.markdown(_AM_STRIP_CSS + f"<div class='am-strip'>{cards}</div>", unsafe_allow_html=True)
+
+
 def _am_dwhere(col, d1, d2):
     return (f" AND {col} BETWEEN %s AND %s", [d1, d2]) if d1 else ("", [])
 
@@ -44194,14 +44218,14 @@ def _am_status_cards(fac):
         b = q_c("SELECT COALESCE(SUM(amount),0) AS v, COUNT(*) AS n FROM subcon_bills")[0]
         p = q_c("SELECT COALESCE(SUM(amount),0) AS v FROM subcon_payments")[0]
         bv, pv = float(b["v"] or 0), float(p["v"] or 0)
-        _am_kpi([("🧪", "Sub-Contract bill ৳", _pur_money(bv), f"{int(b['n'])} bill · সব সময়, সব unit", "blue"),
+        _am_strip([("🧪", "Sub-Contract bill ৳", _pur_money(bv), f"{int(b['n'])} bill · সব সময়, সব unit", "blue"),
                  ("💵", "Paid ৳", _pur_money(pv), "Sub-Contract factory-te paid", "green"),
                  ("⏳", "Pending bill ৳", _pur_money(bv - pv), "payment baki", "red")])
     except Exception as ex:
         st.caption(f"Sub-Contract Chemicals data load kora jayni: {ex}")
     try:
         jumps = _am_price_jumps([fac] if fac else list(FACTORIES))
-        _am_kpi([("📈", "Price jump (≥15%)", f"{len(jumps)} item", "শেষ 90 দিনের কেনা, আগের 180 দিনের গড়ের চেয়ে বেশি", "amber")])
+        _am_strip([("📈", "Price jump (≥15%)", f"{len(jumps)} item", "শেষ 90 দিনের কেনা, আগের 180 দিনের গড়ের চেয়ে বেশি", "amber")])
         if jumps:
             st.dataframe(pd.DataFrame(jumps[:10]), hide_index=True, use_container_width=True)
             st.caption("পুরো তালিকা: Price History page → 🚨 হঠাৎ লাফ.")
@@ -44242,7 +44266,7 @@ def _am_value_top(fac):
         if df is not None and len(df):
             bud += float(df["Budget"].sum()); req += float(df["Submitted"].sum())
             rec += float(df["Store Received"].sum()); pend += float(df["Pending Receive"].sum())
-    _am_kpi([("💰", "Budget ৳", _pur_money(bud), f"{u} · {label}", "blue"), ("📑", "Requisition ৳", _pur_money(req), "Submitted requisition value", "amber"),
+    _am_strip([("💰", "Budget ৳", _pur_money(bud), f"{u} · {label}", "blue"), ("📑", "Requisition ৳", _pur_money(req), "Submitted requisition value", "amber"),
              ("📥", "Received ৳", _pur_money(rec), "Store received value", "green"),
              ("⏳", "Pending receive ৳", _pur_money(pend), "(approved/requested − received) × rate", "red")])
     st.caption("Pending receive = jeta ekhono factory-te ase nai: (Audit approved, na thakle requested) − Received, PO/estimated rate diye ৳. Budget month-er hisab, Requisition Vs Budget page-er shathe mille.")
@@ -44264,7 +44288,7 @@ def _am_budget_cards(fac, d1, d2, label):
     cat["Used %"] = [round(s / a * 100, 1) if a > 0 else (100.0 if s > 0 else 0.0) for a, s in zip(cat["Allocated Budget"], cat["Spent Amount"])]
     cat["Status"] = ["🔴 Over" if u_ > 100 else "🟡 80%+" if u_ >= 80 else "🟢 OK" for u_ in cat["Used %"]]
     st.dataframe(cat.sort_values("Used %", ascending=False), hide_index=True, use_container_width=True, height=min(90 + 35 * len(cat), 420))
-    _am_kpi([("🧾", "Allocated Budget", _pur_money(alloc), "Budget line total", "blue"),
+    _am_strip([("🧾", "Allocated Budget", _pur_money(alloc), "Budget line total", "blue"),
              ("💸", "Spent Value", _pur_money(spent), "Issued qty × inventory rate", "amber"),
              ("📉", "Remaining Value", _pur_money(bt["Remaining Budget"].sum()), "", "green"),
              ("🔴", "Over-budget", _pur_money(bt["Over-budget Amount"].sum()), f"{int((bt['Over-budget Amount'] > 0.5).sum())} line", "red")])
@@ -44278,7 +44302,7 @@ def _am_other_cards(fac, d1, d2, label):
     wf, wp = (" AND factory_name=%s", [fac]) if fac else ("", [])
     rr = q_c(f"SELECT COUNT(*) FILTER (WHERE COALESCE(status,'') ILIKE 'Pending%%') AS pn, COUNT(*) AS n FROM repair_returns WHERE 1=1{wf}", tuple(wp))[0]
     hb = q_c(f"SELECT COUNT(*) AS n, COALESCE(SUM(total_value),0) AS v FROM hold_bills WHERE COALESCE(status,'Open')='Open'{wf}", tuple(wp))[0]
-    _am_kpi([("⚙️", "Total Machine Cost", _pur_money(mc_total), f"{label} · Machine Cost tab-er Total", "violet"),
+    _am_strip([("⚙️", "Total Machine Cost", _pur_money(mc_total), f"{label} · Machine Cost tab-er Total", "violet"),
              ("🔁", "Repair & Returns", f"{int(rr['pn'])} pending", f"মোট {int(rr['n'])} record · Gate Pass-এ বাইরে", "amber"),
              ("🗂", "Hold Bill in Store", _pur_money(hb["v"]), f"{int(hb['n'])} open line · এখনো সমাধান হয়নি", "red")])
 
@@ -44286,9 +44310,19 @@ def _am_other_cards(fac, d1, d2, label):
 def _am_monthly_req(fac, d1, d2, label):
     """Monthly Requisition status (Requested / Received / Pending) and the pending lines with their supporting documents."""
     st.markdown("##### 📅 Monthly Requisition status")
-    rows = [dict(r) for r in load_requisitions() if not fac or r["factory_name"] == fac]
-    summ, _items, tot = _rqm_split([dict(r) for r in rows], d1, d2, "Shob")
-    _am_kpi([("📦", "Requested", _rq_n(tot["req"]), f"{tot['nreq']} requisition · {label}", "blue"),
+    # Budget month wise: a requisition raised in December for a January budget is counted under JANUARY
+    bmap = {int(x["id"]): x["bm"] for x in q_c("SELECT id, COALESCE(budget_month,'') AS bm FROM requisition_tracking")}
+    rows = []
+    for r in load_requisitions():
+        if fac and r["factory_name"] != fac:
+            continue
+        bd = _req_bm_date(bmap.get(int(r["id"]), ""), r["req_date"])
+        if d1 and (bd is None or not (d1 <= bd <= d2)):
+            continue
+        rows.append(dict(r))
+    summ, _items, tot = _rqm_split([dict(r) for r in rows], None, None, "Shob")
+    st.caption("Budget month onujayi (requisition tarikh noy) — December-e January budget-e requisition korle January-te dekhabe.")
+    _am_strip([("📦", "Requested", _rq_n(tot["req"]), f"{tot['nreq']} requisition · {label}", "blue"),
              ("✔️", "Audit approved", _rq_n(tot["aud"]), "", "teal"),
              ("📥", "Received", _rq_n(tot["rec"]), f"{tot['pct']:.0f}% received", "green"),
              ("⏳", "Pending", _rq_n(tot["pend"]), "ekhono factory-te ase nai", "red")])
@@ -44297,11 +44331,7 @@ def _am_monthly_req(fac, d1, d2, label):
         st.dataframe(sdf, hide_index=True, use_container_width=True, column_config={"Received %": st.column_config.ProgressColumn("Received %", min_value=0, max_value=100, format="%.0f%%")})
 
     # pending lines + the documents that support them
-    if d1:
-        pl = [r for r in rows if r["pending"] > 1e-9 and (parse_date(r["req_date"]) or datetime.min).date() >= d1
-              and (parse_date(r["req_date"]) or datetime.max).date() <= d2]
-    else:
-        pl = [r for r in rows if r["pending"] > 1e-9]
+    pl = [r for r in rows if r["pending"] > 1e-9]
     st.markdown(f"**⏳ Pending pcs — kon requisition-er under, kon item, koto pending ({len(pl)} line)**")
     if not pl:
         st.success("Ei period-e kono pending nei.")
