@@ -18751,6 +18751,124 @@ def rename_item_name_only(fac, sl, new_name, reason):
     return True
 
 
+def _cc_req_info(lines):
+    """Challan Center (read-only): for every received line -> which requisition(s) it was counted under, and what is left over.
+    Returns {tx_id: {"text", "linked", "left", "state"}}. state: ok / none / later / closed."""
+    ids = [int(r["id"]) for r in lines]
+    qty = {int(r["id"]): float(r["qty"] or 0) for r in lines}
+    out = {i: {"text": "", "linked": 0.0, "left": qty[i], "state": "none", "parts": []} for i in ids}
+    if not ids:
+        return out
+    run_once_per_process("req_link_table", ensure_req_link_table)
+    _rcv_fix_ensure()
+    for r in q("""SELECT k.tx_id, COALESCE(r.req_no,'') AS req_no, k.qty FROM req_receipt_links k
+                  LEFT JOIN requisition_tracking r ON r.id=k.req_id WHERE k.tx_id = ANY(%s) ORDER BY k.id""", (ids,)):
+        o = out[int(r["tx_id"])]
+        o["linked"] += float(r["qty"] or 0)
+        o["parts"].append(f"{r['req_no'] or '?'} ({float(r['qty'] or 0):g})")
+    fx = {}
+    for r in q("SELECT tx_id, status, remaining_qty, later_bm FROM receipt_req_fix WHERE tx_id = ANY(%s) ORDER BY id", (ids,)):
+        if r["status"] in ("Open", "Later", "Closed - no requisition"):
+            fx[int(r["tx_id"])] = r
+    for i, o in out.items():
+        o["left"] = max(qty[i] - o["linked"], 0.0)
+        txt = ", ".join(o["parts"])
+        f = fx.get(i)
+        if o["left"] <= 1e-9:
+            o["state"] = "ok"
+        elif f and f["status"] == "Open":
+            o["state"] = "none"
+            txt = (txt + " + " if txt else "") + f"⚠ {o['left']:g} qty-r requisition nei (Receive FIX-e)"
+        elif f and f["status"] == "Later":
+            o["state"] = "later"
+            txt = (txt + " + " if txt else "") + f"📌 {o['left']:g} qty requisition pore asbe ({_bm_label(f['later_bm'])})"
+        elif f:
+            o["state"] = "closed"
+            txt = (txt + " + " if txt else "") + f"{o['left']:g} qty requisition lagbe na (closed)"
+        else:
+            o["state"] = "none"
+            txt = (txt + " + " if txt else "") + (f"{o['left']:g} qty requisition-e link nei" if o["linked"] > 0 else "— requisition-e link nei")
+        o["text"] = txt
+    return out
+
+
+@tx
+def _cc_fix_meta(tx_id, challan, supplier):
+    """After a receipt line is sent back to Receive FIX: remember its challan / supplier on the new Open row (no other change)."""
+    run("UPDATE receipt_req_fix SET challan_no=%s, supplier_name=%s WHERE tx_id=%s AND status='Open' AND COALESCE(challan_no,'')=''",
+        (challan or "", supplier or "", int(tx_id)))
+    return True
+
+
+def _cc_req_fix_ui(fac, ch, sup, lines, rqi, gen, can_write):
+    """Challan Center > 'Kon Requisition-e gese': see which requisition each item was counted under; move it to the right one,
+    or mark 'requisition will come later' (the line then waits in the Receive FIX tab). Stock and the receipt itself never change."""
+    label = f"Challan {ch or '(nei)'}"
+    st.caption("Kon item kon requisition-er under-e 'Received' hoyeche ekhane dekhun. Vul requisition-e gele **sothik requisition-e soriye din**. "
+               "Jodi requisition ekhono toiri hoyni, 'pore hobe' select korun - line ta **🧩 Receive FIX** tab-e chole jabe, requisition toiri hole sekhan theke set korben. "
+               "Stock, receipt, rate - kichu bodlabe na; shudhu requisition-er Received qty thik hobe.")
+    lab = {}
+    for r in lines:
+        i = rqi.get(int(r["id"]), {})
+        lab[int(r["id"])] = f"{r['item_name']} [{r['size'] or '-'}] · qty {float(r['qty'] or 0):g} ➜ {i.get('text') or 'requisition-e link nei'}"
+    tid = st.selectbox("Kon line-er requisition thik korben?", list(lab), format_func=lambda k: lab[k], key=f"cc_rl_line_{gen}")
+    t = next(r for r in lines if int(r["id"]) == tid)
+    qty = float(t["qty"] or 0)
+    old = {}
+    for l in q("SELECT req_id, qty FROM req_receipt_links WHERE tx_id=%s", (tid,)):
+        old[int(l["req_id"])] = old.get(int(l["req_id"]), 0.0) + float(l["qty"] or 0)
+    cur_txt = rqi.get(tid, {}).get("text") or "requisition-e link nei"
+    st.markdown(f"**Ekhon:** {t['item_name']} × {qty:g} ➜ {cur_txt}")
+    mode = st.radio("Ekhon ki korben?", ["🔁 Onno requisition-e soriye din / ager-ta thik korun",
+                                         "⏳ Ei mal-er requisition ekhono nei — pore hobe (🧩 Receive FIX-e pathan)"],
+                    key=f"cc_rl_mode_{gen}_{tid}")
+    alloc = {}
+    if mode.startswith("🔁"):
+        opts = {o["id"]: o for o in _req_open_lines(fac, t["sl_no"], fresh=True)}
+        if old:
+            for r in q("SELECT id, req_no, req_date, COALESCE(budget_month,'') AS bm FROM requisition_tracking WHERE id = ANY(%s)", (list(old),)):
+                opts.setdefault(int(r["id"]), {"id": int(r["id"]), "req_no": r["req_no"], "req_date": r["req_date"], "bm": r["bm"] or "-", "pend": 0.0})
+        if not opts:
+            st.warning("Ei item-er kono open requisition paoa jayni (sob requisition-e ager-i full receive / ba requisition ekhono import hoyni). "
+                       "Requisition toiri na hole upore '⏳ pore hobe' select korun.")
+            return
+        flt = st.text_input("🔍 Requisition No diye khujun (optional)", key=f"cc_rl_f_{gen}_{tid}").strip().lower()
+        shown = {k: o for k, o in opts.items() if not flt or flt in str(o["req_no"]).lower() or k in old}
+        alloc = {k: old.get(k, 0.0) for k in opts}          # requisitions hidden by the filter keep their current qty
+        st.caption(f"Receipt qty {qty:g}. Je requisition-e kotto jabe ta likhun (ager qty bosano ache). Mot {qty:g}-er beshi hobe na.")
+        for k, o in shown.items():
+            had = old.get(k, 0.0)
+            alloc[k] = st.number_input(f"Req {o['req_no']} · {str(o.get('req_date') or '')[:10]} · Budget {o.get('bm') or '-'} · baki {float(o['pend']):g}",
+                                       min_value=0.0, max_value=float(o["pend"]) + had, value=float(had), step=1.0, format="%g",
+                                       key=f"cc_rl_n_{gen}_{tid}_{k}")
+        tot = sum(alloc.values())
+        st.markdown(f"Requisition-e dewa **{tot:g}** / receipt **{qty:g}**" + (f" · baki **{qty - tot:g}** 🧩 Receive FIX-e jabe" if qty - tot > 1e-9 else ""))
+        same = {k: v for k, v in alloc.items() if v > 1e-9} == {k: v for k, v in old.items() if v > 1e-9}
+    else:
+        same = not old and rqi.get(tid, {}).get("state") != "ok"
+        st.info(f"Ei {qty:g} qty requisition theke soriye 🧩 Receive FIX tab-e pathano hobe; requisition toiri hole sekhan theke requisition number set korben.")
+    why = st.text_input("Karon likhun (ki thik korchhen) *", key=f"cc_rl_why_{gen}_{tid}").strip()
+    conf = st.checkbox("Ami confirm korchi - shudhu requisition link bodlabe, stock bodlabe na", key=f"cc_rl_ok_{gen}_{tid}")
+    if st.button("💾 Requisition thik korun", type="primary", key=f"cc_rl_btn_{gen}_{tid}", disabled=not can_write):
+        if mode.startswith("🔁") and sum(alloc.values()) > qty + 1e-9:
+            st.error(f"Requisition-e dewa qty ({sum(alloc.values()):g}) receipt qty ({qty:g})-er beshi.")
+        elif same:
+            st.info("Kono poriborton nei.")
+        elif len(why) < 3:
+            st.error("Karon likhun (kom-pokkhe 3 akkhor).")
+        elif not conf:
+            st.error("Confirm tick din.")
+        elif guard():
+            who = st.session_state.get("user", "")
+            ok = rcv_relink(fac, tid, {k: v for k, v in alloc.items() if v > 1e-9}, why if mode.startswith("🔁") else f"Requisition pore hobe: {why}")
+            if ok:
+                _cc_fix_meta(tid, ch, sup)
+                what = (f"{t['item_name']} requisition-e soriyeche" if mode.startswith("🔁") else f"{t['item_name']} requisition pore hobe (Receive FIX-e)")
+                st.session_state["ri_saved"] = {"user": who, "sr": label, "kind": "fix", "time": local_now().strftime("%d-%b-%Y %I:%M %p"), "detail": what}
+                st.session_state["cc_gen"] = gen + 1
+                done(f"✅ {who}, {label}: {what}.")
+
+
 @_frag   # typing / picking inside the Challan Center re-runs ONLY this block
 def _ri_challan_center(view_only=False):
     """Challan Center (like SR Center, for Supplier Receipts): find a received challan, see what was received, add the item(s)
@@ -18797,6 +18915,11 @@ def _ri_challan_center(view_only=False):
     tot_q = sum(float(r["qty"] or 0) for r in lines)
     n_late = sum(1 for r in lines if "Added later" in r["notes"])
     who_ = lines[0]["officer_name"] or "-"
+    try:
+        _rqi = _cc_req_info(lines)
+    except Exception:
+        _rqi = {}
+    _n_nolink = sum(1 for r in lines if _rqi.get(int(r["id"]), {}).get("left", 0.0) > 1e-9)
     st.markdown(f'<div class="rq-hero"><div><div class="rq-eyebrow">SUPPLIER CHALLAN</div><div class="rq-title">{e(str(ch or "(nei)"))}</div>'
                 f'<div class="rq-meta"><span>🚚 {e(str(sup or "-"))}</span><span>📅 {e(", ".join(str(d) for d in dates))}</span>'
                 f'<span>🏭 {e(str(fac))}</span><span>👤 {e(str(who_))}</span></div></div>'
@@ -18805,12 +18928,15 @@ def _ri_challan_center(view_only=False):
     def kpi(lb, v, color):
         return f'<div class="rq-kpi" style="--c:{color}"><small>{lb}</small><b>{v}</b></div>'
     st.markdown('<div class="rq-kpis">' + kpi("Received lines", len(lines), "#16a34a") + kpi("Received qty", _rq_n(tot_q), "#0f766e")
-                + kpi("Pore add kora line", n_late, "#7c3aed") + '</div>', unsafe_allow_html=True)
+                + kpi("Pore add kora line", n_late, "#7c3aed") + kpi("Requisition-e link", f"{len(lines) - _n_nolink}/{len(lines)}", "#2563eb") + kpi("Requisition nei", _n_nolink, "#dc2626" if _n_nolink else "#16a34a") + '</div>', unsafe_allow_html=True)
     st.markdown('<div class="rq-h2">📥 Ei challan theke receive hoyeche</div>', unsafe_allow_html=True)
     st.dataframe(pd.DataFrame([{"Item": r["item_name"], "Size": r["size"], "ERP Code": r["prod_id"], "Qty": float(r["qty"] or 0),
+                                "Requisition (kon req-e gese)": _rqi.get(int(r["id"]), {}).get("text") or "— link nei",
                                 "Rate": float(r["rate"] or 0) or None, "Date": r["date"], "Received by": r["officer_name"],
                                 "Pore add": "➕ Yes" if "Added later" in r["notes"] else ""} for r in lines]),
                  hide_index=True, use_container_width=True, height=min(80 + 36 * len(lines), 340))
+    if _n_nolink:
+        st.caption(f"⚠ {_n_nolink} line requisition-er under-e nei - " + ("Store Manager '🔗 Kon Requisition-e gese' tab theke thik korben." if not view_only else "Store Manager-ke janan."))
     if view_only:
         st.info("👀 Eta shudhu dekhar jonno. Challan-e item jog kora, qty bodlano, line bad deya ba header thik kora - Store Manager-er kaj. "
                 "Kichu thik korte hole Store Manager-ke janan.")
@@ -18823,9 +18949,11 @@ def _ri_challan_center(view_only=False):
         st.markdown('<div class="rq-h2">🔎 Item details (stock trail)</div>', unsafe_allow_html=True)
         _ri_item_trail_ui(fac, _vp, key="cct_v")
         return
-    t = lazy_tab_select(["➕ Baki item receive korun", "✏️ Received line thik korun", "🏷️ Item nam thik korun (shudhu nam)",
-                         "🔁 Vul item bodlan (onno item-e soran)", "📝 Challan header (No / Supplier / Date)",
-                         "🔀 Vul unit? (onno unit-e soran)", "🔎 Item details (stock trail)"], "lz_cc")
+    _cc_sel = lazy_tab_select(["➕ Baki item receive korun", "✏️ Received line thik korun", "🔗 Kon Requisition-e gese (thik korun)",
+                               "🏷️ Item nam thik korun (shudhu nam)",
+                               "🔁 Vul item bodlan (onno item-e soran)", "📝 Challan header (No / Supplier / Date)",
+                               "🔀 Vul unit? (onno unit-e soran)", "🔎 Item details (stock trail)"], "lz_cc")
+    t = [0, 1, 7, 2, 3, 4, 5, 6][_cc_sel]          # display order -> the existing section numbers (the new section is 7)
     on_challan = {int(r["sl_no"]) for r in lines}
 
     if t == 0:
@@ -19067,6 +19195,9 @@ def _ri_challan_center(view_only=False):
                     st.session_state["ri_saved"] = {"user": who, "sr": label, "kind": "fix", "time": local_now().strftime("%d-%b-%Y %I:%M %p"),
                                                     "detail": f"{_n} item {fac} theke {_dest}-e soranu hoyeche"}
                     done(f"✅ {who}, {label} ekhon {_dest}-er under-e ({_n} item). {fac}-er stock theke komeche, {_dest}-er stock-e joma hoyeche.")
+
+    elif t == 7:
+        _cc_req_fix_ui(fac, ch, sup, lines, _rqi, gen, can_write)
 
     else:
         pairs, seen = [], set()
@@ -41769,10 +41900,12 @@ def _bill_map_tx(tx_ids):
 
 
 def _sd_ensure():
-    run_once_per_process("req_delivery_v2", lambda: _ddl_commit([
+    run_once_per_process("req_delivery_v3", lambda: _ddl_commit([
         """CREATE TABLE IF NOT EXISTS req_delivery (req_id INTEGER PRIMARY KEY, delivery_status TEXT DEFAULT '', eta TEXT DEFAULT '',
            arranged_by TEXT DEFAULT '', arranged_at TEXT DEFAULT '', bill_status TEXT DEFAULT '', bill_no TEXT DEFAULT '',
            bill_by TEXT DEFAULT '', bill_at TEXT DEFAULT '')""",
+        "ALTER TABLE req_delivery ADD COLUMN IF NOT EXISTS supplier TEXT DEFAULT ''",
+        "ALTER TABLE req_delivery ADD COLUMN IF NOT EXISTS po_number TEXT DEFAULT ''",
     ]))
 
 
@@ -41780,15 +41913,25 @@ SD_DELIVERY = ["Not arranged", "Delivery arranged", "Delivery processing"]
 SD_BILL = ["Bill pending", "Audit processing", "Bill sending done", "Hold in Store"]
 
 
-def _sd_load(name, unit):
+def _sd_load(name, unit, exact=False):
     fsql, fp = ("", []) if not unit or unit == "All units" else (" AND r.factory_name=%s", [unit])
+    if exact:
+        who_sql, who_p = "LOWER(TRIM(r.sourcing_manager)) = LOWER(%s)", name.strip()
+    else:
+        who_sql, who_p = "r.sourcing_manager ILIKE %s", f"%{name.strip()}%"
     rows = q_c(f"""SELECT r.id, r.factory_name, r.req_no, r.req_date, r.item_name, COALESCE(r.size,'') AS size, r.req_qty,
                    COALESCE(r.audit_approved_qty,0) AS aud_qty, COALESCE(r.actual_received_qty,0) AS rec_qty, r.po_date,
                    COALESCE(r.sourcing_manager,'') AS sourcing_manager, COALESCE(d.delivery_status,'') AS delivery_status,
                    COALESCE(d.eta,'') AS eta, COALESCE(d.bill_status,'') AS bill_status, COALESCE(d.bill_no,'') AS bill_no,
+                   COALESCE(r.supplier_name,'') AS r_supplier, COALESCE(r.order_note,'') AS r_note, COALESCE(r.order_date,'') AS r_odate,
+                   COALESCE(d.supplier,'') AS d_supplier, COALESCE(d.po_number,'') AS d_po,
+                   (SELECT STRING_AGG(DISTINCT COALESCE(NULLIF(pp.po_no,''),'(No PO)'), ', ') FROM pur_po_line pl JOIN pur_po pp ON pp.id=pl.po_id
+                     WHERE pl.req_item_id=r.id AND pp.status<>'Cancelled') AS po_nos,
+                   (SELECT STRING_AGG(DISTINCT ps.name, ', ') FROM pur_po_line pl JOIN pur_po pp ON pp.id=pl.po_id JOIN pur_supplier ps ON ps.id=pp.supplier_id
+                     WHERE pl.req_item_id=r.id AND pp.status<>'Cancelled') AS po_sups,
                    EXISTS(SELECT 1 FROM pur_po_line pl JOIN pur_po pp ON pp.id=pl.po_id WHERE pl.req_item_id=r.id AND pp.status<>'Cancelled') AS has_po
                    FROM requisition_tracking r LEFT JOIN req_delivery d ON d.req_id=r.id
-                   WHERE r.sourcing_manager ILIKE %s{fsql} ORDER BY r.factory_name, r.req_no, r.id""", tuple([f"%{name.strip()}%"] + fp))
+                   WHERE {who_sql}{fsql} ORDER BY r.factory_name, r.req_no, r.id""", tuple([who_p] + fp))
     out = []
     for r in rows:
         c = req_calc(dict(r))
@@ -41805,7 +41948,9 @@ def _sd_load(name, unit):
             dl = "⏳ Not arranged"
         out.append({**c, "id": int(r["id"]), "Delivery": dl, "delivery_status": r["delivery_status"], "eta": r["eta"],
                     "bill_status": r["bill_status"] or "Bill pending", "bill_no": r["bill_no"],
-                    "bill_label": _bill_label(rec, pend, bool(r["po_date"]) or bool(r["has_po"]), r["bill_status"]), })
+                    "bill_label": _bill_label(rec, pend, bool(r["po_date"]) or bool(r["has_po"]), r["bill_status"]),
+                    "po_show": r["d_po"] or r["po_nos"] or r["r_note"] or "",
+                    "sup_show": r["d_supplier"] or r["po_sups"] or r["r_supplier"] or ""})
     return out
 
 
@@ -41841,17 +41986,145 @@ def _sd_save_bill(rid, status, bill_no, req_no, item):
     audit("SD_BILL", f"Req {req_no} / {item}: bill = {status}, bill no {bill_no or '-'}")
 
 
-def _pur_sourcing_desk(unit):
-    """Sourcing Manager's own desk: his / her requisition lines, factory-wise totals, delivery and bill status."""
+_SD_DASH = "<span class='sdx-b mut'>—</span>"
+
+
+_SD_CSS = """<style>
+.sdx-hero{background:linear-gradient(120deg,#0B2A5B,#0B3D91 55%,#1F63D6);color:#fff;border-radius:18px;padding:18px 22px;display:flex;align-items:center;gap:16px;flex-wrap:wrap;box-shadow:0 10px 28px rgba(11,61,145,.22);margin:4px 0 14px}
+.sdx-av{width:52px;height:52px;border-radius:15px;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.3);display:flex;align-items:center;justify-content:center;font-size:26px;flex:none}
+.sdx-hero .t{font-size:22px;font-weight:800;line-height:1.15}.sdx-hero .s{font-size:12.5px;opacity:.85;margin-top:3px}
+.sdx-hero .r{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
+.sdx-pill{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.3);border-radius:999px;padding:4px 13px;font-size:12px;font-weight:700}
+.sdx-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:0 0 14px}
+.sdx-k{background:#fff;border:1px solid #DCE6F5;border-left:5px solid var(--c);border-radius:14px;padding:12px 15px;box-shadow:0 4px 14px rgba(15,60,140,.06)}
+.sdx-k .l{font-size:12px;color:#64748B;font-weight:650}.sdx-k .v{font-size:26px;font-weight:800;color:#0B2A5B;line-height:1.2}.sdx-k .d{font-size:11.5px;color:#64748B}
+.sdx-h{display:flex;align-items:center;gap:8px;font-size:15px;font-weight:800;color:#0B2A5B;margin:18px 0 8px}
+.sdx-h:after{content:"";flex:1;height:1px;background:linear-gradient(90deg,#C9DBF5,transparent)}
+.sdx-facs{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.sdx-fac{background:linear-gradient(180deg,#fff,#F6FAFF);border:1px solid #DCE6F5;border-radius:16px;padding:14px 16px;box-shadow:0 4px 14px rgba(15,60,140,.06)}
+.sdx-fac .n{font-weight:800;color:#0B2A5B;font-size:15px}.sdx-fac .m{font-size:12px;color:#64748B;margin:2px 0 8px}
+.sdx-fac .g{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px;text-align:center}
+.sdx-fac .g b{display:block;font-size:17px;color:#0B2A5B}.sdx-fac .g span{font-size:11px;color:#64748B}
+.sdx-bar{height:9px;border-radius:99px;background:#E6EEF9;overflow:hidden;min-width:70px}.sdx-bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#16A34A,#4ADE80)}
+.sdx-bar.mid i{background:linear-gradient(90deg,#D99A06,#FBBF24)}.sdx-bar.low i{background:linear-gradient(90deg,#DC2626,#F87171)}
+.sdx-wrap{overflow-x:auto;border:1px solid #DCE6F5;border-radius:14px;background:#fff;box-shadow:0 4px 16px rgba(15,60,140,.06)}
+.sdx-t{width:100%;border-collapse:collapse;font-size:12.5px}
+.sdx-t th{position:sticky;top:0;background:#0B3D91;color:#fff;text-align:left;padding:9px 10px;font-weight:700;white-space:nowrap}
+.sdx-t td{padding:8px 10px;border-top:1px solid #EAF0FA;vertical-align:middle;color:#1E293B}
+.sdx-t tr:nth-child(even) td{background:#F8FBFF}.sdx-t td.n,.sdx-t th.n{text-align:right;white-space:nowrap}
+.sdx-b{display:inline-block;padding:2px 10px;border-radius:999px;font-size:11.5px;font-weight:700;white-space:nowrap}
+.sdx-b.ok{background:#DDF4E6;color:#136A3D}.sdx-b.mid{background:#FFF1CC;color:#8A5A00}.sdx-b.bad{background:#FEE2E2;color:#9B1C1C}.sdx-b.info{background:#E3EEFD;color:#1F4FA8}.sdx-b.mut{background:#EEF2F7;color:#475569}
+.sdx-sc{max-height:420px;overflow-y:auto}
+</style>"""
+
+
+def _sd_bar(pct):
+    pct = max(0.0, min(100.0, float(pct)))
+    cls = "" if pct >= 99.5 else ("mid" if pct >= 40 else "low")
+    return f"<div class='sdx-bar {cls}'><i style='width:{pct:.0f}%'></i></div>"
+
+
+def _sd_status_badge(rec, pend):
+    if rec > 0 and pend <= 1e-9:
+        return "<span class='sdx-b ok'>✅ Fully received</span>"
+    if rec > 0:
+        return "<span class='sdx-b mid'>🟡 Partial</span>"
+    return "<span class='sdx-b bad'>⏳ Pending</span>"
+
+
+def _sd_bill_short(label):
+    for k, v in (("⏳", "Receive baki"), ("🔴", "Hold — No PO"), ("✅", "Bill done"), ("🟡", "Partial — bill nai"),
+                 ("🔵", "Audit processing"), ("🟠", "Hold in Store"), ("🟢", "Full received — bill baki")):
+        if str(label).startswith(k):
+            return f"{k} {v}"
+    return str(label)
+
+
+def _sd_names(unit):
+    """Every Sourcing Manager name typed in Req Tracker > Sourcing Handover (case / space variants merged)."""
+    fsql, fp = ("", ()) if not unit or unit == "All units" else (" AND r.factory_name=%s", (unit,))
+    merged = {}
+    for r in q_c(f"""SELECT TRIM(r.sourcing_manager) AS n, COUNT(*) AS c FROM requisition_tracking r
+                     WHERE COALESCE(TRIM(r.sourcing_manager),'')<>''{fsql} GROUP BY 1""", fp):
+        k = r["n"].lower()
+        cur = merged.get(k)
+        if not cur:
+            merged[k] = {"name": r["n"], "c": int(r["c"]), "best": int(r["c"])}
+        else:
+            cur["c"] += int(r["c"])
+            if int(r["c"]) > cur["best"]:
+                cur["name"], cur["best"] = r["n"], int(r["c"])
+    return sorted(((v["name"], v["c"]) for v in merged.values()), key=lambda x: x[0].lower())
+
+
+def _sd_suppliers():
+    out = []
+    for sql in ("SELECT DISTINCT name AS s FROM pur_supplier WHERE COALESCE(name,'')<>''",
+                "SELECT DISTINCT supplier_name AS s FROM requisition_tracking WHERE COALESCE(supplier_name,'')<>''",
+                "SELECT DISTINCT supplier AS s FROM req_delivery WHERE COALESCE(supplier,'')<>''",
+                "SELECT DISTINCT supplier_name AS s FROM transactions WHERE COALESCE(supplier_name,'')<>'' LIMIT 300"):
+        try:
+            out += [x["s"] for x in q_c(sql)]
+        except Exception:
+            pass
+    seen, res = set(), []
+    for s_ in sorted((str(x).strip() for x in out if x), key=str.lower):
+        if s_ and s_.lower() not in seen:
+            seen.add(s_.lower())
+            res.append(s_)
+    return res
+
+
+def _sd_save_delivery_multi(rids, status, eta, supplier, po_no, req_no, item_txt):
+    """Delivery arranged / supplier / PO number for several lines of one requisition. Blank supplier / PO never wipe a saved value."""
     _sd_ensure()
-    st.markdown("#### 🧑‍💼 Sourcing Desk · নিজের নামে handover করা requisition: কত পাঠানো, কত received, কত pending, delivery ও bill অবস্থা")
-    name = st.text_input("🔎 Sourcing Manager-er nam (search)", value=st.session_state.get("user") or "", key="sd_name")
-    if not str(name or "").strip():
-        st.info("Sourcing Manager-er nam likhun.")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            for rid in rids:
+                cur.execute("""INSERT INTO req_delivery (req_id, delivery_status, eta, arranged_by, arranged_at, supplier, po_number)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s)
+                               ON CONFLICT (req_id) DO UPDATE SET delivery_status=EXCLUDED.delivery_status, eta=EXCLUDED.eta,
+                               arranged_by=EXCLUDED.arranged_by, arranged_at=EXCLUDED.arranged_at,
+                               supplier=CASE WHEN EXCLUDED.supplier<>'' THEN EXCLUDED.supplier ELSE req_delivery.supplier END,
+                               po_number=CASE WHEN EXCLUDED.po_number<>'' THEN EXCLUDED.po_number ELSE req_delivery.po_number END""",
+                            (int(rid), status, eta or "", st.session_state.get("user") or "", datetime.now().strftime("%Y-%m-%d %H:%M"),
+                             supplier or "", po_no or ""))
+                if supplier:
+                    cur.execute("UPDATE requisition_tracking SET supplier_name=%s WHERE id=%s", (supplier, int(rid)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    _bump_data_version()
+    audit("SD_DELIVERY", f"Req {req_no} / {item_txt}: delivery = {status}, ETA {eta or '-'}, supplier {supplier or '-'}, PO {po_no or '-'}")
+
+
+def _pur_sourcing_desk(unit):
+    """Sourcing Manager's own desk: pick your name -> your requisition lines, factory-wise totals, supplier / PO, delivery and bill status."""
+    _sd_ensure()
+    e = html_lib.escape
+    st.markdown(_SD_CSS, unsafe_allow_html=True)
+    names = _sd_names(unit)
+    if not names:
+        st.info("Ekhono kono requisition kono Sourcing Manager-ke handover kora hoyni. Requisition tab → 🎯 Req Tracker (Premium) → "
+                "🤝 Sourcing Handover & Supplier Order-e Sourcing Manager-er nam likhle, oi nam ekhane dropdown-e ashbe.")
         return
-    lines = _sd_load(name, unit)
+    me = (st.session_state.get("user") or "").strip().lower()
+    pick_idx = 0
+    for i_, (n_, _c) in enumerate(names):
+        if me and (n_.lower() == me or n_.lower() in me or me in n_.lower()):
+            pick_idx = i_ + 1
+            break
+    counts = {n_: c_ for n_, c_ in names}
+    name = st.selectbox("🧑‍💼 Sourcing Manager — nijer nam select korun", [""] + [n_ for n_, _c in names], index=pick_idx, key="sd_name_pick",
+                        format_func=lambda n_: "— nam select korun —" if not n_ else f"{n_}  ({counts[n_]} item handover)")
+    if not name:
+        st.info("Upor theke nijer nam select korun - tahole apnar nam-e handover kora sob requisition dekhabe.")
+        return
+    lines = _sd_load(name, unit, exact=True)
     if not lines:
-        st.info(f"'{name}' er nam-e kono requisition handover kora nei (Requisition tab-e 'Sourcing Manager' e nam thakle ekhane dekhabe).")
+        st.info(f"'{name}' er nam-e ei unit-e kono requisition handover kora nei.")
         return
     req_n = len({(x["factory_name"], str(x["req_no"]).strip()) for x in lines})
     req_t = sum(x["req_qty"] for x in lines)
@@ -41859,45 +42132,168 @@ def _pur_sourcing_desk(unit):
     pen_t = sum(x["pending"] for x in lines)
     bill_hold = sum(1 for x in lines if x["bill_label"].startswith(("🔴", "🟠")))
     bill_pend = sum(1 for x in lines if x["bill_status"] == "Bill pending" and x["rec_qty"] > 0)
-    st.markdown(_px_kpis([("Requisition", f"{req_n}", "requisition (handover)", "#13367F"),
-                          ("Requested", _rq_n(req_t), "pcs", "#0F766E"),
-                          ("Received", _rq_n(rec_t), "factory-te ese gese", "#059669"),
-                          ("Pending", _rq_n(pen_t), "ekhono ase nai", "#DC2626"),
-                          ("Bill hold (store)", f"{bill_hold}", f"bill pending {bill_pend}", "#D99A06")]), unsafe_allow_html=True)
-    sdf = pd.DataFrame(lines)
-    fac_tab = sdf.groupby("factory_name", as_index=False).agg(
-        Requisitions=("req_no", "nunique"), Items=("item_name", "count"), Requested=("req_qty", "sum"),
-        Received=("rec_qty", "sum"), Pending=("pending", "sum")).rename(columns={"factory_name": "Unit"})
-    st.markdown("**🏭 Factory-wise**")
-    st.dataframe(fac_tab, hide_index=True, use_container_width=True)
-    st.markdown("**📋 Requisition line-wise**")
-    show = pd.DataFrame([{"Unit": x["factory_name"], "Req No": x["req_no"], "Req Date": str(x["req_date"] or "")[:10], "Item": x["item_name"],
-                          "Size": x["size"], "Requested": x["req_qty"], "Approved": x["aud_qty"], "Received": x["rec_qty"], "Pending": x["pending"],
-                          "Delivery": x["Delivery"], "Bill": x["bill_label"], "Bill no": x["bill_no"]} for x in lines])
-    st.dataframe(show, hide_index=True, use_container_width=True, height=min(90 + 35 * len(show), 480))
-    export_buttons(show, "sourcing_desk_" + re.sub(r"\W+", "_", name), f"Sourcing Desk - {name}")
+    pct_all = (100.0 * (req_t - pen_t) / req_t) if req_t else 0.0
+    units = sorted({x["factory_name"] for x in lines})
+    st.markdown(f"<div class='sdx-hero'><div class='sdx-av'>🧑‍💼</div><div><div class='t'>{e(name)}</div>"
+                f"<div class='s'>Sourcing Desk · nijer nam-e handover kora requisition</div></div>"
+                f"<div class='r'><span class='sdx-pill'>🏭 {e(', '.join(units))}</span><span class='sdx-pill'>📋 {req_n} requisition</span>"
+                f"<span class='sdx-pill'>📦 {pct_all:.0f}% received</span></div></div>", unsafe_allow_html=True)
+
+    def _k(l, v, d, c):
+        return f"<div class='sdx-k' style='--c:{c}'><div class='l'>{e(l)}</div><div class='v'>{e(str(v))}</div><div class='d'>{e(d)}</div></div>"
+    st.markdown("<div class='sdx-kpis'>" + _k("Requisition", req_n, "requisition (handover)", "#13367F") + _k("Requested", _rq_n(req_t), "pcs pathano", "#0F766E")
+                + _k("Received", _rq_n(rec_t), "factory-te ese gese", "#059669") + _k("Pending", _rq_n(pen_t), "ekhono ase nai", "#DC2626")
+                + _k("Bill hold (store)", bill_hold, f"bill pending {bill_pend}", "#D99A06") + "</div>", unsafe_allow_html=True)
+
+    # ---- downloads: ALL of this manager's data (not the on-screen filter)
+    def _row(x):
+        return {"Unit": x["factory_name"], "Req No": x["req_no"], "Req Date": str(x["req_date"] or "")[:10], "Item": x["item_name"], "Size": x["size"],
+                "Requested": x["req_qty"], "Approved": x["aud_qty"], "Received": x["rec_qty"], "Pending": x["pending"],
+                "Supplier": x["sup_show"], "PO No": x["po_show"], "Delivery": x["Delivery"], "ETA": x["eta"],
+                "Bill": x["bill_label"], "Bill no": x["bill_no"]}
+    full_df = pd.DataFrame([_row(x) for x in lines])
+    pend_df = full_df[full_df["Pending"] > 0].reset_index(drop=True)
+    safe = re.sub(r"\W+", "_", name)
+    st.markdown("<div class='sdx-h'>⬇️ Download</div>", unsafe_allow_html=True)
+    d1, d2 = st.columns(2)
+    with d1:
+        st.markdown(f"**⏳ Pending item list** ({len(pend_df)} line) — Excel / PDF")
+        export_buttons(pend_df, "sourcing_pending_" + safe, f"Pending items - {name}")
+    with d2:
+        st.markdown(f"**📋 Shob requisition (full list)** ({len(full_df)} line)")
+        export_buttons(full_df, "sourcing_desk_" + safe, f"Sourcing Desk - {name}")
+
+    # ---- filter
+    st.markdown("<div class='sdx-h'>🔎 Khujun / Filter</div>", unsafe_allow_html=True)
+    f1, f2 = st.columns([1.2, 2])
+    view = f1.selectbox("Dekhun", ["Shob", "⏳ Shudhu Pending", "🟡 Partial received", "✅ Fully received", "🟠 Bill hold / No PO"], key="sd_view")
+    term = f2.text_input("Req No / Item / PO No / Supplier diye khujun", key="sd_term", placeholder="jemon: 1234, bearing, PO-77, ABC Traders").strip().lower()
+
+    def _keep(x):
+        if view.startswith("⏳") and not x["pending"] > 1e-9:
+            return False
+        if view.startswith("🟡") and not (x["rec_qty"] > 0 and x["pending"] > 1e-9):
+            return False
+        if view.startswith("✅") and not (x["rec_qty"] > 0 and x["pending"] <= 1e-9):
+            return False
+        if view.startswith("🟠") and not x["bill_label"].startswith(("🔴", "🟠")):
+            return False
+        if term and term not in " ".join(str(x.get(k) or "") for k in ("req_no", "item_name", "po_show", "sup_show", "size")).lower():
+            return False
+        return True
+    shown = [x for x in lines if _keep(x)]
+    if not shown:
+        st.warning("Ei filter-e kono line nei.")
+        return
+
+    # ---- factory-wise cards
+    st.markdown("<div class='sdx-h'>🏭 Factory-wise</div>", unsafe_allow_html=True)
+    cards = []
+    for fac_ in sorted({x["factory_name"] for x in shown}):
+        ls = [x for x in shown if x["factory_name"] == fac_]
+        rq, rc, pn = sum(x["req_qty"] for x in ls), sum(x["rec_qty"] for x in ls), sum(x["pending"] for x in ls)
+        nr = len({str(x["req_no"]).strip() for x in ls})
+        cards.append(f"<div class='sdx-fac'><div class='n'>🏭 {e(str(fac_))}</div><div class='m'>{nr} requisition · {len(ls)} item</div>"
+                     f"{_sd_bar((100.0 * (rq - pn) / rq) if rq else 0)}"
+                     f"<div class='g'><div><b>{_rq_n(rq)}</b><span>Requested</span></div><div><b style='color:#059669'>{_rq_n(rc)}</b><span>Received</span></div>"
+                     f"<div><b style='color:#DC2626'>{_rq_n(pn)}</b><span>Pending</span></div></div></div>")
+    st.markdown("<div class='sdx-facs'>" + "".join(cards) + "</div>", unsafe_allow_html=True)
+
+    # ---- requisition-wise summary table (one row per requisition)
+    groups = {}
+    for x in shown:
+        groups.setdefault((x["factory_name"], str(x["req_no"]).strip()), []).append(x)
+
+    def _gsum(ls):
+        rq, rc, pn = sum(x["req_qty"] for x in ls), sum(x["rec_qty"] for x in ls), sum(x["pending"] for x in ls)
+        sups = sorted({s_.strip() for x in ls for s_ in str(x["sup_show"]).split(",") if s_.strip()})
+        pos = sorted({s_.strip() for x in ls for s_ in str(x["po_show"]).split(",") if s_.strip()})
+        if all(x["rec_qty"] > 0 and x["pending"] <= 1e-9 for x in ls):
+            dl = "<span class='sdx-b ok'>✅ Complete</span>"
+        elif any(x["rec_qty"] > 0 for x in ls):
+            dl = "<span class='sdx-b mid'>🟡 Partial</span>"
+        elif any(x["delivery_status"] in ("Delivery arranged", "Delivery processing") for x in ls):
+            etas = sorted({x["eta"] for x in ls if x["eta"]})
+            dl = "<span class='sdx-b info'>🚚 Arranged" + (f" · ETA {e(etas[-1])}" if etas else "") + "</span>"
+        else:
+            dl = "<span class='sdx-b mut'>⏳ Not arranged</span>"
+        order = ["🔴", "🟠", "🟡", "🟢", "🔵", "✅", "⏳"]
+        bills = sorted({_sd_bill_short(x["bill_label"]) for x in ls}, key=lambda s_: next((i for i, k in enumerate(order) if s_.startswith(k)), 9))
+        return rq, rc, pn, sups, pos, dl, bills
+    order_keys = sorted(groups, key=lambda k: (0 if sum(x["pending"] for x in groups[k]) > 1e-9 else 1, k[0], k[1]))
+    st.markdown(f"<div class='sdx-h'>📋 Requisition-wise status ({len(order_keys)})</div>", unsafe_allow_html=True)
+    trs = []
+    for k in order_keys:
+        ls = groups[k]
+        rq, rc, pn, sups, pos, dl, bills = _gsum(ls)
+        trs.append(f"<tr><td>{e(str(k[0]))}</td><td><b>{e(k[1])}</b></td><td>{e(str(ls[0]['req_date'] or '')[:10])}</td><td class='n'>{len(ls)}</td>"
+                   f"<td class='n'>{_rq_n(rq)}</td><td class='n' style='color:#059669;font-weight:700'>{_rq_n(rc)}</td>"
+                   f"<td class='n' style='color:#DC2626;font-weight:700'>{_rq_n(pn)}</td><td style='min-width:110px'>{_sd_bar((100.0 * (rq - pn) / rq) if rq else 0)}</td>"
+                   f"<td>{e(', '.join(sups)) or _SD_DASH}</td><td>{e(', '.join(pos)) or _SD_DASH}</td>"
+                   f"<td>{dl}</td><td>{e(' · '.join(bills))}</td></tr>")
+    st.markdown("<div class='sdx-wrap sdx-sc'><table class='sdx-t'><thead><tr><th>Unit</th><th>Req No</th><th>Date</th><th class='n'>Items</th><th class='n'>Requested</th>"
+                "<th class='n'>Received</th><th class='n'>Pending</th><th>Progress</th><th>Supplier</th><th>PO No</th><th>Delivery</th><th>Bill</th></tr></thead><tbody>"
+                + "".join(trs) + "</tbody></table></div>", unsafe_allow_html=True)
+
+    # ---- item-wise detail (pending requisitions first; capped so the page stays fast)
+    st.markdown("<div class='sdx-h'>📂 Requisition detail (item-wise)</div>", unsafe_allow_html=True)
+    CAP = 25
+    if len(order_keys) > CAP:
+        st.caption(f"Prothom {CAP}-ti requisition-er item-wise detail niche. Baki-gulo dekhte upore 'Khujun / Filter' bebohar korun ba Excel / PDF download korun.")
+    for k in order_keys[:CAP]:
+        ls = groups[k]
+        rq, rc, pn, sups, pos, dl, bills = _gsum(ls)
+        with st.expander(f"{k[0]} · Req {k[1]} · {len(ls)} item · pending {pn:g} · {', '.join(sups) if sups else 'supplier nei'}" + (f" · PO {', '.join(pos)}" if pos else "")):
+            rws = []
+            for x in ls:
+                rws.append(f"<tr><td><b>{e(str(x['item_name']))}</b></td><td>{e(str(x['size'] or '-'))}</td><td class='n'>{_rq_n(x['req_qty'])}</td><td class='n'>{_rq_n(x['aud_qty'])}</td>"
+                           f"<td class='n' style='color:#059669;font-weight:700'>{_rq_n(x['rec_qty'])}</td><td class='n' style='color:#DC2626;font-weight:700'>{_rq_n(x['pending'])}</td>"
+                           f"<td>{_sd_status_badge(x['rec_qty'], x['pending'])}</td><td>{e(str(x['sup_show'] or '—'))}</td><td>{e(str(x['po_show'] or '—'))}</td>"
+                           f"<td>{e(str(x['Delivery']))}</td><td>{e(_sd_bill_short(x['bill_label']))}{(' · #' + e(str(x['bill_no']))) if x['bill_no'] else ''}</td></tr>")
+            st.markdown("<div class='sdx-wrap'><table class='sdx-t'><thead><tr><th>Item</th><th>Size</th><th class='n'>Requested</th><th class='n'>Approved</th><th class='n'>Received</th>"
+                        "<th class='n'>Pending</th><th>Status</th><th>Supplier</th><th>PO No</th><th>Delivery</th><th>Bill</th></tr></thead><tbody>"
+                        + "".join(rws) + "</tbody></table></div>", unsafe_allow_html=True)
+
     if not can_set_audit_qty():
         st.caption("Ei role-e delivery / bill status update korte parben na.")
         return
-    labels = {x["id"]: f"{x['req_no']} · {x['item_name']} [{x['size'] or '-'}] · pending {x['pending']:g} · {x['factory_name']}" for x in lines}
-    st.markdown("**🚚 Delivery arrange / bill status**")
+
+    # ---- update: delivery + supplier + PO number, bill status
+    st.markdown("<div class='sdx-h'>🚚 Delivery arrange · Supplier · PO Number · Bill status</div>", unsafe_allow_html=True)
+    rk_list = sorted(groups, key=lambda k: (0 if sum(x["pending"] for x in groups[k]) > 1e-9 else 1, k[0], k[1]))
+    rk = st.selectbox("Kon requisition update korben?", rk_list, key="sd_rk",
+                      format_func=lambda k: f"{k[0]} · Req {k[1]} · {len(groups[k])} item · pending {sum(x['pending'] for x in groups[k]):g}")
+    rl = groups[rk]
+    lab = {x["id"]: f"{x['item_name']} [{x['size'] or '-'}] · pending {x['pending']:g}" for x in rl}
+    tag = re.sub(r"\W+", "_", f"{rk[0]}_{rk[1]}")
+    sup_list = _sd_suppliers()
     c1, c2 = st.columns(2)
-    with c1.form("sd_delivery_form"):
-        rid = st.selectbox("Requisition line", list(labels), format_func=lambda i: labels[i], key="sd_rid_d")
-        dstat = st.selectbox("Delivery status", SD_DELIVERY, key="sd_dstat")
-        eta = st.text_input("ETA / delivery tarikh (jemon 25-Dec-2026)", key="sd_eta")
-        if st.form_submit_button("💾 Delivery save", type="primary"):
-            x = next(z for z in lines if z["id"] == rid)
-            _sd_save_delivery(rid, dstat, eta, x["req_no"], x["item_name"])
-            done("✅ Delivery status save hoyeche.")
-    with c2.form("sd_bill_form"):
-        rid2 = st.selectbox("Requisition line (bill)", list(labels), format_func=lambda i: labels[i], key="sd_rid_b")
-        bstat = st.selectbox("Bill status", SD_BILL, key="sd_bstat")
-        bno = st.text_input("Bill no. (optional)", key="sd_bno")
+    with c1.form(f"sd_delivery_form_{tag}"):
+        st.markdown("**🚚 Delivery / Supplier / PO**")
+        sel = st.multiselect("Kon item (blank = ei requisition-er shob pending item)", list(lab), format_func=lambda i: lab[i], key=f"sd_dsel_{tag}")
+        dstat = st.selectbox("Delivery status", SD_DELIVERY, key=f"sd_dstat_{tag}")
+        eta = st.text_input("ETA / delivery tarikh (jemon 25-Dec-2026)", key=f"sd_eta_{tag}")
+        sp1, sp2 = st.columns(2)
+        sup_pick = sp1.selectbox("Supplier (list theke)", ["—"] + sup_list, key=f"sd_sp_{tag}")
+        sup_new = sp2.text_input("...ba notun Supplier", key=f"sd_sn_{tag}")
+        po_no = st.text_input("PO Number", key=f"sd_po_{tag}", placeholder="jemon PO-2026-045")
+        if st.form_submit_button("💾 Delivery / Supplier / PO save", type="primary"):
+            ids = list(sel) if sel else [x["id"] for x in rl if x["pending"] > 1e-9] or [x["id"] for x in rl]
+            sup_v = sup_new.strip() or (sup_pick if sup_pick != "—" else "")
+            _sd_save_delivery_multi(ids, dstat, eta.strip(), sup_v, po_no.strip(), rk[1], f"{len(ids)} item")
+            done(f"✅ Req {rk[1]}: {len(ids)} item-er delivery / supplier / PO save hoyeche.")
+    with c2.form(f"sd_bill_form_{tag}"):
+        st.markdown("**🧾 Bill status**")
+        sel_b = st.multiselect("Kon item (blank = ei requisition-er shob received item)", list(lab), format_func=lambda i: lab[i], key=f"sd_bsel_{tag}")
+        bstat = st.selectbox("Bill status", SD_BILL, key=f"sd_bstat_{tag}")
+        bno = st.text_input("Bill no. (optional)", key=f"sd_bno_{tag}")
         if st.form_submit_button("💾 Bill status save"):
-            x = next(z for z in lines if z["id"] == rid2)
-            _sd_save_bill(rid2, bstat, bno, x["req_no"], x["item_name"])
-            done("✅ Bill status save hoyeche.")
+            ids = list(sel_b) if sel_b else [x["id"] for x in rl if x["rec_qty"] > 0] or [x["id"] for x in rl]
+            for rid_ in ids:
+                x_ = next(z for z in rl if z["id"] == rid_)
+                _sd_save_bill(rid_, bstat, bno, x_["req_no"], x_["item_name"])
+            _bump_data_version()
+            done(f"✅ Req {rk[1]}: {len(ids)} item-er bill status save hoyeche.")
 
 
 def _pur_bill_status(unit):
