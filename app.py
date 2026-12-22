@@ -45087,7 +45087,7 @@ def _am_monthly_doc(rows, label, dsel):
         itot = [f"Total ({len(items)} item line)", None, None, None, None, None, None, tot["req"], tot["aud"], tot["rec"], tot["pend"], None]
         blocks.append({"unit": u, "sections": [_rp_sec(c_sum, srows, stot, heading="CATEGORY-WISE SUMMARY"),
                                                _rp_sec(c_itm, irows, itot, heading="ITEM-WISE STATUS (category -> requisition -> item)")]})
-    filt = [f"Budget month: {label}", f"Department: {dsel}"]
+    filt = [("Budget month", label), ("Department", dsel)]
     notes = ["Budget month wise: requisition raised in one month for another month's budget is counted under that budget month.",
              "Pending = Audit Approved (or Requested if not yet approved) minus Received. Received % = Received / Audit Approved (or Requested)."]
     return _rp_doc("Monthly Requisition Status (Audit)", "monthly_req_audit", units, label, filt, "L", blocks, notes)
@@ -45622,47 +45622,16 @@ def _am_audit_approve_view():
 
 
 def _am_requisition_section():
-    st.markdown("#### 📑 Requisition & Department Issue Audit")
+    st.markdown("#### 📑 Requisition Tracking Zone")
     fac = _am_unit_pick("amr_fac")
     d1, d2, lab = report_period("amr", default="এই মাস", label="📅 Period (requisition date / issue date)")
-    sub = lazy_tab_select(["🔎 Exceptions", "📋 Requisition vs Issue", "🧬 Req → Issue history", "🔍 Requisition check", "✔️ Audit approve"], "lz_am_ri")
-    if sub == 3:
+    sub = lazy_tab_select(["🔎 Exceptions", "🔍 Requisition check", "✔️ Audit approve"], "lz_am_ri")
+    if sub == 1:
         _am_req_check_view()
-        return
-    if sub == 4:
+    elif sub == 2:
         _am_audit_approve_view()
-        return
-    if sub == 0:
-        _am_exception_panel("amr_x", AM_REQ_CHECKS, fac, d1, d2, _am_can("work"))
-    elif sub == 1:
-        df = _am_req_vs_issue(fac, d1, d2)
-        if df.empty:
-            st.info("Ei period-e requisition nei.")
-            return
-        only = st.checkbox("Shudhu flagged line", value=False, key="amr_only")
-        v = (df[df["Flags"] != ""] if only else df).drop(columns=["_rid"])
-        st.caption("Issued Qty = oi Req/SR No-te same item-er issue transaction-er joma. Remaining = Approved (na thakle Requested) − Received.")
-        st.dataframe(v, hide_index=True, use_container_width=True, height=min(90 + 35 * len(v), 520))
-        export_buttons(v, "requisition_vs_issue", "Requisition vs Issue Audit")
     else:
-        c = st.columns(2)
-        f2 = c[0].selectbox("Unit", list(FACTORIES), key="amr_hf")
-        reqs = [r["req_no"] for r in q_c("SELECT DISTINCT req_no FROM requisition_tracking WHERE factory_name=%s AND COALESCE(req_no,'')<>'' ORDER BY 1 DESC LIMIT 400", (f2,))]
-        rn = c[1].selectbox("Requisition no", reqs, key="amr_hr") if reqs else None
-        if not rn:
-            st.info("Requisition nei.")
-            return
-        lines = _am_req_vs_issue(f2, None, None, rn)
-        st.markdown("**1) Requisition lines**")
-        st.dataframe(lines.drop(columns=["_rid", "Flags"]) if not lines.empty else lines, hide_index=True, use_container_width=True)
-        st.markdown("**2) Receipts linked to this requisition (Supplier Receipt)**")
-        st.dataframe(_am_df("""SELECT t.id AS "TX", t.date AS "Date", t.supplier_name AS "Supplier", t.challan_no AS "Challan", t.item_name AS "Item", k.qty AS "Linked Qty", t.erp_grn_status AS "GRN"
-                               FROM req_receipt_links k JOIN transactions t ON t.id=k.tx_id JOIN requisition_tracking r ON r.id=k.req_id
-                               WHERE r.factory_name=%s AND r.req_no=%s ORDER BY t.id""", (f2, rn)), hide_index=True, use_container_width=True)
-        st.markdown("**3) Issues with this Req/SR No**")
-        st.dataframe(_am_df("""SELECT t.id AS "TX", t.date AS "Issue Date", t.time AS "Time", t.item_name AS "Item", t.qty AS "Issued Qty", t.section AS "Section", t.officer_name AS "By", t.trans_type AS "Type"
-                               FROM transactions t WHERE t.factory_name=%s AND t.req_no=%s AND t.trans_type IN ('Issued','Internal Issue') ORDER BY t.id""", (f2, rn)),
-                     hide_index=True, use_container_width=True)
+        _am_exception_panel("amr_x", AM_REQ_CHECKS, fac, d1, d2, _am_can("work"))
 
 
 def _am_budget_section():
@@ -46440,13 +46409,13 @@ def tab_audit_mgmt():
     st.markdown(f"<div class='am-hero'><div class='ic'>🛡</div><div><div class='t'>WINDY GROUP · Audit Management System</div>"
                 f"<div class='s'>KC & Windy Smart Inventory Management System · Scope: All departments + Store + Purchase · {html_lib.escape(lv)}"
                 f"{' (view only)' if lv == 'Viewer' else ''}</div></div></div>", unsafe_allow_html=True)
-    labels = ["📊 Dashboard", "📦 Physical Stock", "🛒 Purchase & Receipt", "📑 Requisition & Issue", "💰 Budget Audit", "🔁 Requisition Vs Budget",
+    labels = ["📊 Dashboard", "📦 Physical Stock", "📑 Requisition Tracking Zone", "💰 Budget Audit", "🔁 Requisition Vs Budget",
               "🕵 Activity Log", "📝 Findings", "🛠 CAPA", "✅ Correction Center", "🗓 Schedule", "🧾 Reports"]
     if _am_role() == "Store Manager":
         labels.append("⚙ Access")
     sec = lazy_tab_select(labels, "lz_am")
-    fns = {"📊 Dashboard": _am_dashboard, "📦 Physical Stock": _am_stock_section, "🛒 Purchase & Receipt": _am_purchase_section,
-           "📑 Requisition & Issue": _am_requisition_section, "💰 Budget Audit": _am_budget_section, "🔁 Requisition Vs Budget": _am_budget_trail_section,
+    fns = {"📊 Dashboard": _am_dashboard, "📦 Physical Stock": _am_stock_section,
+           "📑 Requisition Tracking Zone": _am_requisition_section, "💰 Budget Audit": _am_budget_section, "🔁 Requisition Vs Budget": _am_budget_trail_section,
            "🕵 Activity Log": _am_activity_section, "📝 Findings": _am_findings_section, "🛠 CAPA": _am_capa_section, "✅ Correction Center": _am_correction_section,
            "🗓 Schedule": _am_schedule_section, "🧾 Reports": _am_reports_section, "⚙ Access": _am_access_section}
     try:
