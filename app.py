@@ -805,8 +805,11 @@ st.markdown("""<style>
 # ============================================================
 #  CONSTANTS
 # ============================================================
-FACTORIES = ["KC Washing Plant", "Windy Washing LTD"]
-ALL_VIEW = "🌟 CONSOLIDATED (Both Factories)"
+FACTORIES = ["KC Washing Plant", "Windy Washing LTD", "Windy Wet & Dry Process Ltd.", "Windy Laundry Ltd."]
+ALL_VIEW = "🌟 CONSOLIDATED (All Units)"
+# Transfer partner of each unit: auto-mirror of new items, shortage auto-transfer and the receipt / stock transfer panels go to this unit.
+UNIT_PARTNER = {FACTORIES[0]: FACTORIES[1], FACTORIES[1]: FACTORIES[0], FACTORIES[2]: FACTORIES[3], FACTORIES[3]: FACTORIES[2]}
+_SHORT_FAC = {FACTORIES[0]: "KC", FACTORIES[1]: "Windy", FACTORIES[2]: "Wet&Dry", FACTORIES[3]: "Laundry"}
 st.markdown("""<style>
 /* ===== Mobile view (phones / small tablets): big tap targets, no iOS zoom, one-column forms ===== */
 @media (max-width: 768px) {
@@ -2284,7 +2287,7 @@ def age_days(start_s, end_s=None):
 
 
 def other_factory(f):
-    return "Windy Washing LTD" if f == "KC Washing Plant" else "KC Washing Plant"
+    return UNIT_PARTNER.get(f) or (FACTORIES[1] if f == FACTORIES[0] else FACTORIES[0])
 
 
 # ---- UOM everywhere: the item's unit (Pcs / Pkt / Box / Yds ...) is shown next to its name in the item pickers and lists.
@@ -3141,7 +3144,7 @@ def local_now():
         return datetime.now(timezone(timedelta(hours=6)))
 
 
-FACTORY_BANNER = {"KC Washing Plant": "#0F766E", "Windy Washing LTD": "#B45309"}
+FACTORY_BANNER = {"KC Washing Plant": "#0F766E", "Windy Washing LTD": "#B45309", "Windy Wet & Dry Process Ltd.": "#1D4ED8", "Windy Laundry Ltd.": "#7C3AED"}
 
 
 def unit_lock_active():
@@ -5581,7 +5584,7 @@ def erp_check_view():
             if not n and is_blank_code(c):
                 continue
             rec = {"Item Name": n, "Size": s, "ERP Code": c}
-            for f, tag in ((FACTORIES[0], "KC"), (FACTORIES[1], "Windy")):
+            for f, tag in ((u_, short_fac(u_)) for u_ in FACTORIES):
                 status, hits, note = ec_lookup(idxs, f, n, s, c)
                 rec[f"{tag} Result"] = VERDICT[status]
                 rec[f"{tag} Note"] = note
@@ -7281,9 +7284,9 @@ def _global_usage_90(ver, today_s):
 
 
 def tab_global_inventory():
-    """Consolidated, read-only inventory overview for both factories."""
+    """Consolidated, read-only inventory overview for all units."""
     st.title("Global Inventory")
-    st.caption("Compare KC and Windy stock, find data issues, and review safe transfer or reorder suggestions.")
+    st.caption("Compare stock of all units, find data issues, and review safe transfer or reorder suggestions.")
     inv = qdf_c("""SELECT factory_name, sl_no, COALESCE(serial_no,'') AS serial_no, COALESCE(prod_id,'') AS prod_id,
                        COALESCE(item_name,'') AS item_name, COALESCE(size,'') AS size,
                        COALESCE(department,'') AS department, COALESCE(category,'') AS category,
@@ -7320,28 +7323,27 @@ def tab_global_inventory():
     global_rows, quality = [], []
     for identity, group in groups.items():
         by_factory = group["rows_by_factory"]
-        kc, windy = by_factory[FACTORIES[0]], by_factory[FACTORIES[1]]
-        records = kc + windy
+        records = [r_ for f_ in FACTORIES for r_ in by_factory[f_]]
         units = {txt(r.get("unit_name") or "Pcs").upper() for r in records}
         uom_mismatch = len(units) > 1
         duplicate_match = any(len(by_factory[f]) > 1 for f in FACTORIES)
         name_conflict = len({norm_name(r["item_name"]) for r in records if txt(r["item_name"])}) > 1
         review = duplicate_match or name_conflict
-        kc_stock, windy_stock = sum_qty(kc, "current_stock"), sum_qty(windy, "current_stock")
-        kc_erp, windy_erp = sum_qty(kc, "erp_stock"), sum_qty(windy, "erp_stock")
+        stock_by = {f_: sum_qty(by_factory[f_], "current_stock") for f_ in FACTORIES}
+        erp_by = {f_: sum_qty(by_factory[f_], "erp_stock") for f_ in FACTORIES}
         value = sum(float(num(r["current_stock"], 0) or 0) * float(num(r["unit_price"], 0) or 0) for r in records)
         if uom_mismatch or review:
             total_stock = erp_total = variance = short_qty = excess_qty = None
         else:
-            total_stock, erp_total = kc_stock + windy_stock, kc_erp + windy_erp
+            total_stock, erp_total = sum(stock_by.values()), sum(erp_by.values())
             variance = total_stock - erp_total
             short_qty, excess_qty = max(erp_total-total_stock, 0), max(total_stock-erp_total, 0)
 
         transfer = None
-        if not uom_mismatch and not review and len(kc) == len(windy) == 1:
+        _have = [f_ for f_ in FACTORIES if len(by_factory[f_]) == 1]
+        if not uom_mismatch and not review and len(_have) >= 2 and all(len(by_factory[f_]) <= 1 for f_ in FACTORIES):
             choices = []
-            for dst, dst_qty, src, src_qty in ((FACTORIES[0], kc_stock, FACTORIES[1], windy_stock),
-                                                (FACTORIES[1], windy_stock, FACTORIES[0], kc_stock)):
+            for dst, dst_qty, src, src_qty in [(a_, stock_by[a_], b_, stock_by[b_]) for a_ in _have for b_ in _have if a_ != b_]:
                 if dst_qty <= 5 and src_qty > 5:
                     qty = min(max(6-dst_qty, 0), max(src_qty-5, 0))
                     if qty > 0:
@@ -7390,7 +7392,7 @@ def tab_global_inventory():
             "_departments":departments, "_categories":categories, "_serials":serials,
             "ERP Code":txt(first["prod_id"]) or "—", "Item":txt(first["item_name"]), "Size":txt(first["size"]) or "—",
             "UOM":", ".join(sorted(units)), "Department":", ".join(departments) or "—", "Category":", ".join(categories) or "—",
-            "KC Stock":kc_stock, "Windy Stock":windy_stock, "Total Stock":total_stock, "ERP Total":erp_total,
+            **{f"{short_fac(f_)} Stock": stock_by[f_] for f_ in FACTORIES}, "Total Stock":total_stock, "ERP Total":erp_total,
             "Variance":variance, "Short Qty":short_qty, "Excess Qty":excess_qty, "Inventory Value (৳)":value,
             "Status":status, "Reorder Suggestion":"; ".join(reorder) or "—",
             "Transfer Suggestion":f"{transfer['qty']:g} {transfer['unit']} · {transfer['source']} → {transfer['dest']}" if transfer else "—",
@@ -7442,11 +7444,12 @@ def tab_global_inventory():
     m[4].metric("Inventory value",f"৳{value_total:,.0f}")
     st.caption("Read-only consolidated view. Quantity totals combine only matching UOMs.")
 
-    cols=["ERP Code","Item","Size","UOM","KC Stock","Windy Stock","Total Stock","ERP Total","Variance","Short Qty","Excess Qty","Inventory Value (৳)","Status","Reorder Suggestion","Transfer Suggestion"]
+    _stk_cols=[f"{short_fac(f_)} Stock" for f_ in FACTORIES]
+    cols=["ERP Code","Item","Size","UOM"]+_stk_cols+["Total Stock","ERP Total","Variance","Short Qty","Excess Qty","Inventory Value (৳)","Status","Reorder Suggestion","Transfer Suggestion"]
     view=pd.DataFrame([{col:item[col] for col in cols} for item in visible])
     if not view.empty:
         st.dataframe(view,hide_index=True,use_container_width=True,height=520,column_config={
-            "KC Stock":st.column_config.NumberColumn(format="%.2f"),"Windy Stock":st.column_config.NumberColumn(format="%.2f"),
+            **{c_:st.column_config.NumberColumn(format="%.2f") for c_ in _stk_cols},
             "Total Stock":st.column_config.NumberColumn(format="%.2f"),"ERP Total":st.column_config.NumberColumn(format="%.2f"),
             "Variance":st.column_config.NumberColumn(format="%.2f"),"Short Qty":st.column_config.NumberColumn(format="%.2f"),
             "Excess Qty":st.column_config.NumberColumn(format="%.2f"),"Inventory Value (৳)":st.column_config.NumberColumn(format="৳ %,.2f")})
@@ -7482,8 +7485,8 @@ def tab_global_inventory():
         details[label]=item
     selected=st.selectbox("Item details",list(details),key="global_item_detail")
     chosen=details[selected]
-    dc1,dc2=st.columns(2,gap="large")
-    for col,factory in ((dc1,FACTORIES[0]),(dc2,FACTORIES[1])):
+    dcs=st.columns(len(FACTORIES),gap="large")
+    for col,factory in zip(dcs,FACTORIES):
         rows=chosen["_by_factory"][factory]
         with col:
             st.markdown(f"**{factory}**")
@@ -12174,16 +12177,20 @@ def budget_manage_panel():
                     st.error("Delete confirm tick korun.")
                 elif delete_budget(r["id"], f"{r['factory_name']} / {r['category_name']}"):
                     done("Budget line deleted.")
-        st.markdown("**➕ Add budget line** (current factory)")
-        a1, a2, a3 = st.columns(3)
+        st.markdown("**➕ Add budget line** — protiti unit-er budget alada")
+        if not brows:
+            st.info(f"{FAC}-e ekhono kono budget line nei. Nicher form theke ei unit-er budget add korun.")
+        _bu = [FAC] if (unit_lock_active() and FAC in FACTORIES) else list(FACTORIES)
+        a0, a1, a2, a3 = st.columns([1.5, 1, 1, 1])
+        n_fac = a0.selectbox("Unit", _bu, index=_bu.index(FAC) if FAC in _bu else 0, key="bud_n_fac")
         n_dept = a1.selectbox("Department", DEPARTMENTS, key="bud_n_dept")
         n_cat = a2.selectbox("Category", CATEGORIES, key="bud_n_cat")
         n_amt = a3.number_input("Allocated (৳)", min_value=0.0, step=100.0, key="bud_n_amt")
         if st.button("➕ Add budget line", key="bud_add"):
             if not pw_ok:
                 st.error("Manager password thik nei.")
-            elif add_budget(FAC, n_dept, n_cat, n_amt):
-                done("Budget line added.")
+            elif add_budget(n_fac, n_dept, n_cat, n_amt):
+                done(f"Budget line added: {n_fac}.")
 
 
 # ------------------------------------------------------------------
@@ -12606,7 +12613,7 @@ def _tab_daily_sheet_inner():
                 uom_list = get_uoms()
                 cur_unit = r["unit_name"] if r["unit_name"] in uom_list else uom_list[0]
                 unit = st.selectbox("UOM", uom_list, index=uom_list.index(cur_unit), key="uom_val")
-                same = st.checkbox("Apply to every item with this name (both factories)", value=True, key="uom_same")
+                same = st.checkbox("Apply to every item with this name (all units)", value=True, key="uom_same")
                 if st.button("Save UOM", key="uom_btn"):
                     if set_uom(fac, r["sl_no"], r["item_name"], unit, same):
                         done("UOM updated.")
@@ -13747,7 +13754,7 @@ STAMP_SQL = """(SELECT COALESCE(MAX(id),0) FROM transactions) AS tx_max,
  (SELECT COUNT(*) FROM inter_factory_transfers) AS tf_n,
  (SELECT COALESCE(MAX(id),0) FROM inter_factory_transfers) AS tf_max,
  (SELECT ROUND(COALESCE(SUM(COALESCE(current_stock,0)),0)::numeric,3)::float8 FROM inventory WHERE factory_name=%s) AS s_a,
- (SELECT ROUND(COALESCE(SUM(COALESCE(current_stock,0)),0)::numeric,3)::float8 FROM inventory WHERE factory_name=%s) AS s_b,
+ (SELECT ROUND(COALESCE(SUM(COALESCE(current_stock,0)),0)::numeric,3)::float8 FROM inventory WHERE factory_name<>%s) AS s_b,
  (SELECT ROUND(COALESCE(SUM(COALESCE(erp_stock,0)),0)::numeric,3)::float8 FROM inventory) AS erp_sum,
  (SELECT COUNT(*) FROM inventory) AS inv_n,
  (SELECT COALESCE(SUM(hashtext(COALESCE(category,'')||'|'||COALESCE(unit_price,0)::text)),0) FROM inventory) AS inv_h,
@@ -13762,7 +13769,7 @@ def bn(x):
 
 
 def short_fac(f):
-    return str(f or "").split()[0] if f else "-"
+    return _SHORT_FAC.get(f) or (str(f or "").split()[0] if f else "-")
 
 
 def _full_rerun():
@@ -13809,7 +13816,7 @@ def ensure_addon_tables():
 
 
 def _stamp_params():
-    return [FACTORIES[0], FACTORIES[1]]
+    return [FACTORIES[0], FACTORIES[0]]      # s_a = first unit stock, s_b = stock of all other units
 
 
 def data_stamp():
@@ -14038,15 +14045,22 @@ def compute_transfer_suggestions(df, low_days=15, src_keep_days=45, dst_target_d
     src_keep_days: suggest moving enough to give A about dst_target_days, never taking B below its own safe level."""
     if df is None or df.empty:
         return []
-    a = df[df["factory_name"] == FACTORIES[0]]
-    b = df[df["factory_name"] == FACTORIES[1]]
-    a = a[~a["ident"].duplicated(keep=False)]
-    b = b[~b["ident"].duplicated(keep=False)]
-    if a.empty or b.empty:
+    _frames = {}
+    for f_ in FACTORIES:
+        x_ = df[df["factory_name"] == f_]
+        _frames[f_] = x_[~x_["ident"].duplicated(keep=False)]
+    _pair_rows = []
+    for i_ in range(len(FACTORIES)):
+        for j_ in range(i_ + 1, len(FACTORIES)):
+            a, b = _frames[FACTORIES[i_]], _frames[FACTORIES[j_]]
+            if not a.empty and not b.empty:
+                _pair_rows += a.merge(b, on="ident", suffixes=("_a", "_b")).to_dict("records")
+    if not _pair_rows:
         return []
+    _best_by_ident = {}
     fields = ("factory_name", "sl_no", "prod_id", "item_name", "size", "unit", "stock", "price", "min_stock", "avg_daily")
     out = []
-    for r in a.merge(b, on="ident", suffixes=("_a", "_b")).to_dict("records"):
+    for r in _pair_rows:
         sides = [{k: r[f"{k}_{s}"] for k in fields} for s in ("a", "b")]
         if is_no_transfer(sides[0]["item_name"]) or is_no_transfer(sides[1]["item_name"]):
             continue                                    # printing items belong to one unit only
@@ -14084,7 +14098,10 @@ def compute_transfer_suggestions(df, low_days=15, src_keep_days=45, dst_target_d
             if best is None or sug["saved_value"] > best["saved_value"]:
                 best = sug
         if best:
-            out.append(best)
+            prev_ = _best_by_ident.get(r["ident"])
+            if prev_ is None or best["saved_value"] > prev_["saved_value"]:
+                _best_by_ident[r["ident"]] = best
+    out = list(_best_by_ident.values())
     out.sort(key=lambda s: (s["dst_cover"] if s["dst_cover"] is not None else 999.0, -s["saved_value"]))
     return out
 
@@ -14873,15 +14890,15 @@ def render_dash_note_board():
         c1, c2, c3 = st.columns([3.2, 1.3, 1])
         text = c1.text_input("নতুন নোট", key=f"note_text_{gen}", max_chars=300,
                              placeholder="যেমন: Windy-তে কাল বিয়ারিং আসবে, ERP-তে এন্ট্রি দিন")
-        unit_opts = ["দুই ইউনিট"] + FACTORIES
+        unit_opts = ["সব ইউনিট"] + FACTORIES
         default_idx = 0
         if my_unit:
-            default_idx = 2 if my_unit == FACTORIES[0] else 1   # note is usually for the OTHER unit's officer
+            default_idx = (2 if my_unit == FACTORIES[0] else 1) if my_unit in FACTORIES[:2] else 0   # note is usually for the OTHER unit's officer
         target = c2.selectbox("কার জন্য", unit_opts, index=default_idx, key=f"note_unit_{gen}")
         if c3.button("📌 নোট রাখুন", key=f"note_add_{gen}", use_container_width=True):
             if not text.strip():
                 st.error("নোট লিখুন।")
-            elif add_dash_note("Both" if target == "দুই ইউনিট" else target, text.strip()):
+            elif add_dash_note("Both" if target == "সব ইউনিট" else target, text.strip()):
                 st.session_state["note_gen"] = gen + 1
                 done("নোট রাখা হয়েছে।")
     else:
@@ -14892,7 +14909,7 @@ def render_dash_note_board():
         notes.sort(key=lambda n: (0 if (my_unit and n["for_unit"] in (my_unit, "Both")) else 1, -int(n["id"])))
         for n in notes:
             mine = bool(my_unit and n["for_unit"] in (my_unit, "Both"))
-            unit_txt = "দুই ইউনিট" if n["for_unit"] == "Both" else short_fac(n["for_unit"])
+            unit_txt = "সব ইউনিট" if n["for_unit"] == "Both" else short_fac(n["for_unit"])
             with st.container(border=True):
                 a, b = st.columns([4.2, 1])
                 a.markdown(f"{'🔔' if mine else '▫️'} **[{html_lib.escape(unit_txt)}]** {html_lib.escape(str(n['note']))}  \n"
@@ -16827,7 +16844,7 @@ def render_login_page():
         mode = "login"
     reg = mode == "register"
     st.markdown('<div class="kc-hero"><div class="t">Smart Inventory</div>'
-                '<div class="s">Windy Washing &amp; KC Washing · Store Inventory &amp; Budget Control</div></div>', unsafe_allow_html=True)
+                '<div class="s">Windy Group · Store Inventory &amp; Budget Control</div></div>', unsafe_allow_html=True)
     left, right = st.columns([46, 54], gap="small")
     with left:
         st.markdown('<div class="kc-panel-marker"></div>', unsafe_allow_html=True)
@@ -32886,25 +32903,32 @@ def _uc_sec_html(df):
 
 def tab_unit_compare():
     st.markdown(_MI_CSS + _UC_CSS, unsafe_allow_html=True)
-    st.markdown("<div class='mi-hero'><div class='t'>🏭 Unit Comparison — KC vs Windy</div>"
-                "<div class='s'>দুই unit পাশাপাশি: খরচ, কেনা, stock, বাজেট, Section সীমা ও সমস্যা — এক মাসের হিসাব, গত মাসের সাথে তুলনাসহ</div></div>",
+    st.markdown("<div class='mi-hero'><div class='t'>🏭 Unit Comparison</div>"
+                "<div class='s'>সব unit পাশাপাশি: খরচ, কেনা, stock, বাজেট, Section সীমা ও সমস্যা — এক মাসের হিসাব, গত মাসের সাথে তুলনাসহ</div></div>",
                 unsafe_allow_html=True)
     y, m = _mi_month_picker("uc")
     units = list(FACTORIES)
     data = _mi_collect(y, m, units)
     label = _mi_label(y, m)
-    a, b = data[units[0]], data[units[1]]
-    tot_issue = a["issue"] + b["issue"]
+    units = [u for u in units if u in data]
+    ds = [data[u] for u in units]
+    if not ds:
+        st.info("Ei mase kono data nei.")
+        return
+    cls_ = ["a", "b", "a", "b"]
+    tot_issue = sum(x["issue"] for x in ds)
+    tot_prev = sum(x["issue_prev"] for x in ds)
+    shorts = [x["short"] for x in ds]
 
     # ---- 1. headline cards
     st.markdown(_uc_head("Overview", f"{label} — issue value at a glance"), unsafe_allow_html=True)
-    cols = st.columns(4)
-    cols[0].markdown(_mi_card(f"{a['short']} — Issue value", _mi_tk(a["issue"]), _mi_delta_html(a["issue"], a["issue_prev"])), unsafe_allow_html=True)
-    cols[1].markdown(_mi_card(f"{b['short']} — Issue value", _mi_tk(b["issue"]), _mi_delta_html(b["issue"], b["issue_prev"])), unsafe_allow_html=True)
-    hi = a if a["issue"] >= b["issue"] else b
+    cols = st.columns(len(ds) + 2)
+    for col, x in zip(cols, ds):
+        col.markdown(_mi_card(f"{x['short']} — Issue value", _mi_tk(x["issue"]), _mi_delta_html(x["issue"], x["issue_prev"])), unsafe_allow_html=True)
+    hi = max(ds, key=lambda x: x["issue"])
     share = (hi["issue"] / tot_issue * 100) if tot_issue > 0 else 0
-    cols[2].markdown(_mi_card("Higher spender", html_lib.escape(hi["short"]) if tot_issue > 0 else "-", f"মোট issue-র {share:.0f}%"), unsafe_allow_html=True)
-    cols[3].markdown(_mi_card("Both units combined", _mi_tk(tot_issue), _mi_delta_html(tot_issue, a["issue_prev"] + b["issue_prev"])), unsafe_allow_html=True)
+    cols[-2].markdown(_mi_card("Higher spender", html_lib.escape(hi["short"]) if tot_issue > 0 else "-", f"মোট issue-র {share:.0f}%"), unsafe_allow_html=True)
+    cols[-1].markdown(_mi_card("All units combined", _mi_tk(tot_issue), _mi_delta_html(tot_issue, tot_prev)), unsafe_allow_html=True)
 
     # ---- 2. side-by-side table, grouped
     def cell(d, key, kind="tk", prev=None, bad_up=True):
@@ -32935,26 +32959,25 @@ def tab_unit_compare():
     ]
     rows_html = ""
     for gname, items_ in groups:
-        rows_html += f"<tr class='g'><td colspan='3'>{gname}</td></tr>"
-        rows_html += "".join(f"<tr><td class='m'>{n}</td><td class='n'>{f(a)}</td><td class='n'>{f(b)}</td></tr>" for n, f in items_)
-    st.markdown(_uc_head("Side-by-side comparison", f"{label} — every figure for both units in one table, last-month change under the value"), unsafe_allow_html=True)
-    st.markdown(f"<table class='uc'><tr><th>Measure</th><th class='n ua'>{html_lib.escape(a['unit'])}</th>"
-                f"<th class='n ub'>{html_lib.escape(b['unit'])}</th></tr>{rows_html}</table>", unsafe_allow_html=True)
+        rows_html += f"<tr class='g'><td colspan='{len(ds) + 1}'>{gname}</td></tr>"
+        rows_html += "".join(f"<tr><td class='m'>{n}</td>" + "".join(f"<td class='n'>{f(x)}</td>" for x in ds) + "</tr>" for n, f in items_)
+    st.markdown(_uc_head("Side-by-side comparison", f"{label} — every figure for all units in one table, last-month change under the value"), unsafe_allow_html=True)
+    st.markdown("<table class='uc'><tr><th>Measure</th>" + "".join(f"<th class='n u{cls_[i % 4]}'>{html_lib.escape(x['unit'])}</th>" for i, x in enumerate(ds))
+                + f"</tr>{rows_html}</table>", unsafe_allow_html=True)
 
     # ---- 3. category-wise chart
-    ca = a["cats"].set_index("category")["used"] if not a["cats"].empty else pd.Series(dtype=float)
-    cb = b["cats"].set_index("category")["used"] if not b["cats"].empty else pd.Series(dtype=float)
-    cmp_df = pd.DataFrame({a["short"]: ca, b["short"]: cb}).fillna(0.0)
+    cmp_df = pd.DataFrame({x["short"]: (x["cats"].set_index("category")["used"] if not x["cats"].empty else pd.Series(dtype=float)) for x in ds}).fillna(0.0)
     if not cmp_df.empty and cmp_df.values.sum() > 0:
         cmp_df["_t"] = cmp_df.sum(axis=1)
         cmp_df = cmp_df.sort_values("_t", ascending=False).drop(columns="_t")
         cmp_df.index = [str(i) if str(i).strip() else "(No category)" for i in cmp_df.index]
-        st.markdown(_uc_head("Issue value by category", f"{a['short']} vs {b['short']} — top 10 categories (Tk)"), unsafe_allow_html=True)
+        st.markdown(_uc_head("Issue value by category", f"{' vs '.join(shorts)} — top 10 categories (Tk)"), unsafe_allow_html=True)
         st.bar_chart(cmp_df.head(10), use_container_width=True)
         with st.expander("সব Category-র তুলনা (টেবিল / Excel / PDF)"):
             full = cmp_df.reset_index().rename(columns={"index": "Category"})
-            full[f"Difference ({b['short']} - {a['short']})"] = full[b["short"]] - full[a["short"]]
-            export_buttons(full.round(0), f"unit_comparison_{label}", f"Category-wise issue value - KC vs Windy - {label}")
+            if len(shorts) == 2:
+                full[f"Difference ({shorts[1]} - {shorts[0]})"] = full[shorts[1]] - full[shorts[0]]
+            export_buttons(full.round(0), f"unit_comparison_{label}", f"Category-wise issue value - {' vs '.join(shorts)} - {label}")
             st.dataframe(full.round(0), use_container_width=True, hide_index=True)
 
     # ---- 4. 6-month trend
@@ -32964,20 +32987,21 @@ def tab_unit_compare():
         months = [_mi_ym(*_mi_shift(y, m, k)) for k in range(-5, 1)]
         pv = tdf.pivot_table(index="ym", columns="factory_name", values="used", aggfunc="sum", fill_value=0).reindex(months, fill_value=0)
         pv.columns = [short_fac(c) for c in pv.columns]
-        pv = pv[[c for c in (a["short"], b["short"]) if c in pv.columns]]
+        pv = pv[[c for c in shorts if c in pv.columns]]
         st.markdown(_uc_head("6-month issue trend", "Month by month, oldest to latest (Tk)"), unsafe_allow_html=True)
         st.line_chart(pv, use_container_width=True)
 
     # ---- 5. top sections
     st.markdown(_uc_head("Top 5 sections by issue value", f"{label} — against each section's monthly limit"), unsafe_allow_html=True)
-    c1, c2 = st.columns(2)
-    for col, d, cls in ((c1, a, "a"), (c2, b, "b")):
-        with col:
-            st.markdown(f"<div class='uc-unit {cls}'>{html_lib.escape(d['unit'])}</div>", unsafe_allow_html=True)
-            if d["secs"].empty:
-                st.caption("Section-এর তথ্য নেই।")
-            else:
-                st.markdown(_uc_sec_html(d["secs"].head(5)), unsafe_allow_html=True)
+    for i0 in range(0, len(ds), 2):
+        grp = list(enumerate(ds))[i0:i0 + 2]
+        for col, (i, x) in zip(st.columns(2), grp):
+            with col:
+                st.markdown(f"<div class='uc-unit {cls_[i % 4]}'>{html_lib.escape(x['unit'])}</div>", unsafe_allow_html=True)
+                if x["secs"].empty:
+                    st.caption("Section-এর তথ্য নেই।")
+                else:
+                    st.markdown(_uc_sec_html(x["secs"].head(5)), unsafe_allow_html=True)
 
 
 # ---------------------------------------------------------------- PAGE 2: EXECUTIVE SUMMARY
@@ -33055,13 +33079,13 @@ def tab_mgmt_pack():
     y, m = _mi_month_picker("mp", default_last=True)   # default = last (closed) month
     label = _mi_label(y, m)
     c = st.columns([1.4, 3])
-    scope = c[0].radio("কোন Unit", ["দুই Unit (KC + Windy)"] + [short_fac(f) for f in FACTORIES], key="mp_scope")
-    units = list(FACTORIES) if scope.startswith("দুই") else [f for f in FACTORIES if short_fac(f) == scope]
+    scope = c[0].radio("কোন Unit", ["সব Unit"] + [short_fac(f) for f in FACTORIES], key="mp_scope")
+    units = list(FACTORIES) if scope.startswith("সব") else [f for f in FACTORIES if short_fac(f) == scope]
     opts = {"summary": "1. Executive Summary", "compare": "2. Unit Comparison", "budget": "3. Budget by Category",
             "sections": "4. Section limits", "trend": "5. ৬ মাসের ধারা + হঠাৎ বাড়া"}
     sel = c[1].multiselect("PDF-এ কী কী থাকবে", list(opts), default=list(opts), format_func=lambda k: opts[k], key="mp_secs")
     if "compare" in sel and len(units) < 2:
-        st.caption("ℹ️ Unit Comparison শুধু দুই Unit বাছলেই আসবে।")
+        st.caption("ℹ️ Unit Comparison শুধু একাধিক Unit বাছলেই আসবে।")
     data = _mi_collect(y, m, units)
     ul = [u for u in units if u in data]
     tot = sum(data[u]["issue"] for u in ul)
