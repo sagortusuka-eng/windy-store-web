@@ -49304,6 +49304,21 @@ def _cso_rp_chem_saving(P):
     return _cso_saving_parts(P["units"], P["d1"], P["d2"])
 
 
+def _cso_audit_copy(doc):
+    """Audit copy of the physical stock saving report: same report without Consumption Basis (KG) and Difference (KG)."""
+    hide = ("Consumption Basis (KG)", "Difference (KG)")
+
+    def trim(sec):
+        keep = [i for i, c in enumerate(sec["cols"]) if c[0] not in hide]
+        return {**sec, "cols": [sec["cols"][i] for i in keep], "rows": [[r[i] for i in keep] for r in sec["rows"]],
+                "total": [sec["total"][i] for i in keep] if sec["total"] else None, "note": None}
+
+    return {**doc, "blocks": [{**b, "sections": [trim(x) for x in b["sections"]]} for b in doc["blocks"]],
+            "kpis": [k for k in doc["kpis"] if k[1] not in ("Consumption Basis", "Difference")],
+            "notes": [n for n in doc["notes"] if not n.startswith(("Consumption Basis =", "Reason for the difference"))]
+            }
+
+
 def _cso_phys_export(units, m1):
     """PDF / print of one month's physical stock saving, built with the Reports tab layout."""
     m2 = _cso_month_end(m1)
@@ -49321,6 +49336,12 @@ def _cso_phys_export(units, m1):
                     lambda: _rp_pdf(doc), f"{slug}.pdf", "application/pdf", sig)
     _cso_export_row("🖨 Physical stock saving - Print (A4 HTML)", "Open the downloaded file in a browser and press Print (or Save as PDF)", "physhtml",
                     lambda: _rp_html(doc).encode("utf-8"), f"{slug}.html", "text/html", sig)
+    adoc = _cso_audit_copy(doc)
+    adoc["notes"] = [n.split(" Difference = ")[0] for n in adoc["notes"]]
+    _cso_export_row("📕 Audit verification copy - PDF (A4)", "Same report without Consumption Basis (KG) and Difference (KG)", "physaudpdf",
+                    lambda: _rp_pdf(adoc), f"Audit_{slug}.pdf", "application/pdf", sig)
+    _cso_export_row("🖨 Audit verification copy - Print (A4 HTML)", "Open the downloaded file in a browser and press Print (or Save as PDF)", "physaudhtml",
+                    lambda: _rp_html(adoc).encode("utf-8"), f"Audit_{slug}.html", "text/html", sig)
 
 
 def rp_req_monthly_bm(P):
