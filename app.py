@@ -4883,7 +4883,7 @@ def tab_transactions():
 
             qc, dc = st.columns(2)
             qty = qc.number_input("Physical Stock" if ttype == OPENING_TYPE else "Quantity",
-                                  min_value=0.0, step=1.0, key=f"tx_qty_{g}")
+                                  min_value=0.0, step=(0.01 if ttype == "Supplier. Rec" else 1.0), key=f"tx_qty_{g}")
             _pack = None
             if ttype == "Supplier. Rec" and item is not None:   # Pkt/Box/Roll question (only for such items)
                 _pack, _pack_bad = _pk_ui(f"tx_pk_{g}_{item['sl_no']}", _pk_states(fac, [item["sl_no"]]).get(int(item["sl_no"])), float(qty))
@@ -11455,9 +11455,16 @@ def tab_requisition():
         rows = _keep
         st.caption(f"📆 {_bmsel.strftime('%B %Y')}-er Budget-e dhora requisition: {len(rows):,} line.")
     _rows_pre = rows
-    term = st.text_input("🔍 Search by Requisition No", key="req_search")
+    term = st.text_input("🔍 Search by Requisition No (ba Challan No)", key="req_search")
+    _ch_qty = {}
     if term.strip():
-        rows = [r for r in rows if term.strip().lower() in str(r["req_no"]).lower()]
+        _ch_qty = _req_challan_qty(FAC, term.strip())
+        if _ch_qty:
+            rows = [r for r in rows if int(r["id"]) in _ch_qty]
+            st.caption(f"📑 Challan {term.strip()} - ei challan-e receive hoyeche {len(_ch_qty)} ta requisition line (shudhu tader dekhano hocche). "
+                       "'Ei challan-e qty' column ei challan-er receive-er poriman.")
+        else:
+            rows = [r for r in rows if term.strip().lower() in str(r["req_no"]).lower()]
     total_pending = sum(r["pending"] for r in rows)
     st.caption(f"Requisitions: {len(rows)} | Fully Received: {sum(r['calc_status'] == 'Fully Received' for r in rows)} | "
                f"Awaiting PO: {sum(not r['has_po'] and r['aud_qty'] > 0 for r in rows)} | Pending Qty: {total_pending:,.2f}")
@@ -11486,6 +11493,8 @@ def tab_requisition():
 
     if _bmsel is not None:
         df.insert(3, "Budget Month", [_bmtxt.get(int(r["id"]), "") for r in rows])
+    if _ch_qty:
+        df.insert(df.columns.get_loc("Received") + 1, "Ei challan-e qty", [_ch_qty.get(int(r["id"]), 0.0) for r in rows])
     st.dataframe(df.style.apply(hl, axis=1), hide_index=True, use_container_width=True, height=380)
     export_buttons(df, "requisition_tracking")
     req_budget_month_box(_rows_all if _bmsel is not None else _rows_pre)
@@ -18768,6 +18777,55 @@ def rename_item_name_only(fac, sl, new_name, reason):
     return True
 
 
+def _cc_req_pending_items(fac, ch, on_challan):
+    """Challan Center > 'Baki item receive': items still open on the requisition(s) this challan was counted under and
+    not yet received on this challan. Returns inventory rows with '_req_pend' (qty still open on the requisition)."""
+    if not ch:
+        return []
+    try:
+        run_once_per_process("req_link_table", ensure_req_link_table)
+        req_ids = [int(r["req_id"]) for r in q("""SELECT DISTINCT k.req_id FROM req_receipt_links k
+                     JOIN transactions t ON t.id = k.tx_id
+                     WHERE t.factory_name=%s AND t.trans_type='Supplier. Rec' AND t.challan_no=%s""", (fac, ch)) if r["req_id"]]
+        if not req_ids:
+            return []
+        nos = [r["req_no"] for r in q("SELECT DISTINCT req_no FROM requisition_tracking WHERE id = ANY(%s)", (req_ids,))]
+        req_lines = q("""SELECT id, prod_id, COALESCE(audit_approved_qty,0) AS aud, COALESCE(req_qty,0) AS rq,
+                                COALESCE(actual_received_qty,0) AS rec
+                         FROM requisition_tracking WHERE factory_name=%s AND req_no = ANY(%s) ORDER BY id""", (fac, nos))
+        out, seen = [], set()
+        for r in req_lines:
+            pid = str(r["prod_id"] or "")
+            aud = float(r["aud"] or 0)
+            pend = (aud if aud > 0 else float(r["rq"] or 0)) - float(r["rec"] or 0)
+            if not pid or pend <= 1e-9:
+                continue
+            hit = [x for x in search_items(fac, pid) if str(x["prod_id"]) == pid]
+            if not hit:
+                continue
+            x = dict(hit[0])
+            sl = int(x["sl_no"])
+            if sl in on_challan or sl in seen:
+                continue
+            seen.add(sl)
+            x["_req_pend"] = pend
+            out.append(x)
+        return out
+    except Exception:
+        return []
+
+
+def _req_challan_qty(fac, challan):
+    """Requisition tab > Challan No search: requisition line id -> qty received under THIS challan only."""
+    try:
+        run_once_per_process("req_link_table", ensure_req_link_table)
+        return {int(r["req_id"]): float(r["qty"] or 0) for r in q("""SELECT k.req_id, SUM(k.qty) AS qty FROM req_receipt_links k
+                     JOIN transactions t ON t.id = k.tx_id
+                     WHERE t.factory_name=%s AND t.trans_type='Supplier. Rec' AND t.challan_no=%s GROUP BY k.req_id""", (fac, challan)) if r["req_id"]}
+    except Exception:
+        return {}
+
+
 def _cc_req_info(lines):
     """Challan Center (read-only): for every received line -> which requisition(s) it was counted under, and what is left over.
     Returns {tx_id: {"text", "linked", "left", "state"}}. state: ok / none / later / closed."""
@@ -18978,12 +19036,18 @@ def _ri_challan_center(view_only=False):
         if not ch:
             st.warning("Ei group-e Challan No nei - age 'Challan header' tab theke Challan No din.")
             return
+        _rq_c = _cc_req_pending_items(fac, ch, on_challan)
         term2 = st.text_input("Item khujun (nam / ERP code / size)", key=f"cc_addterm_{gen}").strip()
         cands = search_items(fac, term2)[:30] if len(term2) >= 2 else []
         lab = {f"{r['item_name']} [{r['size'] or '-'}]{_uom_tag(r)} · {r['prod_id']} · stock {float(r['stock']):g}": r for r in cands}
+        if _rq_c:
+            st.caption(f"📋 Ei challan-er requisition-e ekhono baki ache ({len(_rq_c)} ta item, ei challan-e receive hoyni) - 'Item' dropdown-e 📋 diye dekhano hocche.")
+            _rq_lab = {f"📋 {r['item_name']} [{r['size'] or '-'}]{_uom_tag(r)} · {r['prod_id']} · stock {float(r['stock']):g} · req baki {r['_req_pend']:g}": r
+                       for r in _rq_c}
+            lab = {**_rq_lab, **lab}
         pk = st.selectbox("Item", list(lab) if lab else ["— age item khujun —"], key=f"cc_addpick_{gen}")
         a1, a2, a3 = st.columns([1, 1, 2])
-        aq = a1.number_input("Receive qty", min_value=0.0, step=1.0, format="%g", key=f"cc_addqty_{gen}")
+        aq = a1.number_input("Receive qty", min_value=0.0, step=0.01, format="%g", key=f"cc_addqty_{gen}")
         ar = a2.number_input("Rate (৳)", min_value=0.0, step=1.0, format="%g", key=f"cc_addrate_{gen}",
                              help="Purchase rate (ঐচ্ছিক). 0 রাখলে Unit Price বদলাবে না।")
         tx_date, date_ok = _tx_date_pick(a3, "cc_dt", gen, "cc_date", "Receive")
@@ -21411,7 +21475,7 @@ def _ri_receive_fix():
             lab = st.selectbox("📑 Requisition number", list(ropts), key=f"rcvfix_req_{pick}")
             o = ropts[lab]
             take = st.number_input("Koto qty ei requisition-e dhorben?", min_value=0.0, value=float(min(float(f["remaining_qty"]), o["pend"])),
-                                   step=1.0, format="%g", key=f"rcvfix_qty_{pick}")
+                                   step=0.01, format="%g", key=f"rcvfix_qty_{pick}")
             note = st.text_input("Note (optional)", key=f"rcvfix_note_{pick}")
             if st.button("✅ Requisition number set korun", type="primary", key=f"rcvfix_go_{pick}") and guard():
                 got = rcv_fix_apply(pick, o["id"], take, note)
