@@ -49338,6 +49338,7 @@ def _cso_phys_export(units, m1):
                     lambda: _rp_html(doc).encode("utf-8"), f"{slug}.html", "text/html", sig)
     adoc = _cso_audit_copy(doc)
     adoc["notes"] = [n.split(" Difference = ")[0] for n in adoc["notes"]]
+    adoc["type"] = "Physical Stock Saving Report (Chemical Modification vs Physical)"
     _cso_export_row("📕 Audit verification copy - PDF (A4)", "Same report without Consumption Basis (KG) and Difference (KG)", "physaudpdf",
                     lambda: _rp_pdf(adoc), f"Audit_{slug}.pdf", "application/pdf", sig)
     _cso_export_row("🖨 Audit verification copy - Print (A4 HTML)", "Open the downloaded file in a browser and press Print (or Save as PDF)", "physaudhtml",
