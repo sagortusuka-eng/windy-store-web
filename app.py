@@ -39136,17 +39136,18 @@ def _crm_section_cards(df, tot):
     cards = []
     for s_ in secs:
         g, gl = df[df["section"] == s_], lf[lf["section"] == s_]
-        b, t_, a = float(gl["base_value"].sum()), float(gl["tgt_value"].fillna(gl["base_value"]).sum()), float(gl["act_val"].sum())
+        b, t_, a_lf = float(gl["base_value"].sum()), float(gl["tgt_value"].fillna(gl["base_value"]).sum()), float(gl["act_val"].sum())
         newa = float(g.loc[~g["has_base"], "act_val"].sum())
+        a = a_lf + newa  # total issued from this section (same as the Reports tab); savings below use the like-for-like part only
         pace = tot["pace"]
-        sav = b * pace - a
+        sav = b * pace - a_lf
         over = int(g["state"].isin(["over"]).sum())
-        col = "#DC2626" if (b > 0 and a > b) else ("#D97706" if (b > 0 and a > b * pace) else ("#16A34A" if b > 0 else "#64748B"))
-        pw = min((a / b * 100) if b > 0 else 0, 130) / 1.3
+        col = "#DC2626" if (b > 0 and a_lf > b) else ("#D97706" if (b > 0 and a_lf > b * pace) else ("#16A34A" if b > 0 else "#64748B"))
+        pw = min((a_lf / b * 100) if b > 0 else 0, 130) / 1.3
         tm = min((t_ / b * 100) if b > 0 else 0, 130) / 1.3
         ach = (sav / (b * pace - t_ * pace) * 100) if (b * pace - t_ * pace) > 0 else None
         tp_ = ((1 - t_ / b) * 100) if b > 0 else None                 # Target reduction %  (what management approved)
-        ap_ = ((1 - a / (b * pace)) * 100) if b * pace > 0 else None  # Achieved reduction %  (minus = issued MORE than the baseline)
+        ap_ = ((1 - a_lf / (b * pace)) * 100) if b * pace > 0 else None  # Achieved reduction %  (minus = issued MORE than the baseline)
         ac_ = "#64748B" if ap_ is None else ("#16A34A" if (tp_ is not None and ap_ >= tp_ - 1e-9) else ("#D97706" if ap_ >= 0 else "#DC2626"))
         cards.append(f"<div class='crm-card' style='--c:{col}'><div class='h'><span class='n'>{html_lib.escape(str(s_))}</span>"
                      f"<span class='pl {'late' if col == '#DC2626' else ('part' if col == '#D97706' else ('paid' if col == '#16A34A' else 'unp'))}'>"
@@ -40082,14 +40083,14 @@ def _crm_dept_view(g, mk, sname):
     good = t["bal"] >= 0
     cards = [("🏁", "Baseline Value", _bdt(t["base"]), "last month issue", "#E2E8F0", "#0B2447"),
              ("🎯", "Target Value", _bdt(t["tgt"]), f"target reduction {t['tp']:.1f}%" if t["tp"] is not None else "-", "#DBEAFE", "#1D4ED8"),
-             ("🧾", "Actual Received Value", _bdt(t["act"]), (f"+ new items {_bdt(t['new_act'])}" if t["new_act"] > 0 else "items with baseline"), "#FEF3C7", "#92400E"),
+             ("🧾", "Actual Received Value", _bdt(t["act"] + t["new_act"]), (f"like-for-like {_bdt(t['act'])} + new items {_bdt(t['new_act'])}" if t["new_act"] > 0 else "items with baseline"), "#FEF3C7", "#92400E"),
              ("💰", "Value Balance", ("+" if t["bal"] > 0 else "") + _bdt(t["bal"]), "within target" if good else "over target", "#DCFCE7" if good else "#FEE2E2", "#15803D" if good else "#DC2626"),
              ("🏆", "Achieved Reduction", ap_txt, f"target {t['tp']:.1f}%" if t["tp"] is not None else "no target", "#EDE9FE", "#6D28D9"),
              ("✅", "Items on Target", f"{t['n_met']} / {t['n_tgt']}", f"{t['n_over']} over baseline · {t['n_miss']} behind / missed", "#E0F2FE", "#0B2447")]
     st.markdown("<div class='scx-kpis'>" + "".join(f"<div class='scx-k' style='--bg:{bg};--vc:{vc}'><div class='ic'>{i}</div><div><div class='l'>{l}</div><div class='v'>{v}</div><div class='d'>{s}</div></div></div>"
                                                     for i, l, v, s, bg, vc in cards) + "</div>", unsafe_allow_html=True)
     if stt in ("No Baseline", "Target Not Set"):
-        st.markdown("<div class='crm-al b'><span>🔵</span><div><b>Ei department-er jonno ekhono reduction target set kora hoyni</b> - 'Baseline & Targets → Reduction targets' theke Target Qty boshan.</div></div>", unsafe_allow_html=True)
+        st.markdown(f"<div class='crm-al b'><span>🔵</span><div><b>Ei department-er jonno ekhono reduction target set kora hoyni</b> - 'Baseline & Targets → Reduction targets' theke Target Qty boshan. Ei mashe mot issue hoyeche <b>{_bdt(t['act'] + t['new_act'])}</b>.</div></div>", unsafe_allow_html=True)
     else:
         cls = {"Target Met": "g", "On Track": "g", "Target Missed": "a", "Behind Target": "a", "Above Pace": "a", "Over Baseline": "r"}[stt]
         msg = (f"Target reduction <b>{t['tp']:.1f}%</b> · achieved <b>{ap_txt}</b>. Allowed value {_bdt(t['tgt'])}, received {_bdt(t['act'])} - "
