@@ -49847,6 +49847,53 @@ def wr_ring(parts, center, sub):
             f'<div style="width:74px;height:74px;border-radius:50%;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center">'
             f'<b style="font-size:18px">{center}</b><span style="font-size:11px">{sub}</span></div></div><div>{legend}</div></div>')
 
+def wr_dist_panel(names, cnt, colors, n):
+    """Style distribution: ring plus a full list of every category (zero counts shown too)."""
+    total = sum(cnt)
+    stops, a = [], 0.0
+    for v, c in zip(cnt, colors):
+        b_ = a + (v / total * 100 if total else 0)
+        if v: stops.append(f"{c} {a:.2f}% {b_:.2f}%")
+        a = b_
+    ring = (f'<div style="display:flex;align-items:center;justify-content:center;margin:2px 0 8px">'
+            f'<div style="width:104px;height:104px;border-radius:50%;background:conic-gradient({",".join(stops) or "#e5e7eb 0 100%"});display:flex;align-items:center;justify-content:center">'
+            f'<div style="width:66px;height:66px;border-radius:50%;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center">'
+            f'<b style="font-size:16px">{n}</b><span style="font-size:10px">Total Styles</span></div></div></div>')
+    rows = "".join(
+        f'<div style="display:grid;grid-template-columns:12px 1fr 92px;gap:6px;align-items:center;font-size:12px;margin:4px 0">'
+        f'<span style="width:10px;height:10px;border-radius:3px;background:{c}"></span>'
+        f'<div><div style="white-space:nowrap">{name}</div><div style="background:#eef2f7;border-radius:4px;height:6px;margin-top:2px">'
+        f'<div style="width:{(v / n * 100 if n else 0):.1f}%;background:{c};height:6px;border-radius:4px"></div></div></div>'
+        f'<b style="text-align:right;white-space:nowrap">{v} <span style="color:#64748b;font-weight:600">({(v / n * 100 if n else 0):.0f}%)</span></b></div>'
+        for name, v, c in zip(names, cnt, colors))
+    return ring + rows
+
+
+def wr_buyer_rank_html(d):
+    """Buyers ranked by % of styles at/above the 10% margin (ERP >= R&D x 1.10). Only styles with R&D and ERP entered."""
+    esc = lambda v: html_lib.escape(str(v))
+    j = d[d.status.isin(WR_CATS[2:])]
+    if not len(j):
+        return "No style with both R&D and ERP entered yet."
+    rows = []
+    for buyer, g in j.groupby("buyer"):
+        n = len(g)
+        c10 = int(g.status.isin(WR_CATS[4:]).sum())
+        c20 = int(g.status.isin(WR_CATS[5:]).sum())
+        c30 = int((g.status == WR_CATS[6]).sum())
+        rows.append((str(buyer), n, c10, c20, c30, c10 / n * 100))
+    rows.sort(key=lambda r: (-r[5], -r[1]))
+    out = ""
+    for buyer, n, c10, c20, c30, p in rows:
+        col = "#15803d" if p >= 80 else ("#b45309" if p >= 60 else "#dc2626")
+        out += (f'<div style="display:grid;grid-template-columns:150px 1fr 260px;gap:10px;align-items:center;margin:7px 0">'
+                f'<b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{esc(buyer)}</b>'
+                f'<div style="background:#eef2f7;border-radius:6px;height:18px;overflow:hidden"><div style="width:{p:.1f}%;height:18px;background:{col};border-radius:6px"></div></div>'
+                f'<div style="font-size:12px;white-space:nowrap"><b style="color:{col};font-size:15px">{p:.0f}%</b> '
+                f'<span style="color:#64748b">10%+ {c10}/{n} · 20%+ {c20} · 30%+ {c30}</span></div></div>')
+    return out
+
+
 def wr_dashboard(d, every, month, label, username, md_map=None):
     esc = lambda v: html_lib.escape(str(v))
     st.markdown(f'<div style="background:linear-gradient(105deg,#071d52,#1565c0 70%,#2b86e8);color:#fff;border-radius:14px;padding:10px 16px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">'
@@ -49865,10 +49912,10 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
     if cnt[1]: st.warning(f"{cnt[1]} ta style-e ERP rate nei.")
     u = wr_unit_table(d, label)
     u = u.fillna({c: 0 for c in ["Total Styles", "Plan Qty", "Below Actual Cost", "Potential Loss ($)", "Est. Chemical ($)", "Actual Chemical ($)"]})
-    left, right = st.columns([3, 2])
+    left, right = st.columns([5, 2])
     with left:
         wr_panel("🏭 Unit-wise Performance", wr_html(["Unit", "Total Styles", "Plan Qty", "R&amp;D/DZN", "ERP/DZN", "Below Cost", "Avg Margin", "Potential Loss", "Below 10%", "10%+ Achieved", "20%+ Achieved", "30%+ Achieved"],
-            [[f"<b>{esc(r['Unit'])}</b>", int(r["Total Styles"]), f"{r['Plan Qty']:,.0f}", wr_usd(r["R&D/DZN ($)"]), wr_usd(r["ERP/DZN ($)"]),
+            [[f'<b style="white-space:nowrap">{esc(MD_UNIT_SHORT.get(r["Unit"], r["Unit"]))}</b>', int(r["Total Styles"]), f"{r['Plan Qty']:,.0f}", wr_usd(r["R&D/DZN ($)"]), wr_usd(r["ERP/DZN ($)"]),
               int(r["Below Actual Cost"]), wr_pill(r["Avg Profit on Cost %"]),
               f'<b style="color:{"#dc2626" if r["Potential Loss ($)"] else "#15803d"}">{wr_usd(r["Potential Loss ($)"])}</b>', *wr_margin_cells(d, r["Unit"])] for _, r in u.iterrows()]))
         st.caption("Count (share of styles with R&D and ERP entered). Below 10% = ERP under R&D × 1.10. "
@@ -49879,12 +49926,12 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
         boxes = [("Estimated (Plan Qty)", wr_usd(d.chem_est.sum()), "#1d6fd8"), ("Actual (Actual Qty)", wr_usd(d.chem_act.sum()), "#15803d"),
                  ("Average / DZN", wr_usd(d.chem_est.sum()/w*12) if w else "Pending", "#7c3aed"), ("Estimate vs Last Month", wr_chem_change(d, every, month), "#0891b2")]
         wr_panel("🧪 Chemical Cost – This Month", '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">' + "".join(
-            f'<div style="background:{c}14;border-radius:8px;padding:5px 8px"><div style="font-size:11px;font-weight:700">{t}</div><div style="font-size:16px;font-weight:900;color:{c}">{v}</div></div>'
+            f'<div style="background:{c}14;border-radius:8px;padding:3px 6px"><div style="font-size:10px;font-weight:700;white-space:nowrap">{t}</div><div style="font-size:13px;font-weight:900;color:{c};white-space:nowrap">{v}</div></div>'
             for t, v, c in boxes) + '</div>' + wr_html(["Unit", "Estimated", "Actual"], [[esc(r["Unit"]), wr_usd(r["Est. Chemical ($)"]), wr_usd(r["Actual Chemical ($)"])] for _, r in u.iterrows()]))
         st.button("View Details → Chemical Cost", key="wr_v_chem", on_click=wr_go, args=(5,))
     c1, c2, c3 = st.columns(3)
     with c1:
-        wr_panel("Style Distribution", wr_ring([(names[i], cnt[i], colors[i]) for i in range(7) if cnt[i]], n, "Total Styles"))
+        wr_panel("Style Distribution", wr_dist_panel(names, cnt, colors, n))
     with c2:
         top_ = max([30.0] + [v for v in u["Avg Profit on Cost %"].dropna()])
         bars = "".join(f'<div style="flex:1;display:flex;flex-direction:column;justify-content:flex-end;height:100%;align-items:center">'
@@ -49905,6 +49952,8 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
     st.button("View All → Style-wise Report", key="wr_v_style", on_click=wr_go, args=(3,))
     b = wr_group(d, ["buyer"]).sort_values("Potential Loss ($)", ascending=False)
     wr_head("👥 Buyer-wise Performance")
+    wr_panel("🏆 Buyer Achievement  ·  % of styles at/above 10% margin (ERP ≥ R&amp;D × 1.10)", wr_buyer_rank_html(d))
+    st.caption("Sorted best to lowest. 10%+ = ERP at or above R&D × 1.10; 20%+ and 30%+ are the stricter benchmarks. Share is of styles with R&D and ERP entered.")
     find = st.text_input("Buyer search", key="wr_obs").strip().lower()
     cols = ["Buyer", "Total Styles", "Plan Qty", "R&D/DZN ($)", "ERP/DZN ($)", "Avg Profit on Cost %", "Below Actual Cost", "Below 10%",
             "10% Margin", "20% Margin", "30% Margin", "Potential Loss ($)", "Est. Chemical ($)", "Actual Bulk Cost ($)"]
