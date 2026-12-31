@@ -49725,13 +49725,6 @@ def tab_wash_rate():
         st.error("Login korun."); return
     if st.session_state.get("role") == "Store Manager":
         role, unit = "admin", None
-        with st.expander("Wash Rate access (user-wise)"):
-            u = st.selectbox("User", [r["username"] for r in q("SELECT username FROM users ORDER BY username")], key="wr_au")
-            r = st.selectbox("Module role", ["none","rnd","erp","store","unit_head","head_office"], key="wr_ar")
-            n = st.selectbox("Unit", WR_UNITS, key="wr_an")
-            if st.button("Save access", key="wr_as") and wr_save_access(u, r, n):
-                st.success("Saved.")
-            st.dataframe(qdf("SELECT * FROM wr_access"), hide_index=True)
     else:
         row = q("SELECT role, unit FROM wr_access WHERE username=%s", (username,))
         role, unit = (row[0]["role"], row[0]["unit"]) if row else (None, None)
@@ -49818,7 +49811,7 @@ def wr_unit_table(d, pick):
     if pick == "All Units": u = u.reindex(WR_UNITS)
     return u.reset_index()
 
-WR_NAV = ["🏠 Overview", "📝 Data Input", "👥 Buyer-wise Report", "👕 Style-wise Details", "🏭 Unit Report", "🧪 Chemical Cost Analysis", "📊 Report", "🎯 MD Sir Target"]
+WR_NAV = ["🏠 Overview", "📝 Data Input", "👥 Buyer-wise Report", "👕 Style-wise Details", "🏭 Unit Report", "🧪 Chemical Cost Analysis", "📊 Report", "🎯 MD Sir Target", "🔐 User Access"]
 
 def wr_go(i, buyer=None):
     st.session_state["wr_nav"] = WR_NAV[i]
@@ -49854,7 +49847,7 @@ def wr_ring(parts, center, sub):
             f'<div style="width:74px;height:74px;border-radius:50%;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center">'
             f'<b style="font-size:18px">{center}</b><span style="font-size:11px">{sub}</span></div></div><div>{legend}</div></div>')
 
-def wr_dashboard(d, every, month, label, username):
+def wr_dashboard(d, every, month, label, username, md_map=None):
     esc = lambda v: html_lib.escape(str(v))
     st.markdown(f'<div style="background:linear-gradient(105deg,#071d52,#1565c0 70%,#2b86e8);color:#fff;border-radius:14px;padding:10px 16px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">'
                 f'<div><div style="font-size:12px">KC &amp; Windy Washing Ltd.</div><div style="font-size:19px;font-weight:800">📈 Wash Rate Analysis – Executive Overview</div>'
@@ -49874,10 +49867,10 @@ def wr_dashboard(d, every, month, label, username):
     u = u.fillna({c: 0 for c in ["Total Styles", "Plan Qty", "Below Actual Cost", "Potential Loss ($)", "Est. Chemical ($)", "Actual Chemical ($)"]})
     left, right = st.columns([3, 2])
     with left:
-        wr_panel("🏭 Unit-wise Performance", wr_html(["Unit", "Total Styles", "Plan Qty", "R&amp;D/DZN", "ERP/DZN", "Below Cost", "Avg Margin", "Potential Loss"],
+        wr_panel("🏭 Unit-wise Performance", wr_html(["Unit", "Total Styles", "Plan Qty", "R&amp;D/DZN", "ERP/DZN", "Below Cost", "Avg Margin", "Potential Loss", "MD Sir Target %", "MD Status"],
             [[f"<b>{esc(r['Unit'])}</b>", int(r["Total Styles"]), f"{r['Plan Qty']:,.0f}", wr_usd(r["R&D/DZN ($)"]), wr_usd(r["ERP/DZN ($)"]),
               int(r["Below Actual Cost"]), wr_pill(r["Avg Profit on Cost %"]),
-              f'<b style="color:{"#dc2626" if r["Potential Loss ($)"] else "#15803d"}">{wr_usd(r["Potential Loss ($)"])}</b>'] for _, r in u.iterrows()]))
+              f'<b style="color:{"#dc2626" if r["Potential Loss ($)"] else "#15803d"}">{wr_usd(r["Potential Loss ($)"])}</b>', *wr_md_cells(md_map, r["Unit"])] for _, r in u.iterrows()]))
         st.button("View Details → Unit Report", key="wr_v_unit", on_click=wr_go, args=(4,))
     with right:
         w = d[d.chem.notna()].qty.sum()
@@ -50074,7 +50067,9 @@ def wr_screen(role, unit, ho, username):
         d = d[d.unit == unit]
     if d.empty:
         st.info("Ekhono plan nei. Niche theke monthly plan import korun.")
-        wr_plan_input(ho); return
+        wr_plan_input(ho)
+        if role == "admin": wr_access_panel()
+        return
     base = d                                   # role-scoped plan, all months (used by the MD Sir Target section)
     c1, c2, c3 = st.columns(3)
     month = c1.selectbox("Month", sorted(d.month.unique(), reverse=True), key="wr_month")
@@ -50086,12 +50081,15 @@ def wr_screen(role, unit, ho, username):
     st.markdown("<style>.st-key-wr_nav div[role=radiogroup]{gap:5px}.st-key-wr_nav label{border:1px solid #cfdcf3;border-radius:8px;padding:3px 10px;margin:0;background:#fff;color:#0b2a6f}"
                 ".st-key-wr_nav label p{font-size:12px;font-weight:700;color:inherit}.st-key-wr_nav label>div:first-child{display:none}"
                 ".st-key-wr_nav label:has(input:checked){background:#0b2a6f;color:#fff;border-color:#0b2a6f}</style>", unsafe_allow_html=True)
-    nav = st.radio("Section", WR_NAV, horizontal=True, key="wr_nav", label_visibility="collapsed")
+    nav = st.radio("Section", WR_NAV if role == "admin" else WR_NAV[:8], horizontal=True, key="wr_nav", label_visibility="collapsed")
     if nav == WR_NAV[1]:
         if ho:
             with st.expander("📥 Monthly Wash Plan import"): wr_plan_input(ho)
     if nav == WR_NAV[7]:
         md_target_screen(base, role, ho, unit, username)
+        return
+    if nav == WR_NAV[8]:                      # Store Manager only (role 'admin' = Store Manager in tab_wash_rate)
+        wr_access_panel()
         return
     if not (d.month == month).any():
         if nav == WR_NAV[0]: st.info("Ei filter-e data nei.")
@@ -50099,7 +50097,7 @@ def wr_screen(role, unit, ho, username):
     bulk = qdf("SELECT * FROM wr_bulk")
     every = wr_enrich(wr_analyse(d), bulk)
     d = every[every.month == month]
-    if nav == WR_NAV[0]: wr_dashboard(d, every, month, pick, username)
+    if nav == WR_NAV[0]: wr_dashboard(d, every, month, pick, username, md_map=wr_md_by_unit(base, month))
     if nav == WR_NAV[1]:
         if ho: wr_merchant_form(d, username)
         wr_master(d, role, username)
@@ -50969,6 +50967,35 @@ def _md_stamp():
     except Exception:
         return datetime.now().strftime("%d %b %Y %H:%M")
 
+
+
+# ===================== WASH RATE – OVERVIEW MD TARGET COLUMNS + USER ACCESS PAGE =====================
+def wr_md_by_unit(base, month):
+    """MD Sir target totals per washing unit for the month (role-scoped plan, same rules as the MD section)."""
+    t = md_target()
+    allg = md_prepare(base, t)
+    allg = allg[allg.month == month]
+    return {u: md_totals(allg[allg.unit == u], t) for u in WR_UNITS}
+
+
+def wr_md_cells(md_map, unit_raw):
+    t = (md_map or {}).get(unit_raw)
+    if not t or not t["rated"]:
+        return ['<span style="color:#6b7280">No rated data</span>', '<span style="color:#6b7280">Missing rate</span>']
+    band = md_band(t["pct"])
+    c = MD_BAND_FG[band]
+    return [f'<b style="color:{c}">{t["pct"]:.1f}%</b> <span style="font-size:11px;color:#64748b">({t["ach"]}/{t["rated"]} rated)</span>',
+            f'<span style="background:{MD_BAND_BG[band]};color:{c};border-radius:10px;padding:1px 7px;font-weight:700;font-size:11px">{band}</span>']
+
+
+def wr_access_panel():
+    st.markdown("**🔐 Wash Rate access (user-wise)** – Store Manager ei page theke user-er module role ar unit set korte parben.")
+    u = st.selectbox("User", [r["username"] for r in q("SELECT username FROM users ORDER BY username")], key="wr_au")
+    r = st.selectbox("Module role", ["none", "rnd", "erp", "store", "unit_head", "head_office"], key="wr_ar")
+    n = st.selectbox("Unit", WR_UNITS, key="wr_an")
+    if st.button("Save access", key="wr_as") and wr_save_access(u, r, n):
+        st.success("Saved.")
+    st.dataframe(qdf("SELECT * FROM wr_access"), hide_index=True)
 
 
 active_tab = st.session_state.get(NAV_KEY, TAB_NAMES[0])
