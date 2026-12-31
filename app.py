@@ -49867,10 +49867,12 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
     u = u.fillna({c: 0 for c in ["Total Styles", "Plan Qty", "Below Actual Cost", "Potential Loss ($)", "Est. Chemical ($)", "Actual Chemical ($)"]})
     left, right = st.columns([3, 2])
     with left:
-        wr_panel("🏭 Unit-wise Performance", wr_html(["Unit", "Total Styles", "Plan Qty", "R&amp;D/DZN", "ERP/DZN", "Below Cost", "Avg Margin", "Potential Loss", "MD Sir Target %", "MD Status"],
+        wr_panel("🏭 Unit-wise Performance", wr_html(["Unit", "Total Styles", "Plan Qty", "R&amp;D/DZN", "ERP/DZN", "Below Cost", "Avg Margin", "Potential Loss", "Below 10%", "10%+ Achieved", "20%+ Achieved", "30%+ Achieved"],
             [[f"<b>{esc(r['Unit'])}</b>", int(r["Total Styles"]), f"{r['Plan Qty']:,.0f}", wr_usd(r["R&D/DZN ($)"]), wr_usd(r["ERP/DZN ($)"]),
               int(r["Below Actual Cost"]), wr_pill(r["Avg Profit on Cost %"]),
-              f'<b style="color:{"#dc2626" if r["Potential Loss ($)"] else "#15803d"}">{wr_usd(r["Potential Loss ($)"])}</b>', *wr_md_cells(md_map, r["Unit"])] for _, r in u.iterrows()]))
+              f'<b style="color:{"#dc2626" if r["Potential Loss ($)"] else "#15803d"}">{wr_usd(r["Potential Loss ($)"])}</b>', *wr_margin_cells(d, r["Unit"])] for _, r in u.iterrows()]))
+        st.caption("Count (share of styles with R&D and ERP entered). Below 10% = ERP under R&D × 1.10. "
+                   "10%+ / 20%+ / 30%+ = ERP at or above R&D × 1.10 / 1.20 / 1.30.")
         st.button("View Details → Unit Report", key="wr_v_unit", on_click=wr_go, args=(4,))
     with right:
         w = d[d.chem.notna()].qty.sum()
@@ -50981,6 +50983,25 @@ def wr_md_by_unit(base, month):
     allg = md_prepare(base, t)
     allg = allg[allg.month == month]
     return {u: md_totals(allg[allg.unit == u], t) for u in WR_UNITS}
+
+
+def wr_margin_cells(d, unit_raw):
+    """Unit-wise style counts against the R&D benchmarks (existing wr_category bands; achieved = ERP at/above R&D x 1.10 / 1.20 / 1.30).
+    Share is of styles with both R&D and ERP entered."""
+    x = d[d.unit == unit_raw] if len(d) else d
+    j = x[x["status"].isin(WR_CATS[2:])] if len(x) else x
+    n = len(j)
+    c = j["status"].value_counts() if n else pd.Series(dtype=int)
+    g = lambda k: int(c.get(WR_CATS[k], 0))
+    def cell(v, color):
+        if not n:
+            return '<span style="color:#6b7280">-</span>'
+        return f'<b style="color:{color}">{v}</b> <span style="font-size:11px;color:#64748b">({v / n * 100:.0f}%)</span>'
+    below10 = g(2) + g(3)                       # ERP below R&D x 1.10 (incl. below actual cost)
+    m10 = g(4) + g(5) + g(6)                    # ERP at/above R&D x 1.10
+    m20 = g(5) + g(6)                           # ERP at/above R&D x 1.20
+    m30 = g(6)                                  # ERP at/above R&D x 1.30
+    return [cell(below10, "#dc2626"), cell(m10, "#15803d"), cell(m20, "#15803d"), cell(m30, "#166534")]
 
 
 def wr_md_cells(md_map, unit_raw):
