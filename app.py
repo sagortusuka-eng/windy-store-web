@@ -50177,7 +50177,7 @@ MD_GROUP_COLS = ["Total Styles", "Total Plan Quantity", "Target Achieved Styles"
                  "Target Achievement %", "Avg ERP/DZN ($)", "Avg Gap from Target ($)", "Potential Target Gap ($)", "Performance Status"]
 MD_COUNT_COLS = ["Total Styles", "Total Plan Quantity", "Target Achieved Styles", "Below Target Styles", "Missing Rate Styles"]
 MD_SUB = ["📊 Executive Dashboard", "🏭 Unit-wise", "🧩 Merchant-wise", "👥 Buyer-wise", "👕 Style-wise",
-          "📈 Charts & Top 10", "📄 Reports", "⚙️ Merchant Map & Target"]
+          "📈 Charts & Top 10", "📄 Reports", "⚙️ Merchant Map & Target", "📑 Management PDF"]
 MD_SORTS = ["Lowest Target Achievement %", "Highest Number of Below Target Styles", "Highest Potential Target Gap"]
 
 
@@ -50677,10 +50677,297 @@ def md_target_screen(base, role, ho, unit, username):
         md_charts(g, target)
     elif sub == MD_SUB[6]:
         md_reports(g, target, label, month)
+    elif sub == MD_SUB[8]:
+        md_mgmt_section(base, target, month, ho, unit, username)
     else:
         md_admin_section(base, target, ho, role, username)
     st.caption("All financial values are in USD ($). Potential Target Gap = (target − ERP/DZN) × Plan Qty ÷ 12 for below-target styles only; "
                "it is a potential shortfall, not actual financial loss.")
+
+
+
+# ===================== MD SIR TARGET – MANAGEMENT PDF REPORT (USD) =====================
+# Premium one-file PDF for top management. Combines the MD Sir $/DZN target with the existing profitability categories
+# (Below Actual Cost / Below 10% / 10-30% margin). Nothing here changes stored data.
+MG_NAVY, MG_BLUE, MG_GREEN, MG_RED, MG_AMBER, MG_GREY, MG_LIGHT = "#0b2a6f", "#1d4ed8", "#15803d", "#dc2626", "#b45309", "#6b7280", "#eef4ff"
+
+
+def mg_money(x):
+    return "Pending" if pd.isna(x) else (f"-${abs(x):,.2f}" if x < 0 else f"${x:,.2f}")
+
+
+def mg_is_pct(c):
+    # "Below 10%" / "10% Margin" are style counts (labels), not percentages
+    return "%" in c and not any(t in c for t in ("Below 10%", "10% Margin", "20% Margin", "30% Margin"))
+
+
+def mg_fmt(df):
+    """Format a frame for the PDF: $ for ($) columns, % for real percentage columns, whole numbers for counts."""
+    out = pd.DataFrame(index=df.index)
+    for c in df.columns:
+        v = df[c]
+        if pd.api.types.is_numeric_dtype(v) and not pd.api.types.is_bool_dtype(v):
+            if "($)" in c:
+                out[c] = v.map(mg_money)
+            elif mg_is_pct(c):
+                out[c] = v.map(lambda x: "Pending" if pd.isna(x) else f"{x:.1f}%")
+            else:
+                out[c] = v.map(lambda x: "-" if pd.isna(x) else f"{x:,.0f}" if float(x).is_integer() else f"{x:,.2f}")
+        else:
+            out[c] = v.fillna("-").astype(str)
+    return out
+
+
+def mgmt_lines(base, target, month):
+    """One row per style line for the month: MD target status + the existing profitability category (same rule as Wash Rate)."""
+    allg = md_prepare(base, target)
+    allg = allg[allg.month == month].copy()
+    d = base[base.month == month].copy()
+    d["qty"] = pd.to_numeric(d.qty, errors="coerce").fillna(0.0)
+    p = d.groupby(MD_KEYS, as_index=False).agg(qty=("qty", "sum"), rnd=("rnd", "first"), erp=("erp", "first"), chem=("chem", "first"))
+    p = wr_analyse(p)[MD_KEYS + ["rnd", "status", "total_loss"]].rename(columns={"status": "cost_status"})
+    return allg.merge(p, on=MD_KEYS, how="left")
+
+
+def mg_row(x, label, target):
+    t = md_totals(x, target)
+    cs = x.cost_status if len(x) else pd.Series([], dtype=object)
+    cnt = {k: int((cs == k).sum()) for k in WR_CATS}
+    judged = sum(cnt[k] for k in WR_CATS[2:])
+    # missing ERP / missing R&D never count as loss (the rule the MD target uses too)
+    loss_ok = x[~cs.isin([WR_CATS[0], WR_CATS[1]])] if len(x) else x
+    return {"Unit": label, "Total Styles (Color Wise)": len(x),
+            "Below Actual Cost": cnt[WR_CATS[2]], "Below 10%": cnt[WR_CATS[3]], "10% Margin": cnt[WR_CATS[4]],
+            "20% Margin": cnt[WR_CATS[5]], "30% Margin": cnt[WR_CATS[6]],
+            "Loss-Making Styles %": cnt[WR_CATS[2]] / judged * 100 if judged else float("nan"),
+            "Potential Loss ($)": float(loss_ok.total_loss.sum()) if len(loss_ok) else 0.0,
+            "MD Achieved Styles": t["ach"], "MD Achievement %": t["pct"], "MD Below Styles": t["bel"],
+            "MD Potential Gap ($)": t["pot"], "Missing Rate": t["miss"]}
+
+
+def mg_unit_frame(s, target, units):
+    rows = [mg_row(s[s.unit == u], MD_UNIT_SHORT.get(u, u), target) for u in units]
+    if len(units) > 1:
+        rows.append(mg_row(s, "TOTAL", target))
+    return pd.DataFrame(rows)
+
+
+def mg_buyer_frame(s):
+    b = md_buyer_table(s)
+    return b.sort_values("Target Achievement %", ascending=False, na_position="last").reset_index(drop=True)
+
+
+def mg_merchant_frame(s):
+    return md_group(s, ["merchant"]).rename(columns={"merchant": "Merchant"}).sort_values(
+        "Target Achievement %", ascending=False, na_position="last").reset_index(drop=True)
+
+
+def mg_style_frame(s, merchant):
+    x = s[s.status == MD_BELOW]
+    if merchant != "All merchants":
+        x = x[x.merchant == merchant]
+    x = x.sort_values("pot_gap", ascending=False)
+    return pd.DataFrame({"Unit": x.unit.map(MD_UNIT_SHORT).values, "Buyer": x.buyer.values, "Merchant": x.merchant.values,
+                         "Style": x["style"].values, "Color": x.color.values, "Wash Type": x.wash_type.values,
+                         "Plan Qty": x.qty.values, "ERP/DZN ($)": x.erp.values, "Gap/DZN ($)": x.gap.values,
+                         "Potential Gap ($)": x.pot_gap.values, "Cost Status": x.cost_status.fillna("-").values}).reset_index(drop=True)
+
+
+def mg_pdf_chart(labels, values, colors_list, title, w, h):
+    from reportlab.graphics.shapes import Drawing, String
+    from reportlab.graphics.charts.barcharts import VerticalBarChart
+    from reportlab.lib import colors
+    dr = Drawing(w, h)
+    dr.add(String(4, h - 12, title, fontSize=9, fillColor=colors.HexColor(MG_NAVY)))
+    c = VerticalBarChart()
+    c.x, c.y, c.width, c.height = 40, 22, w - 80, h - 44
+    c.data = [[0.0 if v is None or pd.isna(v) else float(v) for v in values]]
+    c.categoryAxis.categoryNames = list(labels)
+    c.categoryAxis.labels.fontSize = 8
+    c.valueAxis.valueMin, c.valueAxis.valueMax, c.valueAxis.valueStep = 0, 100, 20
+    c.valueAxis.labels.fontSize = 7
+    c.valueAxis.labelTextFormat = "%d%%"
+    c.barLabelFormat = "%.1f%%"
+    c.barLabels.fontSize = 8
+    c.barLabels.nudge = 6
+    for i, col in enumerate(colors_list):
+        c.bars[(0, i)].fillColor = colors.HexColor(col)
+    dr.add(c)
+    return dr
+
+
+def mgmt_pdf(month, scope_label, target, s, units, merchant, inc, username, generated):
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer, KeepTogether
+    W, H = landscape(A4)
+    M = 24
+    usable = W - 2 * M
+    buf = io.BytesIO()
+    ink = colors.HexColor(MG_NAVY)
+    base_s = ParagraphStyle("b", fontName="Helvetica", fontSize=8, leading=10, textColor=colors.HexColor("#0f172a"))
+    h2 = ParagraphStyle("h2", fontName="Helvetica-Bold", fontSize=12, leading=15, textColor=ink, spaceBefore=6, spaceAfter=4)
+    small = ParagraphStyle("s", parent=base_s, fontSize=7, leading=8.5, textColor=colors.HexColor(MG_GREY))
+
+    def grid(df, widths, status_col=None, font=7):
+        cell = ParagraphStyle("c", parent=base_s, fontSize=font, leading=font + 1.6)
+        hcell = ParagraphStyle("hc", parent=cell, fontName="Helvetica-Bold", textColor=colors.white, alignment=1)
+        f = mg_fmt(df)
+        rows = [[Paragraph(escape(str(c)), hcell) for c in f.columns]]
+        rows += [[Paragraph(escape(str(v)), cell) for v in r] for r in f.values.tolist()]
+        t = Table(rows, colWidths=widths, repeatRows=1)
+        st_ = [("BACKGROUND", (0, 0), (-1, 0), ink), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+               ("GRID", (0, 0), (-1, -1), .25, colors.HexColor("#cbd5e1")),
+               ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f5f8ff")]),
+               ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]
+        if status_col in df.columns:
+            ci = list(df.columns).index(status_col)
+            for i, v in enumerate(df[status_col].tolist(), start=1):
+                if v in MD_BAND_BG:
+                    st_.append(("BACKGROUND", (ci, i), (ci, i), colors.HexColor(MD_BAND_BG[v])))
+        if "TOTAL" in df.iloc[:, 0].astype(str).values:
+            ti = int(df.iloc[:, 0].astype(str).tolist().index("TOTAL")) + 1
+            st_ += [("BACKGROUND", (0, ti), (-1, ti), colors.HexColor("#dbe7ff")), ("FONTNAME", (0, ti), (-1, ti), "Helvetica-Bold")]
+        t.setStyle(TableStyle(st_))
+        return t
+
+    def cards(items):
+        lab = ParagraphStyle("kl", parent=base_s, fontName="Helvetica-Bold", fontSize=7.5, leading=10, textColor=colors.HexColor("#334155"))
+        cells = []
+        for label, value, c in items:
+            val = ParagraphStyle("kv", parent=base_s, fontName="Helvetica-Bold", fontSize=15, leading=19, textColor=colors.HexColor(c))
+            cells.append([Paragraph(escape(label), lab), Paragraph(escape(value), val)])
+        t = Table([cells], colWidths=[usable / len(items)] * len(items))
+        style = [("BOX", (0, 0), (-1, -1), .5, colors.HexColor("#cfdcf3")), ("INNERGRID", (0, 0), (-1, -1), .5, colors.HexColor("#cfdcf3")),
+                 ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(MG_LIGHT)), ("TOPPADDING", (0, 0), (-1, -1), 7),
+                 ("BOTTOMPADDING", (0, 0), (-1, -1), 7), ("LEFTPADDING", (0, 0), (-1, -1), 8)]
+        t.setStyle(TableStyle(style))
+        return t
+
+    def on_page(canv, doc):
+        canv.saveState()
+        canv.setFillColor(ink)
+        canv.rect(0, H - 16, W, 16, stroke=0, fill=1)
+        canv.setFillColor(colors.white)
+        canv.setFont("Helvetica-Bold", 7.5)
+        canv.drawString(M, H - 11, "KC & WINDY WASHING LTD.  ·  MD SIR TARGET  ·  WASH PRICE MANAGEMENT REPORT")
+        canv.setFillColor(colors.HexColor(MG_GREY))
+        canv.setFont("Helvetica", 7)
+        canv.drawString(M, 12, f"Confidential - management use only · Generated {generated} by {username} · All values in USD ($)")
+        canv.drawRightString(W - M, 12, f"Page {doc.page}")
+        canv.restoreState()
+
+    t_all = mg_row(s, "TOTAL", target)
+    story = [Paragraph("Wash Price &amp; MD Sir Target – Management Report", ParagraphStyle(
+                 "t", parent=base_s, fontName="Helvetica-Bold", fontSize=18, leading=22, textColor=ink)),
+             Paragraph(escape(f"Month: {month}   ·   Scope: {scope_label}   ·   MD Sir target: ${target:.2f} per DZN"),
+                       ParagraphStyle("st", parent=base_s, fontSize=10, leading=13, textColor=colors.HexColor(MG_GREY))),
+             Spacer(1, 10)]
+    pct_txt = "Pending" if pd.isna(t_all["MD Achievement %"]) else f"{t_all['MD Achievement %']:.1f}%"
+    loss_txt = "Pending" if pd.isna(t_all["Loss-Making Styles %"]) else f"{t_all['Loss-Making Styles %']:.1f}%"
+    story += [cards([("Total Styles (Color Wise)", f"{t_all['Total Styles (Color Wise)']:,}", MG_NAVY),
+                     ("Target Achievement %", pct_txt, MG_GREEN if not pd.isna(t_all["MD Achievement %"]) and t_all["MD Achievement %"] >= 80 else MG_AMBER),
+                     ("Below MD Target (styles)", f"{t_all['MD Below Styles']:,}", MG_RED),
+                     ("Loss-Making Styles (Below Cost)", loss_txt, MG_AMBER),
+                     ("Potential Loss (Profit Analysis)", f"${t_all['Potential Loss ($)']:,.2f}", MG_RED),
+                     ("MD Potential Gap", f"${t_all['MD Potential Gap ($)']:,.2f}", MG_RED)]),
+              Spacer(1, 4),
+              Paragraph(escape(f"Missing ERP rate: {t_all['Missing Rate']} styles (shown in grey, never counted as $0 or as loss)."), small)]
+
+    # 1) unit-wise
+    uf = mg_unit_frame(s, target, units)
+    ucols = ["Unit", "Total Styles (Color Wise)", "Below Actual Cost", "Below 10%", "10% Margin", "20% Margin", "30% Margin",
+             "Loss-Making Styles %", "Potential Loss ($)", "MD Achieved Styles", "MD Achievement %", "MD Below Styles", "MD Potential Gap ($)"]
+    story += [Spacer(1, 8), Paragraph("1. Unit-wise Summary", h2),
+              grid(uf[ucols], [usable * w_ for w_ in [.10, .08, .07, .07, .07, .07, .07, .08, .08, .08, .08, .07, .08]], font=7)]
+    unit_only = uf[uf.Unit != "TOTAL"]
+    if len(unit_only):
+        vals = unit_only["MD Achievement %"].tolist()
+        cols_ = [MD_BAND_FG[md_band(v)] for v in vals]
+        story += [Spacer(1, 6), KeepTogether([mg_pdf_chart(unit_only.Unit.tolist(), vals, cols_,
+                                                          "MD Target Achievement % by unit (rated styles)", usable * .6, 170)])]
+
+    # 2) buyer-wise
+    if "buyer" in inc:
+        bf = mg_buyer_frame(s)
+        bcols = ["Buyer", "Merchant", "Total Styles", "Total Plan Quantity", "Target Achieved Styles", "Below Target Styles",
+                 "Target Achievement %", "Avg ERP/DZN ($)", "Potential Target Gap ($)", "Performance Status"]
+        story += [Spacer(1, 6), Paragraph("2. Buyer-wise Target Achievement", h2),
+                  grid(bf[bcols], [usable * w_ for w_ in [.12, .14, .07, .09, .08, .08, .09, .09, .11, .13]], status_col="Performance Status")]
+
+    # 3) merchant-wise
+    if "merchant" in inc:
+        mf = mg_merchant_frame(s)
+        mcols = ["Merchant", "Total Styles", "Total Plan Quantity", "Target Achieved Styles", "Below Target Styles",
+                 "Target Achievement %", "Avg ERP/DZN ($)", "Avg Gap from Target ($)", "Potential Target Gap ($)", "Performance Status"]
+        story += [Spacer(1, 6), KeepTogether([Paragraph("3. Merchant-wise Target Achievement", h2),
+                  grid(mf[mcols], [usable * w_ for w_ in [.16, .07, .10, .09, .09, .10, .09, .10, .10, .10]], status_col="Performance Status")])]
+
+    # 4) style list
+    if "style" in inc:
+        sf = mg_style_frame(s, merchant)
+        label = "All merchants" if merchant == "All merchants" else merchant
+        story += [Spacer(1, 6), Paragraph(escape(f"4. Style-wise: Below MD Target ({label})"), h2),
+                  Paragraph(escape(f"{len(sf):,} style lines below ${target:.2f}/DZN · potential gap ${sf['Potential Gap ($)'].sum():,.2f} (potential, not actual loss). Sorted by potential gap."), small),
+                  Spacer(1, 3)]
+        if len(sf):
+            story.append(grid(sf, [usable * w_ for w_ in [.06, .10, .12, .08, .10, .08, .08, .09, .09, .10, .10]]))
+        else:
+            story.append(Paragraph("No style is below the target in this selection.", base_s))
+
+    # notes
+    story += [Spacer(1, 10), KeepTogether([Paragraph("Definitions", h2), Paragraph(escape(
+        f"Target Achievement % = styles at or above ${target:.2f}/DZN ÷ styles with an ERP rate entered (missing rates excluded). "
+        "Loss-Making Styles % = styles with ERP below actual R&D cost ÷ styles with both R&D and ERP entered. "
+        "Potential Loss = profitability shortfall vs R&D cost (Wash Rate module rule). "
+        "MD Potential Gap = (target − ERP/DZN) × plan qty ÷ 12 for below-target styles. Both are potential figures, not actual financial loss."), small)])]
+
+    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=M, rightMargin=M, topMargin=30, bottomMargin=30,
+                            title="MD Sir Target - Management Report", author="KC & Windy Washing Ltd.")
+    doc.build(story, onFirstPage=on_page, onLaterPages=on_page)
+    return buf.getvalue()
+
+
+def md_mgmt_section(base, target, month, ho, unit, username):
+    st.markdown("**📑 Management PDF** – one premium report for top management. Pick the scope and sections, then download.")
+    if ho:
+        scope = st.selectbox("Report scope", ["All Washing Units"] + WR_UNITS, key="mg_scope",
+                             format_func=lambda u: u if u == "All Washing Units" else MD_UNIT_SHORT.get(u, u))
+    else:
+        scope = "All Washing Units"
+        st.caption(f"Report covers your unit scope ({unit or 'your access'}).")
+    c1, c2, c3 = st.columns(3)
+    inc = []
+    if c1.checkbox("Buyer-wise achievement", True, key="mg_inc_b"): inc.append("buyer")
+    if c2.checkbox("Merchant-wise achievement", True, key="mg_inc_m"): inc.append("merchant")
+    if c3.checkbox("Style-wise below-target list", True, key="mg_inc_s"): inc.append("style")
+    s = mgmt_lines(base, target, month)
+    if scope != "All Washing Units":
+        s = s[s.unit == scope]
+    merch_opts = ["All merchants"] + sorted(s.merchant.unique())
+    merchant = st.selectbox("Merchant for the style list (click-through filter)", merch_opts, key="mg_merch")
+    units = WR_UNITS if scope == "All Washing Units" else [scope]
+    preview = mg_unit_frame(s, target, units)
+    st.dataframe(mg_fmt(preview[["Unit", "Total Styles (Color Wise)", "Below Actual Cost", "Below 10%", "10% Margin", "20% Margin",
+                                 "30% Margin", "Loss-Making Styles %", "Potential Loss ($)", "MD Achieved Styles", "MD Achievement %",
+                                 "MD Below Styles", "MD Potential Gap ($)"]]), hide_index=True, use_container_width=True)
+    if not s.empty:
+        label = "All Washing Units" if scope == "All Washing Units" else scope
+        pdf = mgmt_pdf(month, label, target, s, units, merchant, inc, username,
+                       _md_stamp())
+        st.download_button("📑 Download Management PDF", pdf, f"MD_Sir_Target_Management_{month}_{scope.replace(' ', '_')}.pdf",
+                           key="mg_pdf_dl", type="primary", use_container_width=True)
+    else:
+        st.info("No style lines for this month and scope.")
+
+
+def _md_stamp():
+    try:
+        return local_now().strftime("%d %b %Y %H:%M")
+    except Exception:
+        return datetime.now().strftime("%d %b %Y %H:%M")
 
 
 
