@@ -49669,6 +49669,7 @@ def wr_schema():
         "CREATE TABLE IF NOT EXISTS wr_access(username TEXT PRIMARY KEY, role TEXT, unit TEXT)"):
         run(sql)
     run("ALTER TABLE wr_plan ADD COLUMN IF NOT EXISTS dev_unit TEXT")
+    run("ALTER TABLE wr_plan ADD COLUMN IF NOT EXISTS merchant TEXT")
     get_conn().commit()
 
 @tx
@@ -49678,6 +49679,8 @@ def wr_save_plan(rows):
     # next month's import keeps the development unit already set for the same buyer + style
     run("UPDATE wr_plan p SET dev_unit=(SELECT o.dev_unit FROM wr_plan o WHERE o.buyer=p.buyer AND o.style=p.style "
         "AND o.dev_unit IS NOT NULL ORDER BY o.id DESC LIMIT 1) WHERE p.dev_unit IS NULL")
+    run("UPDATE wr_plan p SET merchant=(SELECT o.merchant FROM wr_plan o WHERE o.buyer=p.buyer AND o.style=p.style "
+        "AND o.merchant IS NOT NULL ORDER BY o.id DESC LIMIT 1) WHERE p.merchant IS NULL")
 
 @tx
 def wr_save_edits(changes):
@@ -49804,7 +49807,7 @@ def wr_report_pdf(title, f):
               style=[("GRID", (0,0), (-1,-1), .3, colors.grey), ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#cfe2ff"))])])
     return b.getvalue()
 
-WR_COLS = ["unit", "dev_unit", "buyer", "style", "color", "wash_type", "qty", "rnd", "erp", "chem", "total_loss", "status"]
+WR_COLS = ["unit", "dev_unit", "merchant", "buyer", "style", "color", "wash_type", "qty", "rnd", "erp", "chem", "total_loss", "status"]
 
 def wr_chem_change(d, every, month):
     prev = every[every.month == str(pd.Period(month, "M") - 1)].chem_est.sum()
@@ -49859,9 +49862,9 @@ def wr_dashboard(d, every, month, label, username):
     wr_head("Monthly Summary"); wr_table(mm)
     wr_head("Chemical Cost Trend (USD)"); st.line_chart(mm.set_index("Month")[["Est. Chemical ($)", "Actual Chemical ($)"]])
 
-WR_EDIT = {"admin": ["dev_unit", "rnd", "erp", "chem", "act_qty", "act_cost", "remarks"], "rnd": ["rnd", "remarks"],
-           "erp": ["erp"], "store": ["chem", "act_qty", "act_cost", "remarks"], "head_office": ["dev_unit"]}
-WR_HEAD = {"unit": "Unit", "dev_unit": "Development Unit", "buyer": "Buyer", "style": "Style", "color": "Color", "wash_type": "Wash Type",
+WR_EDIT = {"admin": ["merchant", "dev_unit", "rnd", "erp", "chem", "act_qty", "act_cost", "remarks"], "rnd": ["rnd", "remarks"],
+           "erp": ["erp"], "store": ["chem", "act_qty", "act_cost", "remarks"], "head_office": ["merchant", "dev_unit"]}
+WR_HEAD = {"unit": "Unit", "dev_unit": "Development Unit", "buyer": "Buyer", "merchant": "Merchant", "style": "Style", "color": "Color", "wash_type": "Wash Type",
            "qty": "Plan Qty", "rnd": "R&D Cost/DZN ($)", "erp": "ERP Rate/DZN ($)", "chem": "Chemical Cost/DZN ($)",
            "act_qty": "Actual Bulk Qty", "act_cost": "Actual Bulk Cost ($)", "remarks": "Remarks", "saved": "Saved Status"}
 
@@ -49870,7 +49873,7 @@ def wr_master(d, role, username):
     keys = ["unit", "buyer", "style", "color", "wash_type"]
     g = d.groupby(keys, as_index=False, sort=True).agg(
         ids=("id", list), qty=("qty", "sum"), dev_unit=("dev_unit", "first"), rnd=("rnd", "first"), erp=("erp", "first"),
-        chem=("chem", "first"), remarks=("remarks", "first"))
+        chem=("chem", "first"), merchant=("merchant", "first"), remarks=("remarks", "first"))
     act = d.groupby(keys)[["act_qty", "act_cost"]].sum(min_count=1).reset_index()
     g = g.merge(act, on=keys)
     g["remarks"] = g.remarks.fillna("")
@@ -49910,7 +49913,7 @@ def wr_master(d, role, username):
             if c in ("act_qty", "act_cost"):
                 if pd.notna(v): bulk.append((ids, c, float(v)))
                 continue
-            v = None if pd.isna(v) else (str(v) if c in ("remarks", "dev_unit") else float(v))
+            v = None if pd.isna(v) else (str(v) if c in ("remarks", "dev_unit", "merchant") else float(v))
             changes += [(int(x), c, str(o), v, username) for x in ids]
     if not changes and not bulk:
         st.info("Kono poriborton nei."); return
@@ -49925,6 +49928,64 @@ def wr_master(d, role, username):
         st.rerun()
     else:
         st.error("Save hoy ni. Permission ba database check korun.")
+
+def wr_merchant_form(d, username):
+    with st.expander("👤 Buyer অনুযায়ী Merchant name দিন"):
+        with st.form("wr_mform", border=False, enter_to_submit=False):
+            b = st.selectbox("Buyer", sorted(d.buyer.unique()), key="wr_mb")
+            name = st.text_input("Merchant name", key="wr_mn").strip()
+            if st.form_submit_button("💾 Save") and name:
+                rows = d[d.buyer == b]
+                if wr_save_edits([(int(i), "merchant", str(o), name, username) for i, o in zip(rows.id, rows.merchant)]):
+                    st.session_state["wr_msg"] = "Merchant name saved."; st.rerun()
+
+def wr_status_cards(x, extra):
+    s = x.assign(o=x.status.map(WR_CATS.index)).sort_values("o").drop_duplicates(["unit", "style", "color"])
+    n = len(s)
+    wr_cards(extra + [(c, f"{(s.status == c).sum()} ({(s.status == c).sum()/n:.0%})", col) for c, col in zip(WR_CATS, WR_COLORS)])
+
+def wr_buyer_report(d):
+    d = d.assign(merchant=d.merchant.fillna("").replace("", "Not set"))
+    m = st.selectbox("Merchant", ["All"] + sorted(d.merchant.unique()), key="wr_merch")
+    if m != "All": d = d[d.merchant == m]
+    wr_head("Merchant / Buyer অবস্থা"); wr_table(wr_group(d, ["merchant", "buyer"]))
+    b = st.selectbox("Buyer select করুন", sorted(d.buyer.unique()), key="wr_buyer")
+    x = d[d.buyer == b]
+    wr_head(f"Buyer Dashboard - {html_lib.escape(str(b))}")
+    wr_status_cards(x, [("Total Style", len(x.drop_duplicates(["unit", "style", "color"])), "#1565c0"),
+        ("Plan Qty", f"{x.qty.sum():,.0f}", "#1565c0"), ("Potential Loss", f"${x.total_loss.sum():,.2f}", "#e11d48"),
+        ("Est. Chemical Cost", f"${x.chem_est.sum():,.2f}", "#15803d"), ("Actual Bulk Cost", f"${x.act_cost.sum():,.2f}", "#6d28d9")])
+    label = x["style"] + " / " + x.color
+    c1, c2 = st.columns(2)
+    with c1:
+        st.caption("R&D Cost vs ERP Rate (USD/DZN)")
+        rates = x.assign(Style=label).groupby("Style")[["rnd", "erp"]].mean().rename(columns=WR_LABEL)
+        try:
+            st.bar_chart(rates, stack=False)
+        except TypeError:          # older Streamlit has no side-by-side bars
+            st.line_chart(rates)
+    with c2:
+        st.caption("Profitability: Profit on Cost %")
+        st.bar_chart(x.assign(Style=label).groupby("Style")[["profit_on_cost_pct"]].mean().rename(columns=WR_LABEL))
+    wr_head("Style-wise Report"); wr_table(x[WR_COLS + ["loss_per_dzn", "profit_on_cost_pct", "act_cost"]])
+    wr_style_analysis(x, "wr_by")
+
+def wr_style_analysis(d, key):
+    wr_head("Style Cost ও Profitability Analysis", "#6d28d9")
+    name = d.unit + " | " + d.buyer + " | " + d["style"] + " | " + d.color + " | " + d.wash_type
+    pick = st.selectbox("Style select করুন", sorted(name.unique()), key=key)
+    x = d[name == pick]; r = x.iloc[0]
+    money = lambda v: "Pending" if pd.isna(v) else f"${v:,.3f}"
+    wr_cards([("R&D Cost/DZN", money(r.rnd), "#1565c0"), ("ERP Rate/DZN", money(r.erp), "#1565c0"),
+              ("Status", r.status, WR_COLORS[WR_CATS.index(r.status)]),
+              ("Achieved Profit on Cost", "Pending" if pd.isna(r.profit_on_cost_pct) else f"{r.profit_on_cost_pct:.1f}%", "#15803d"),
+              ("10% Target", money(r.target_10), "#16a34a"), ("20% Target", money(r.target_20), "#0ea5e9"),
+              ("30% Target", money(r.target_30), "#166534"), ("Loss/DZN", money(r.loss_per_dzn), "#e11d48"),
+              ("Total Loss", f"${x.total_loss.sum():,.2f}", "#e11d48"), ("Plan Qty", f"{x.qty.sum():,.0f}", "#1565c0"),
+              ("Chemical/DZN", money(r.chem), "#15803d"), ("Actual Bulk Cost", money(x.act_cost.sum(min_count=1)), "#6d28d9")])
+    if pd.notna(r.rnd):
+        st.bar_chart(pd.DataFrame({"USD/DZN": [r.rnd, r.erp, r.target_10, r.target_20, r.target_30]},
+                     index=["1 R&D", "2 ERP", "3 Target 10%", "4 Target 20%", "5 Target 30%"]))
 
 def wr_screen(role, unit, ho, username):
     d = qdf("SELECT * FROM wr_plan")
@@ -49954,12 +50015,13 @@ def wr_screen(role, unit, ho, username):
     every = wr_enrich(wr_analyse(d), bulk)
     d = every[every.month == month]
     with t_over: wr_dashboard(d, every, month, pick, username)
-    with t_data: wr_master(d, role, username)
-    with t_buyer:
-        wr_table(wr_group(d, ["buyer"]))
-        x = st.selectbox("Buyer select korun", sorted(d.buyer.unique()), key="wr_buyer")
-        wr_table(d[d.buyer == x][WR_COLS + ["chem_est", "act_cost"]])
-    with t_style: wr_table(d[WR_COLS + ["chem_est", "chem_act", "act_qty", "act_cost"]])
+    with t_data:
+        if ho: wr_merchant_form(d, username)
+        wr_master(d, role, username)
+    with t_buyer: wr_buyer_report(d)
+    with t_style:
+        wr_table(d[WR_COLS + ["chem_est", "chem_act", "act_qty", "act_cost"]])
+        wr_style_analysis(d, "wr_st")
     with t_unit: wr_table(wr_unit_table(d, pick))
     with t_chem:
         wr_cards([("Estimated (plan qty)", f"${d.chem_est.sum():,.2f}", "#1565c0"), ("Actual (actual qty)", f"${d.chem_act.sum():,.2f}", "#15803d"),
@@ -49972,7 +50034,7 @@ def wr_screen(role, unit, ho, username):
         if "at" in hist: hist["at"] = hist["at"].astype(str)
         reports = {
             "Executive Summary": lambda: pd.DataFrame(wr_summary(d, pick).items(), columns=["Particulars", "Value"]).astype(str),
-            "Unit-wise": lambda: wr_group(d, ["unit"]), "Buyer-wise": lambda: wr_group(d, ["buyer"]),
+            "Unit-wise": lambda: wr_group(d, ["unit"]), "Merchant-wise": lambda: wr_group(d.fillna({"merchant": "Not set"}), ["merchant", "buyer"]), "Buyer-wise": lambda: wr_group(d, ["buyer"]),
             "Style-wise Detailed": lambda: d[WR_COLS],
             "Chemical Cost": lambda: d[["unit", "buyer", "style", "color", "wash_type", "qty", "chem", "chem_est", "act_qty", "chem_act", "chem_rem"]],
             "Actual Bulk Cost": lambda: hist.drop(columns=["id"]),
