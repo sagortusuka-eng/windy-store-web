@@ -52538,9 +52538,8 @@ def rp_pdf(meta, R, generated, username):
         ("20% Profit Margin", f"{tot['m20']} · {tot['m20'] / tot['judged'] * 100 if tot['judged'] else 0:.1f}%", "share of judged styles", "#0d9488"),
         ("30% Profit Margin", f"{tot['m30']} · {tot['m30'] / tot['judged'] * 100 if tot['judged'] else 0:.1f}%", "share of judged styles", "#15803d")]))
     story += [Spacer(1, 10)]
-    fin_df = pd.DataFrame(R["fin"], columns=["Key Financial Summary", "Value (USD)"])
-    story += [KeepTogether([Paragraph("Key Financial Summary (projected values unless marked actual)", h2), grid(fin_df, [0.6, 0.4])]), Spacer(1, 8)]
-    story += [Paragraph("Important Management Observations", h2)] + [Paragraph("• " + xesc(o.replace("&#36;", "$")), body) for o in R["OBS"]]
+    fin_items = [(name, str(v).replace("&#36;", "$"), sub, c) for (_, v), (_, name, sub, c) in zip(R["fin"], FIN_CARD_META)]
+    story += [KeepTogether([Paragraph("Key Financial Summary", h2), kcards(fin_items)]), Spacer(1, 8)]
     story.append(PageBreak())
 
     ucols = ["Unit", "Total Styles", "Total Plan Quantity", "Avg ERP Rate/DZN ($)", "Avg R&D Actual Cost/DZN ($)", "Avg Actual Bulk Cost/DZN ($)",
@@ -52633,6 +52632,69 @@ def rp_reset():
     st.session_state["rp_view"] = False
 
 
+FIN_CARD_META = [("📦", "Total Plan Quantity", "Plan quantity (pcs)", "#1d4ed8"),
+                 ("💰", "Projected Revenue", "Projected · ERP × Qty ÷ 12", "#15803d"),
+                 ("🔻", "Total Potential Loss Value", "Actual cost loss", "#dc2626"),
+                 ("🧪", "Projected Chemical Cost", "Projected · Chem × Qty ÷ 12", "#0d9488"),
+                 ("📊", "Chemical Cost % of Revenue", "Chemical ÷ revenue", "#b45309")]
+
+
+def rp_fin_cards(fin):
+    """Key financial summary as premium cards. Values arrive HTML-safe from rp_build."""
+    cards = ""
+    for (lbl, val), (ic, name, sub, c) in zip(fin, FIN_CARD_META):
+        cards += (f'<div style="background:linear-gradient(160deg,#ffffff,{c}14);border:1px solid {c}55;border-top:4px solid {c};'
+                  f'border-radius:14px;padding:12px 14px;box-shadow:0 4px 12px #0b2a6f10">'
+                  f'<div style="font-size:12px;font-weight:800;color:#334155">{ic} {html_lib.escape(name)}</div>'
+                  f'<div style="font-size:24px;font-weight:900;color:{c};margin:4px 0 2px;line-height:1.15">{val}</div>'
+                  f'<div style="font-size:11px;color:#64748b">{html_lib.escape(sub)}</div></div>')
+    return ('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:6px 0 14px">'
+            + cards + '</div>')
+
+
+def rp_unit_html(U):
+    """Unit-wise Summary as a formatted management table. Counts coloured by category; total row highlighted."""
+    esc = lambda v: html_lib.escape(str(v))
+    head = [("Unit", None), ("Total Styles", "n"), ("Total Plan Quantity", "n"), ("Avg ERP Rate/DZN ($)", "usd"),
+            ("Avg R&D Actual Cost/DZN ($)", "usd"), ("Avg Actual Bulk Cost/DZN ($)", "usd"),
+            ("Below Actual Cost Styles", "below"), ("Below 10% Styles", "b10"), ("10% Margin Styles", "m10"),
+            ("20% Margin Styles", "m20"), ("30% Margin Styles", "m30"), ("Projected Revenue ($)", "usd"),
+            ("Potential Loss Value ($)", "loss"), ("Projected Chemical Cost ($)", "usd"), ("Chemical Cost % of Revenue", "pct")]
+    cat_c = {"Below Actual Cost Styles": RP_CLR["below"], "Below 10% Styles": RP_CLR["b10"], "10% Margin Styles": RP_CLR["m10"],
+             "20% Margin Styles": RP_CLR["m20"], "30% Margin Styles": RP_CLR["m30"]}
+    def fmt(v, kind):
+        if v is None or pd.isna(v):
+            return "-"
+        if kind == "n":
+            return f"{v:,.0f}"
+        if kind == "pct":
+            return f"{v:.1f}%"
+        return f"&#36;{v:,.2f}"
+    th = "".join(f'<th style="background:#0b2a6f;color:#fff;padding:9px 8px;font-size:11px;font-weight:800;text-align:{"left" if i == 0 else "right"};white-space:nowrap">{esc(h)}</th>'
+                 for i, (h, _) in enumerate(head))
+    rows = ""
+    for i, (_, r) in enumerate(U.iterrows()):
+        total = r["Unit"] == "Total Consolidated"
+        bg = "#dbeafe" if total else ("#ffffff" if i % 2 == 0 else "#f5f8ff")
+        fw = "font-weight:900;color:#0b2a6f;" if total else ""
+        cells = ""
+        for h, kind in head:
+            if kind is None:
+                txt = esc("Total" if total else MD_UNIT_SHORT.get(r[h], r[h]))
+                cells += f'<td style="padding:9px 8px;font-weight:800;color:#0b2a6f;white-space:nowrap">{txt}</td>'
+                continue
+            v = r[h]
+            col = cat_c.get(h, "#1f2937")
+            if kind in ("below", "b10", "m10", "m20", "m30"):
+                col = col if (not pd.isna(v) and v > 0) else "#9ca3af"
+            if kind == "loss":
+                col = RP_CLR["below"] if (not pd.isna(v) and v > 0) else "#15803d"
+            cells += f'<td style="padding:9px 8px;text-align:right;color:{col};font-weight:700;white-space:nowrap">{fmt(v, kind)}</td>'
+        rows += f'<tr style="background:{bg};{fw}border-bottom:1px solid #e2e8f0">{cells}</tr>'
+    return ('<div style="overflow-x:auto;border:1px solid #cfdcf3;border-radius:14px;box-shadow:0 4px 14px #0b2a6f14;background:#fff">'
+            f'<table style="border-collapse:collapse;width:100%;font-size:13px"><thead><tr>{th}</tr></thead><tbody>{rows}</tbody></table></div>')
+
+
 def rp_scope_title(unit_pick):
     if unit_pick in (None, "All Units"):
         return "ALL WASHING REPORT"
@@ -52717,24 +52779,8 @@ def rp_page(base, role, ho, unit, username):
         p = tot[key] / tot["judged"] * 100 if tot["judged"] else float("nan")
         cards.append((ic, lbl, f"{tot[key]:,} · {p:.1f}%" if tot["judged"] else "-", c, "of judged styles"))
     md_cards(cards)
-    wr_head("Key Financial Summary  ·  projected unless marked actual")
-    fcols = st.columns(len(R["fin"]))
-    for col, (lbl, val) in zip(fcols, R["fin"]):
-        col.markdown(f'<div style="background:#eef4ff;border:1px solid #cfdcf3;border-radius:10px;padding:8px 10px">'
-                     f'<div style="font-size:11px;font-weight:700;color:#0b2a6f">{esc_html(lbl)}</div>'
-                     f'<div style="font-size:18px;font-weight:900;color:#0b2a6f">{val}</div></div>', unsafe_allow_html=True)
-    wr_head("Important Management Observations")
-    for o in R["OBS"]:
-        st.markdown("• " + md_md(o))
-
-    # ---- unit-wise report (direct) ----
-    single = unit_pick != "All Units"
-    wr_head(f"Unit-wise Report · {MD_UNIT_SHORT.get(unit_pick, unit_pick)} Washing" if single else "1. Unit-wise Summary")
-    st.dataframe(R["U"][["Unit", "Total Styles", "Total Plan Quantity", "Avg ERP Rate/DZN ($)", "Avg R&D Actual Cost/DZN ($)",
-                         "Avg Actual Bulk Cost/DZN ($)", "Below Actual Cost Styles", "Below 10% Styles", "10% Margin Styles",
-                         "20% Margin Styles", "30% Margin Styles", "Projected Revenue ($)", "Potential Loss Value ($)",
-                         "Projected Chemical Cost ($)", "Chemical Cost % of Revenue"]],
-                 hide_index=True, use_container_width=True, column_config=rp_cfg(R["U"]))
+    st.markdown(rp_fin_cards(R["fin"]), unsafe_allow_html=True)
+    st.markdown(rp_unit_html(R["U"]), unsafe_allow_html=True)
 
     wr_head("2. Buyer-wise Summary  ·  buyer performance chart")
     rp_buyer_chart(R["B"])
