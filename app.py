@@ -49830,44 +49830,44 @@ def wr_usd(v, d=2):
 
 def wr_panel(title, body):
     st.markdown(f'<div style="background:#fff;border:1px solid #cfdcf3;border-radius:14px;overflow:hidden;box-shadow:0 4px 14px #0b2a6f14;color:#0b2a6f;margin-bottom:6px">'
-                f'<div style="background:linear-gradient(90deg,#0b2a6f,#14479e);color:#fff;font-weight:800;font-size:16px;padding:9px 14px">{title}</div>'
-                f'<div style="padding:10px;overflow-x:auto">{body}</div></div>', unsafe_allow_html=True)
+                f'<div style="background:linear-gradient(90deg,#0b2a6f,#14479e);color:#fff;font-weight:800;font-size:13px;padding:6px 11px">{title}</div>'
+                f'<div style="padding:7px;overflow-x:auto">{body}</div></div>', unsafe_allow_html=True)
 
 def wr_html(head, rows):
-    cell = "padding:8px;border:1px solid #dbe5f6;text-align:center;font-size:14px;color:#0b2a6f"
+    cell = "padding:3px 6px;border:1px solid #dbe5f6;text-align:center;font-size:12px;color:#0b2a6f"
     return ('<table style="width:100%;border-collapse:collapse;margin:0"><tr style="background:#e8f0fc">' + "".join(f'<th style="{cell}">{h}</th>' for h in head) + "</tr>"
             + "".join("<tr>" + "".join(f'<td style="{cell}">{v}</td>' for v in r) + "</tr>" for r in rows) + "</table>")
 
 def wr_pill(v):
     if pd.isna(v): return "Pending"
     c = "#dc2626" if v < 10 else "#b45309" if v < 20 else "#15803d"
-    return f'<span style="background:{c}1f;color:{c};border-radius:12px;padding:3px 10px;font-weight:800">{v:.1f}%</span>'
+    return f'<span style="background:{c}1f;color:{c};border-radius:12px;padding:1px 7px;font-weight:800">{v:.1f}%</span>'
 
 def wr_ring(parts, center, sub):
     total = sum(v for _, v, _ in parts)
     stops, a = [], 0.0
     for _, v, c in parts:
         b = a + (v / total * 100 if total else 0); stops.append(f"{c} {a:.2f}% {b:.2f}%"); a = b
-    legend = "".join(f'<div style="font-size:13px;white-space:nowrap"><span style="color:{c};font-size:18px">■</span> <b>{v/total:.0%}</b> {n}</div>' for n, v, c in parts) if total else ""
-    return (f'<div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:center;min-height:200px">'
-            f'<div style="width:160px;height:160px;border-radius:50%;background:conic-gradient({",".join(stops) or "#e5e7eb 0 100%"});display:flex;align-items:center;justify-content:center">'
-            f'<div style="width:100px;height:100px;border-radius:50%;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center">'
-            f'<b style="font-size:24px">{center}</b><span style="font-size:11px">{sub}</span></div></div><div>{legend}</div></div>')
+    legend = "".join(f'<div style="font-size:11px;white-space:nowrap"><span style="color:{c};font-size:18px">■</span> <b>{v/total:.0%}</b> {n}</div>' for n, v, c in parts) if total else ""
+    return (f'<div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:center;min-height:135px">'
+            f'<div style="width:115px;height:115px;border-radius:50%;background:conic-gradient({",".join(stops) or "#e5e7eb 0 100%"});display:flex;align-items:center;justify-content:center">'
+            f'<div style="width:74px;height:74px;border-radius:50%;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center">'
+            f'<b style="font-size:18px">{center}</b><span style="font-size:11px">{sub}</span></div></div><div>{legend}</div></div>')
 
 def wr_dashboard(d, every, month, label, username):
     esc = lambda v: html_lib.escape(str(v))
-    st.markdown(f'<div style="background:linear-gradient(105deg,#071d52,#1565c0 70%,#2b86e8);color:#fff;border-radius:14px;padding:16px 22px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">'
-                f'<div><div style="font-size:14px">KC &amp; Windy Washing Ltd.</div><div style="font-size:26px;font-weight:800">📈 Wash Rate Analysis – Executive Overview</div>'
+    st.markdown(f'<div style="background:linear-gradient(105deg,#071d52,#1565c0 70%,#2b86e8);color:#fff;border-radius:14px;padding:10px 16px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">'
+                f'<div><div style="font-size:12px">KC &amp; Windy Washing Ltd.</div><div style="font-size:19px;font-weight:800">📈 Wash Rate Analysis – Executive Overview</div>'
                 f'<div>{pd.Period(month, "M").strftime("%B-%Y")} | {esc(label)}</div></div><div style="text-align:right"><b>{esc(username)}</b><br>{esc(st.session_state.get("role", ""))}</div></div>', unsafe_allow_html=True)
     s = d.assign(o=d.status.map(WR_CATS.index)).sort_values("o").drop_duplicates(["unit", "style", "color"])
     n = len(s); cnt = [int((s.status == c).sum()) for c in WR_CATS]
     names = ["Without R&amp;D Validation", "ERP Rate Missing", "Below Actual Cost", "Below 10% Cost", "10% Profit Margin", "20% Profit Margin", "30% Profit Margin"]
     colors = ["#ea580c", "#64748b", "#dc2626", "#7c3aed", "#15803d", "#1d6fd8", "#166534"]
-    cards = [("👕", "Total Style (Color Wise)", f"{n}", "#1565c0")] + [(ic, names[i], f"{cnt[i]} <span style='font-size:16px'>({cnt[i]/n:.0%})</span>", colors[i])
+    cards = [("👕", "Total Style (Color Wise)", f"{n}", "#1565c0")] + [(ic, names[i], f"{cnt[i]} <span style='font-size:12px'>({cnt[i]/n:{'.1%' if 0 < cnt[i]/n < 0.01 else '.0%'}})</span>", colors[i])
              for i, ic in zip([2, 0, 3, 4, 5, 6], ["🔻", "⚠️", "🪙", "📊", "🏆", "⭐"])]
-    st.markdown('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:10px 0">' + "".join(
-        f'<div style="background:linear-gradient(160deg,#fff,{c}22);border:1px solid {c}66;border-radius:14px;padding:12px;color:{c}">'
-        f'<div style="font-size:26px">{ic}</div><div style="font-size:13px;font-weight:800;min-height:36px">{t}</div><div style="font-size:30px;font-weight:900">{v}</div></div>'
+    st.markdown('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:7px;margin:7px 0">' + "".join(
+        f'<div style="background:linear-gradient(160deg,#fff,{c}22);border:1px solid {c}66;border-radius:10px;padding:7px 9px;color:{c}">'
+        f'<div style="font-size:11px;font-weight:800;min-height:30px;line-height:1.3">{ic} {t}</div><div style="font-size:21px;font-weight:900;line-height:1.2">{v}</div></div>'
         for ic, t, v, c in cards) + '</div>', unsafe_allow_html=True)
     if cnt[1]: st.warning(f"{cnt[1]} ta style-e ERP rate nei.")
     u = wr_unit_table(d, label)
@@ -49884,7 +49884,7 @@ def wr_dashboard(d, every, month, label, username):
         boxes = [("Estimated (Plan Qty)", wr_usd(d.chem_est.sum()), "#1d6fd8"), ("Actual (Actual Qty)", wr_usd(d.chem_act.sum()), "#15803d"),
                  ("Average / DZN", wr_usd(d.chem_est.sum()/w*12) if w else "Pending", "#7c3aed"), ("Estimate vs Last Month", wr_chem_change(d, every, month), "#0891b2")]
         wr_panel("🧪 Chemical Cost – This Month", '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">' + "".join(
-            f'<div style="background:{c}14;border-radius:10px;padding:10px"><div style="font-size:12px;font-weight:700">{t}</div><div style="font-size:22px;font-weight:900;color:{c}">{v}</div></div>'
+            f'<div style="background:{c}14;border-radius:8px;padding:5px 8px"><div style="font-size:11px;font-weight:700">{t}</div><div style="font-size:16px;font-weight:900;color:{c}">{v}</div></div>'
             for t, v, c in boxes) + '</div>' + wr_html(["Unit", "Estimated", "Actual"], [[esc(r["Unit"]), wr_usd(r["Est. Chemical ($)"]), wr_usd(r["Actual Chemical ($)"])] for _, r in u.iterrows()]))
         st.button("View Details → Chemical Cost", key="wr_v_chem", on_click=wr_go, args=(5,))
     c1, c2, c3 = st.columns(3)
@@ -49895,7 +49895,7 @@ def wr_dashboard(d, every, month, label, username):
         bars = "".join(f'<div style="flex:1;display:flex;flex-direction:column;justify-content:flex-end;height:100%;align-items:center">'
             f'<b>{"-" if pd.isna(v) else f"{v:.1f}%"}</b><div style="width:55%;height:{0 if pd.isna(v) else max(v, 0)/top_*80:.1f}%;background:{c};border-radius:6px 6px 0 0"></div></div>'
             for v, c in zip(u["Avg Profit on Cost %"], ["#15803d", "#1d6fd8", "#7c3aed"]))
-        wr_panel("Profit Margin Achievement", f'<div style="position:relative;height:180px;display:flex">{bars}<div style="position:absolute;left:0;right:0;bottom:{20/top_*80:.1f}%;border-top:2px dashed #dc2626"></div></div>'
+        wr_panel("Profit Margin Achievement", f'<div style="position:relative;height:118px;display:flex">{bars}<div style="position:absolute;left:0;right:0;bottom:{20/top_*80:.1f}%;border-top:2px dashed #dc2626"></div></div>'
                  f'<div style="display:flex;text-align:center">{"".join(f"<b style=flex:1>{esc(x)}</b>" for x in u["Unit"])}</div><div style="color:#dc2626;font-size:12px">- - Target 20% (profit on cost)</div>')
     with c3:
         judged = sum(cnt[2:])
@@ -49934,7 +49934,7 @@ def wr_dashboard(d, every, month, label, username):
             f'<div style="flex:1"><div style="height:16px;border-radius:5px;background:#dc2626;width:{v/big["Potential Loss ($)"].max()*100:.1f}%"></div></div><b>{wr_usd(v)}</b></div>'
             for x, v in zip(big.Buyer, big["Potential Loss ($)"])) or "Kono potential loss nei.")
         st.caption("Monthly Chemical Cost Trend (USD)")
-        st.line_chart(wr_group(every, ["month"]).set_index("Month")[["Est. Chemical ($)", "Actual Chemical ($)"]])
+        st.line_chart(wr_group(every, ["month"]).set_index("Month")[["Est. Chemical ($)", "Actual Chemical ($)"]], height=190)
     total = wr_summary(d, label)
     c1, c2, c3 = st.columns(3)
     c1.button("📊 View Report", key="wr_v_rep", on_click=wr_go, args=(6,), use_container_width=True)
@@ -50082,6 +50082,9 @@ def wr_screen(role, unit, ho, username):
     dev = c3.selectbox("Development Unit", ["All"] + WR_UNITS + ["Not set"], key="wr_dev")
     if dev == "Not set": d = d[d.dev_unit.isna()]
     elif dev != "All": d = d[d.dev_unit == dev]
+    st.markdown("<style>.st-key-wr_nav div[role=radiogroup]{gap:5px}.st-key-wr_nav label{border:1px solid #cfdcf3;border-radius:8px;padding:3px 10px;margin:0;background:#fff;color:#0b2a6f}"
+                ".st-key-wr_nav label p{font-size:12px;font-weight:700;color:inherit}.st-key-wr_nav label>div:first-child{display:none}"
+                ".st-key-wr_nav label:has(input:checked){background:#0b2a6f;color:#fff;border-color:#0b2a6f}</style>", unsafe_allow_html=True)
     nav = st.radio("Section", WR_NAV, horizontal=True, key="wr_nav", label_visibility="collapsed")
     if nav == WR_NAV[1]:
         if ho:
