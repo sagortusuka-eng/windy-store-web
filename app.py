@@ -49811,7 +49811,7 @@ def wr_unit_table(d, pick):
     if pick == "All Units": u = u.reindex(WR_UNITS)
     return u.reset_index()
 
-WR_NAV = ["🏠 Overview", "📝 Data Input", "👥 Buyer-wise Report", "👕 Style-wise Details", "🏭 Unit Report", "🧪 Chemical Cost Analysis", "📊 Report", "🎯 MD Sir Target", "🔐 User Access"]
+WR_NAV = ["🏠 Overview", "📝 Data Input", "👥 Buyer-wise Report", "👕 Style-wise Details", "🏭 Unit Report", "🧪 Chemical Cost Analysis", "📊 Report", "🎯 MD Sir Target", "🔐 User Access", "💲 Actual Cost vs ERP & R&D"]
 
 def wr_go(i, buyer=None):
     st.session_state["wr_nav"] = WR_NAV[i]
@@ -50081,7 +50081,7 @@ def wr_screen(role, unit, ho, username):
     st.markdown("<style>.st-key-wr_nav div[role=radiogroup]{gap:5px}.st-key-wr_nav label{border:1px solid #cfdcf3;border-radius:8px;padding:3px 10px;margin:0;background:#fff;color:#0b2a6f}"
                 ".st-key-wr_nav label p{font-size:12px;font-weight:700;color:inherit}.st-key-wr_nav label>div:first-child{display:none}"
                 ".st-key-wr_nav label:has(input:checked){background:#0b2a6f;color:#fff;border-color:#0b2a6f}</style>", unsafe_allow_html=True)
-    nav = st.radio("Section", WR_NAV if role == "admin" else WR_NAV[:8], horizontal=True, key="wr_nav", label_visibility="collapsed")
+    nav = st.radio("Section", [n for i, n in enumerate(WR_NAV) if i != 8 or role == "admin"], horizontal=True, key="wr_nav", label_visibility="collapsed")
     if nav == WR_NAV[1]:
         if ho:
             with st.expander("📥 Monthly Wash Plan import"): wr_plan_input(ho)
@@ -50090,6 +50090,9 @@ def wr_screen(role, unit, ho, username):
         return
     if nav == WR_NAV[7]:
         md_target_screen(base, role, ho, unit, username)
+        return
+    if nav == WR_NAV[9]:                     # Actual Cost vs ERP & R&D (all roles, scoped by role)
+        ac_page(base, role, ho, unit, username)
         return
     if nav == WR_NAV[8]:                      # Store Manager only (role 'admin' = Store Manager in tab_wash_rate)
         wr_access_panel()
@@ -51449,6 +51452,462 @@ def bw_pdf(scope, target, kp, bf, top5, sf, generated, username):
                             title="Buyer-wise Report", author="KC & Windy Washing Ltd.")
     doc.build(story, onFirstPage=on_page, onLaterPages=on_page)
     return buf.getvalue()
+
+
+# ===================== ACTUAL COST vs ERP & R&D – MANAGEMENT REPORT (USD) =====================
+# Shows only styles whose Actual Bulk Cost has been saved (wr_bulk, entered in Data Input).
+# Benchmarks reuse the existing R&D formulas: R&D Provided 10/20/30 = R&D Actual x 1.10 / 1.20 / 1.30 (wr_analyse),
+# status = existing wr_category rule.
+AC_BENCH = [("10%", 10), ("20%", 20), ("30%", 30)]
+AC_CAT_BG = {WR_CATS[2]: "#fecaca", WR_CATS[3]: "#fef3c7", WR_CATS[4]: "#dcfce7", WR_CATS[5]: "#bbf7d0", WR_CATS[6]: "#86efac",
+             WR_CATS[0]: "#e5e7eb", WR_CATS[1]: "#fef3c7"}
+AC_CAT_FG = {WR_CATS[2]: "#b91c1c", WR_CATS[3]: "#b45309", WR_CATS[4]: "#15803d", WR_CATS[5]: "#15803d", WR_CATS[6]: "#166534",
+             WR_CATS[0]: "#6b7280", WR_CATS[1]: "#b45309"}
+AC_STYLE_COLS = ["Unit", "Buyer", "Merchant", "Style", "Color", "Wash Type", "Plan QTY", "ERP Rate ($/DZN)", "Actual Bulk Cost ($/DZN)",
+                 "R&D Actual Cost ($/DZN)", "R&D Provided 10% ($/DZN)", "R&D Provided 20% ($/DZN)", "R&D Provided 30% ($/DZN)", "Status", "Remarks"]
+AC_DIFF_COLS = ["ERP − Bulk ($)", "ERP − R&D ($)", "ERP − 10% ($)", "ERP − 20% ($)", "ERP − 30% ($)", "Bulk Position"]
+
+
+def ac_lines(base, target):
+    """One row per style line (all months): Actual Bulk Cost (weighted by plan qty), R&D benchmarks, ERP, merchant, status."""
+    bulk = qdf("SELECT * FROM wr_bulk")
+    ev = wr_enrich(base.copy(), bulk)                 # latest saved bulk entry per plan row (existing rule)
+    ev["qty"] = pd.to_numeric(ev.qty, errors="coerce").fillna(0.0)
+    ev["rnd"] = pd.to_numeric(ev.rnd, errors="coerce")
+    ev["erp"] = pd.to_numeric(ev.erp, errors="coerce")
+    has = ev.act_cost.notna()
+    ev["bw"] = (ev.act_cost * ev.qty).where(has)
+    ev["bq"] = ev.qty.where(has, 0.0)
+    g = ev.groupby(MD_KEYS, as_index=False).agg(
+        qty=("qty", "sum"), rnd=("rnd", "first"), erp=("erp", "first"), bw=("bw", "sum"), bq=("bq", "sum"),
+        remarks=("remarks", lambda s: next((v for v in s if isinstance(v, str) and v.strip()), "")))
+    g["bulk"] = (g.bw / g.bq).where(g.bq > 0)
+    g["entered"] = g.bq > 0
+    L = md_prepare(base, target)[MD_KEYS + ["merchant"]].merge(g.drop(columns=["bw"]), on=MD_KEYS, how="left")
+    L["qty"] = L.qty.astype(float)
+    L["bq"] = L.bq.fillna(0.0)
+    L["status"] = [wr_category(a, b) for a, b in zip(L.rnd, L.erp)]
+    L["entered"] = L.entered.fillna(False).astype(bool)
+    for p, _ in AC_BENCH:
+        L[f"t{p[:-1]}"] = L.rnd * (1 + int(p[:-1]) / 100)
+    cost_ok = L.rnd.gt(0) & L.erp.gt(0)                                   # R&D and ERP both entered
+    e = L.erp.round(6)
+    L["judged"] = cost_ok
+    L["below_bulk"] = L.erp.gt(0) & L.bulk.notna() & (e < L.bulk.round(6))
+    L["below_rnd"] = cost_ok & (e < L.rnd.round(6))
+    L["meet10"] = cost_ok & (e >= L.t10.round(6))
+    L["meet20"] = cost_ok & (e >= L["t20"].round(6))
+    L["meet30"] = cost_ok & (e >= L["t30"].round(6))
+    L["below10"] = cost_ok & ~L.meet10
+    L["d_bulk"] = L.erp - L.bulk
+    L["d_rnd"] = L.erp - L.rnd
+    L["d10"] = L.erp - L.t10
+    L["d20"] = L.erp - L.t20
+    L["d30"] = L.erp - L.t30
+    return L
+
+
+def ac_filter(L, f):
+    x = L[L.month == f["month"]]
+    if f["unit"] != "All Units": x = x[x.unit == f["unit"]]
+    for col, key in (("buyer", "buyer"), ("merchant", "merch"), ("style", "style"), ("color", "color"), ("wash_type", "wash")):
+        if f[key] != "All": x = x[x[col] == f[key]]
+    return x
+
+
+def ac_wavg(df, col, w="bq"):
+    m = df[col].notna() & df[w].gt(0)
+    return float((df.loc[m, col] * df.loc[m, w]).sum() / df.loc[m, w].sum()) if m.any() else float("nan")
+
+
+def ac_kpis(ent):
+    """KPI cards: counts and % of the entered (bulk-saved) styles with a valid ERP and R&D."""
+    n = len(ent)
+    cost = ent[ent.judged]
+    jb = ent[ent.erp.gt(0) & ent.bulk.notna()]
+    def card(count, den):
+        return {"n": int(count), "den": int(den), "pct": count / den * 100 if den else float("nan")}
+    return {"styles": n, "below_bulk": card(ent.below_bulk.sum(), len(jb)), "below_rnd": card(ent.below_rnd.sum(), len(cost)),
+            "below10": card(cost.below10.sum(), len(cost)),
+            "meet10": card(ent.meet10.sum(), len(cost)), "meet20": card(ent.meet20.sum(), len(cost)),
+            "meet30": card(ent.meet30.sum(), len(cost))}
+
+
+def ac_group(df, by):
+    rows = []
+    for key, g in df.groupby(by, sort=False):
+        key = key if isinstance(key, tuple) else (key,)
+        j = g[g.judged]
+        row = {**dict(zip(by, key)), "Total Styles": len(g), "Total Plan QTY": float(g.qty.sum())}
+        for cat in WR_CATS[2:]:
+            row[cat] = int((g.status == cat).sum())
+        if by == ["merchant"]:
+            n_j = len(j)
+            row["Target Achievement %"] = (j.meet10.sum() / n_j * 100) if n_j else float("nan")
+            row["Performance Status"] = md_band(row["Target Achievement %"])
+        else:
+            row["Avg ERP ($/DZN)"] = ac_wavg(j, "erp", "qty")
+            row["Avg Bulk ($/DZN)"] = ac_wavg(g, "bulk", "bq")
+            row["Avg R&D ($/DZN)"] = ac_wavg(j, "rnd", "qty")
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def ac_buyer_table(df):
+    t = ac_group(df, ["buyer"]).rename(columns={"buyer": "Buyer", "Total Plan QTY": "Plan Quantity"})
+    m = df.groupby("buyer").merchant.agg(lambda s: ", ".join(sorted(set(s))))
+    t.insert(1, "Merchant", t.Buyer.map(m))
+    t = t.rename(columns={cat: cat for cat in WR_CATS[2:]})
+    return t.sort_values(WR_CATS[2], ascending=False).reset_index(drop=True)
+
+
+def ac_merchant_table(df):
+    t = ac_group(df, ["merchant"]).rename(columns={"merchant": "Merchant", "Total Plan QTY": "Total Plan Quantity"})
+    return t.sort_values("Target Achievement %", ascending=True, na_position="last").reset_index(drop=True)
+
+
+def ac_unit_table(df):
+    rows = []
+    for u in WR_UNITS:
+        g = df[df.unit == u]
+        j = g[g.judged]
+        rows.append({"Unit": MD_UNIT_SHORT[u], "Total Styles": len(g), "Plan Quantity": float(g.qty.sum()),
+                     "Avg ERP ($/DZN)": ac_wavg(j, "erp", "qty"), "Avg Bulk ($/DZN)": ac_wavg(g, "bulk", "bq"),
+                     "Avg R&D ($/DZN)": ac_wavg(j, "rnd", "qty"), "Below Bulk Styles": int(g.below_bulk.sum()),
+                     "Below R&D Styles": int(g.below_rnd.sum()), "Meeting 10% Styles": int(g.meet10.sum()),
+                     "Meeting 10% %": (g.meet10.sum() / len(j) * 100) if len(j) else float("nan")})
+    return pd.DataFrame(rows)
+
+
+def ac_style_table(t):
+    m = lambda v: float("nan") if pd.isna(v) else float(v)
+    pos = []
+    for _, r in t.iterrows():
+        if pd.isna(r.bulk):
+            pos.append("⚠ Bulk pending")
+        else:
+            pos.append("ERP above bulk" if r.erp >= r.bulk else "ERP below bulk")
+    out = pd.DataFrame({
+        "Unit": t.unit.map(MD_UNIT_SHORT).values, "Buyer": t.buyer.values, "Merchant": t.merchant.values,
+        "Style": t["style"].values, "Color": t.color.values, "Wash Type": t.wash_type.values, "Plan QTY": t.qty.values,
+        "ERP Rate ($/DZN)": t.erp.values, "Actual Bulk Cost ($/DZN)": t.bulk.values, "R&D Actual Cost ($/DZN)": t.rnd.values,
+        "R&D Provided 10% ($/DZN)": t.t10.values, "R&D Provided 20% ($/DZN)": t.t20.values, "R&D Provided 30% ($/DZN)": t.t30.values,
+        "Status": t.status.values, "Remarks": t.remarks.fillna("").values,
+        "ERP − Bulk ($)": t.d_bulk.values, "ERP − R&D ($)": t.d_rnd.values, "ERP − 10% ($)": t.d10.values,
+        "ERP − 20% ($)": t.d20.values, "ERP − 30% ($)": t.d30.values, "Bulk Position": pos})
+    return out.reset_index(drop=True)
+
+
+def ac_bars(df, cat, cols, title, h=250):
+    import altair as alt
+    rows = []
+    for _, r in df.iterrows():
+        for col, label, _ in cols:
+            v = r[col]
+            if not pd.isna(v):
+                rows.append({"cat": str(r[cat]), "metric": label, "val": float(v)})
+    if not rows:
+        st.caption(f"{title}: no data yet.")
+        return
+    x = pd.DataFrame(rows)
+    ch = alt.Chart(x).mark_bar(cornerRadius=3).encode(
+        x=alt.X("cat:N", sort=None, title=None, axis=alt.Axis(labelAngle=-30)), xOffset=alt.XOffset("metric:N"),
+        y=alt.Y("val:Q", title=None),
+        color=alt.Color("metric:N", scale=alt.Scale(domain=[c[1] for c in cols], range=[c[2] for c in cols]),
+                        legend=alt.Legend(orient="top", title=None)),
+        tooltip=[alt.Tooltip("cat:N", title="Name"), alt.Tooltip("metric:N", title="Metric"), alt.Tooltip("val:Q", format="$.2f")])
+    st.altair_chart(ch.properties(height=h, title=title), use_container_width=True)
+
+
+def ac_donut(ent):
+    import altair as alt
+    j = ent[ent.judged]
+    rows = [(c, int((j.status == c).sum())) for c in WR_CATS[2:]]
+    rows = [r for r in rows if r[1]]
+    if not rows:
+        st.caption("No judged styles.")
+        return
+    df = pd.DataFrame(rows, columns=["Category", "Styles"])
+    st.altair_chart(alt.Chart(df).mark_arc(innerRadius=55).encode(
+        theta="Styles:Q", color=alt.Color("Category:N", scale=alt.Scale(domain=list(AC_CAT_FG), range=list(AC_CAT_FG.values())),
+                                          legend=alt.Legend(orient="right", title=None)),
+        tooltip=["Category:N", "Styles:Q"]).properties(height=240), use_container_width=True)
+
+
+def ac_style_view(t):
+    def hl(r):
+        bg = AC_CAT_BG.get(r["Status"], "")
+        if r["Status"] == "Missing" or str(r["Bulk Position"]).startswith("⚠"):
+            bg = "#fef3c7"
+        return [f"background-color:{bg}"] * len(r)
+    cfg = {c: st.column_config.NumberColumn(c, format="$%.2f") for c in t.columns if "($" in c}
+    cfg["Plan QTY"] = st.column_config.NumberColumn("Plan QTY", format="%.0f")
+    sty = t.style.apply(hl, axis=1)
+    st.dataframe(sty, hide_index=True, use_container_width=True, column_config=cfg)
+
+
+def ac_pdf(meta, kp, bsum, msum, style_t, remarks, generated, username):
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer, KeepTogether
+    W, H = landscape(A4)
+    M = 24
+    usable = W - 2 * M
+    ink = colors.HexColor(MG_NAVY)
+    buf = io.BytesIO()
+    base_s = ParagraphStyle("b", fontName="Helvetica", fontSize=8, leading=10, textColor=colors.HexColor("#0f172a"))
+    h2 = ParagraphStyle("h2", parent=base_s, fontName="Helvetica-Bold", fontSize=12, leading=15, textColor=ink, spaceBefore=6, spaceAfter=4)
+    small = ParagraphStyle("s", parent=base_s, fontSize=7, leading=8.5, textColor=colors.HexColor(MG_GREY))
+
+    def fmt(c, v):
+        if v is None or (not isinstance(v, str) and pd.isna(v)):
+            return "Pending" if "($" in c else "-"
+        if isinstance(v, str):
+            return v
+        if "Position" in c:
+            return v
+        if " − " in c or c.startswith("ERP −"):              # signed differences: + = ERP above benchmark
+            return f"{'+' if v >= 0 else '-'}${abs(v):,.2f}"
+        if "($" in c:
+            return f"${v:,.2f}" if v >= 0 else f"-${abs(v):,.2f}"
+        if c in WR_CATS:                                   # category counts are whole numbers, not percentages
+            return f"{int(v):,}"
+        if "%" in c:
+            return f"{v:.1f}%"
+        return f"{v:,.0f}" if float(v).is_integer() else f"{v:,.2f}"
+
+    def grid(df, widths, font=6.5, status_col=None):
+        cell = ParagraphStyle("c", parent=base_s, fontSize=font, leading=font + 1.6)
+        hcell = ParagraphStyle("hc", parent=cell, fontName="Helvetica-Bold", textColor=colors.white, alignment=1)
+        rows = [[Paragraph(escape(str(c)), hcell) for c in df.columns]]
+        for r in df.itertuples(index=False):
+            rows.append([Paragraph(escape(fmt(c, v)), cell) for c, v in zip(df.columns, r)])
+        t = Table(rows, colWidths=widths, repeatRows=1)
+        stl = [("BACKGROUND", (0, 0), (-1, 0), ink), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+               ("GRID", (0, 0), (-1, -1), .25, colors.HexColor("#cbd5e1")),
+               ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f5f8ff")]),
+               ("TOPPADDING", (0, 0), (-1, -1), 2.2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.2)]
+        if status_col in df.columns:
+            ci = list(df.columns).index(status_col)
+            for i, v in enumerate(df[status_col].tolist(), start=1):
+                if v in AC_CAT_BG:
+                    stl.append(("BACKGROUND", (ci, i), (ci, i), colors.HexColor(AC_CAT_BG[v])))
+        t.setStyle(TableStyle(stl))
+        return t
+
+    def cards(items):
+        lab = ParagraphStyle("kl", parent=base_s, fontName="Helvetica-Bold", fontSize=6.8, leading=8.5, textColor=colors.HexColor("#334155"))
+        cells = []
+        for label, count, pct, c in items:
+            val = ParagraphStyle("kv", parent=base_s, fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=colors.HexColor(c))
+            sub = ParagraphStyle("ks", parent=base_s, fontSize=7, leading=9, textColor=colors.HexColor(MG_GREY))
+            cells.append([Paragraph(escape(label), lab), Paragraph(escape(count), val), Paragraph(escape(pct), sub)])
+        t = Table([[c for c in cells]], colWidths=[usable / len(items)] * len(items))
+        t.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), .5, colors.HexColor("#cfdcf3")),
+                               ("INNERGRID", (0, 0), (-1, -1), .5, colors.HexColor("#cfdcf3")),
+                               ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(MG_LIGHT)),
+                               ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6), ("LEFTPADDING", (0, 0), (-1, -1), 6)]))
+        return t
+
+    def on_page(canv, doc):
+        canv.saveState()
+        canv.setFillColor(ink)
+        canv.rect(0, H - 16, W, 16, stroke=0, fill=1)
+        canv.setFillColor(colors.white)
+        canv.setFont("Helvetica-Bold", 7.5)
+        canv.drawString(M, H - 11, "KC & WINDY WASHING LTD.  ·  ACTUAL COST vs ERP & R&D  ·  MANAGEMENT REPORT")
+        canv.setFillColor(colors.HexColor(MG_GREY))
+        canv.setFont("Helvetica", 7)
+        canv.drawString(M, 12, f"Confidential - management use only · Generated {generated} by {username} · All values in USD ($)")
+        canv.drawRightString(W - M, 12, f"Page {doc.page}")
+        canv.restoreState()
+
+    def pc(c, n):
+        return f"{c['n']} ({c['pct']:.1f}%)" if c["den"] and not pd.isna(c["pct"]) else f"{c['n']} (-)"
+
+    story = [Paragraph("KC &amp; Windy Washing Ltd.", ParagraphStyle("co", parent=base_s, fontName="Helvetica-Bold", fontSize=11, textColor=ink)),
+             Paragraph("Actual Cost vs ERP &amp; R&amp;D – Management Report", ParagraphStyle("t", parent=base_s, fontName="Helvetica-Bold", fontSize=18, leading=22, textColor=ink)),
+             Paragraph(escape(meta["line"]), ParagraphStyle("st", parent=base_s, fontSize=9, leading=12, textColor=colors.HexColor(MG_GREY))),
+             Spacer(1, 8)]
+    story.append(cards([
+        ("Total Styles with Actual Cost", f"{kp['styles']:,}", meta["scope_short"], MG_NAVY),
+        ("ERP Below Actual Bulk Cost", pc(kp["below_bulk"], 0), f"of {kp['below_bulk']['den']} styles", MG_RED),
+        ("ERP Below R&D Actual Cost", pc(kp["below_rnd"], 0), f"of {kp['below_rnd']['den']} styles", MG_RED),
+        ("ERP Below R&D 10% Target", pc(kp["below10"], 0), f"of {kp['below10']['den']} styles", MG_AMBER),
+        ("ERP Meeting 10% Target", pc(kp["meet10"], 0), f"of {kp['meet10']['den']} styles", MG_GREEN),
+        ("ERP Meeting 20% Target", pc(kp["meet20"], 0), f"of {kp['meet20']['den']} styles", MG_GREEN),
+        ("ERP Meeting 30% Target", pc(kp["meet30"], 0), f"of {kp['meet30']['den']} styles", MG_GREEN)]))
+    story.append(Spacer(1, 6))
+    bcols = ["Buyer", "Merchant", "Total Styles", "Plan Quantity", "Avg ERP ($/DZN)", "Avg Bulk ($/DZN)", "Avg R&D ($/DZN)"] + WR_CATS[2:]
+    story += [Paragraph("1. Buyer-wise Summary", h2), grid(bsum[bcols], [usable * w for w in [.12, .14, .06, .08, .08, .08, .08, .06, .06, .06, .06, .06]], font=6.5)]
+    mcols = ["Merchant", "Total Styles", "Total Plan Quantity"] + WR_CATS[2:] + ["Target Achievement %", "Performance Status"]
+    story += [Spacer(1, 6), KeepTogether([Paragraph("2. Merchant-wise Summary", h2),
+              grid(msum[mcols], [usable * w for w in [.14, .07, .09, .08, .08, .08, .08, .08, .08, .10, .12]], font=6.5, status_col="Performance Status")])]
+    story += [Spacer(1, 6), Paragraph(f"3. Complete Style-wise Cost Comparison ({len(style_t):,} styles)", h2)]
+    scols = ["Unit", "Buyer", "Merchant", "Style", "Color", "Wash Type", "Plan QTY", "ERP Rate ($/DZN)", "Actual Bulk Cost ($/DZN)",
+             "R&D Actual Cost ($/DZN)", "R&D Provided 10% ($/DZN)", "R&D Provided 20% ($/DZN)", "R&D Provided 30% ($/DZN)", "Status", "Remarks"]
+    sf = style_t[scols]
+    story.append(grid(sf, [usable * w for w in [.05, .08, .09, .07, .06, .07, .06, .06, .06, .06, .06, .06, .06, .09, .09]], font=6))
+    story += [Spacer(1, 8), KeepTogether([Paragraph("4. Management Remarks", h2),
+              grid(remarks, [usable * w for w in [.07, .12, .15, .10, .56]], font=7)
+              if len(remarks) else Paragraph("No management remarks entered for this selection.", base_s)])]
+    story += [Spacer(1, 8), KeepTogether([Paragraph("Definitions", h2), Paragraph(escape(
+        "R&D Provided 10/20/30% = R&D Actual × 1.10 / 1.20 / 1.30 (existing R&D costing formula). Status = existing margin category "
+        "(ERP vs R&D Actual). Actual Bulk Cost is the latest saved Data Input entry (quantity-weighted per DZN). Styles without a saved "
+        "Actual Bulk Cost are excluded unless 'Include pending' is selected. Meeting a target = ERP at or above the R&D Provided cost."), small)])]
+    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=M, rightMargin=M, topMargin=30, bottomMargin=30,
+                            title="Actual Cost vs ERP & R&D - Management Report", author="KC & Windy Washing Ltd.")
+    doc.build(story, onFirstPage=on_page, onLaterPages=on_page)
+    return buf.getvalue()
+
+
+def ac_reset():
+    for k in ("ac_month", "ac_unit", "ac_buyer", "ac_merch", "ac_style", "ac_color", "ac_wash", "ac_pending"):
+        st.session_state.pop(k, None)
+    st.session_state["ac_view"] = False
+
+
+def ac_page(base, role, ho, unit, username):
+    run_once_per_process("md_target_schema", md_schema)
+    target = md_target()
+    L = ac_lines(base, target)
+    months = sorted(L.month.dropna().unique(), reverse=True)
+    if not months:
+        st.info("No plan month found for this scope.")
+        return
+    opts = {"ac_buyer": ["All"] + sorted(L.buyer.unique()), "ac_merch": ["All"] + sorted(L.merchant.unique()),
+            "ac_style": ["All"] + sorted(L["style"].unique()), "ac_color": ["All"] + sorted(L.color.unique()),
+            "ac_wash": ["All"] + sorted(L.wash_type.unique())}
+    for k, o in opts.items():
+        if st.session_state.get(k) not in o:
+            st.session_state.pop(k, None)
+    st.markdown('<div style="background:linear-gradient(105deg,#071d52,#1565c0 70%,#2b86e8);color:#fff;border-radius:14px;padding:10px 16px;'
+                'display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px">'
+                '<div><div style="font-size:12px">KC &amp; Windy Washing Ltd.</div><div style="font-size:19px;font-weight:800">Actual Cost vs ERP &amp; R&amp;D – Management Report</div>'
+                '<div style="font-size:12px">Style-wise cost, ERP and R&amp;D comparison · only styles with saved Actual Bulk Cost</div></div>'
+                f'<div style="text-align:right"><div style="font-size:11px">MD Sir Target</div><div style="font-size:18px;font-weight:900">{md_money(target)} per DZN</div></div></div>',
+                unsafe_allow_html=True)
+    r1 = st.columns(4)
+    month = r1[0].selectbox("Reporting Month", months, key="ac_month")
+    if ho:
+        unit_pick = r1[1].selectbox("Unit", ["All Units"] + WR_UNITS, key="ac_unit", format_func=lambda u: MD_UNIT_SHORT.get(u, u))
+    else:
+        unit_pick = "All Units"
+        r1[1].text_input("Unit", value=unit or "", disabled=True, key="ac_unit_ro")
+    buyer = r1[2].selectbox("Buyer", opts["ac_buyer"], key="ac_buyer")
+    merch = r1[3].selectbox("Merchant", opts["ac_merch"], key="ac_merch")
+    r2 = st.columns([2, 2, 2, 1.2, 1.2, 1.2])
+    style = r2[0].selectbox("Style", opts["ac_style"], key="ac_style")
+    color = r2[1].selectbox("Color", opts["ac_color"], key="ac_color")
+    wash = r2[2].selectbox("Wash Type", opts["ac_wash"], key="ac_wash")
+    pending = r2[3].toggle("Include pending styles", key="ac_pending", help="Also show styles whose Actual Bulk Cost is not saved yet")
+    r2[4].button("🔄 Reset", key="ac_reset", on_click=ac_reset, use_container_width=True)
+    r2[5].button("➕ Add Actual Bulk Cost", key="ac_add", on_click=wr_go, args=(1,), use_container_width=True)
+
+    f = dict(month=month, unit=unit_pick, buyer=buyer, merch=merch, style=style, color=color, wash=wash)
+    x = ac_filter(L, f)
+    ent = x[x.entered]
+    t_src = x if pending else ent
+    scope_txt = f"Month {month} · Unit: {MD_UNIT_SHORT.get(unit_pick, unit_pick) if ho else unit} · Buyer: {buyer} · Merchant: {merch} · Style: {style} · Color: {color} · Wash: {wash}"
+    if not len(ent) and not pending:
+        st.info("No style has a saved Actual Bulk Cost for this selection yet. Store department saves it in Wash Rate › Data Input; "
+                "turn on 'Include pending styles' to see the rest.")
+    kp = ac_kpis(ent)
+    st.markdown("")
+    md_cards([
+        ("👕", "Total Styles with Actual Cost", f"{kp['styles']:,}", "#1d4ed8", f"of {len(x):,} filtered style lines"),
+        ("🔻", "ERP Below Actual Bulk Cost", f"{kp['below_bulk']['n']} · {kp['below_bulk']['pct']:.1f}%" if kp['below_bulk']['den'] else "Pending", MD_STYLE_FG[MD_BELOW], f"of {kp['below_bulk']['den']} styles"),
+        ("📉", "ERP Below R&D Actual Cost", f"{kp['below_rnd']['n']} · {kp['below_rnd']['pct']:.1f}%" if kp['below_rnd']['den'] else "Pending", MD_STYLE_FG[MD_BELOW], f"of {kp['below_rnd']['den']} styles"),
+        ("⚠️", "ERP Below R&D 10% Target", f"{kp['below10']['n']} · {kp['below10']['pct']:.1f}%" if kp['below10']['den'] else "Pending", "#b45309", f"of {kp['below10']['den']} styles"),
+        ("✅", "ERP Meeting 10% Target", f"{kp['meet10']['n']} · {kp['meet10']['pct']:.1f}%" if kp['meet10']['den'] else "Pending", MD_STYLE_FG[MD_ACH], f"of {kp['meet10']['den']} styles"),
+        ("✅", "ERP Meeting 20% Target", f"{kp['meet20']['n']} · {kp['meet20']['pct']:.1f}%" if kp['meet20']['den'] else "Pending", MD_STYLE_FG[MD_ACH], f"of {kp['meet20']['den']} styles"),
+        ("🏆", "ERP Meeting 30% Target", f"{kp['meet30']['n']} · {kp['meet30']['pct']:.1f}%" if kp['meet30']['den'] else "Pending", "#166534", f"of {kp['meet30']['den']} styles"),
+    ])
+    st.caption(md_md(scope_txt))
+
+    bt = ac_buyer_table(t_src) if len(t_src) else pd.DataFrame()
+    mt = ac_merchant_table(t_src) if len(t_src) else pd.DataFrame()
+    ut = ac_unit_table(ent) if len(ent) else pd.DataFrame()
+    st_view = ac_style_table(t_src.sort_values(["unit", "buyer", "style"])) if len(t_src) else pd.DataFrame()
+    meta = {"line": f"Reporting Month: {month}  ·  Unit: {MD_UNIT_SHORT.get(unit_pick, unit_pick) if ho else unit}  ·  Buyer: {buyer}  ·  Merchant: {merch}  ·  Style: {style}  ·  Color: {color}  ·  Wash Type: {wash}  ·  MD Sir target: ${target:.2f}/DZN",
+            "scope_short": f"{MD_UNIT_SHORT.get(unit_pick, unit_pick) if ho else (unit or '')}"}
+    rem = st_view[st_view.Remarks.astype(str).str.strip() != ""][["Unit", "Buyer", "Merchant", "Style", "Color", "Remarks"]] if len(st_view) else pd.DataFrame(columns=["Unit", "Buyer", "Merchant", "Style", "Color", "Remarks"])
+    rem = rem.rename(columns={"Remarks": "Management Remark"}) if len(rem) else rem
+    actions = st.columns([1.2, 1.2, 1.2, 4])
+    if actions[0].button("👁 View PDF Report", key="ac_view_btn", type="primary", use_container_width=True):
+        st.session_state["ac_view"] = not st.session_state.get("ac_view", False)
+    if len(t_src):
+        pdf_bytes = ac_pdf(meta, kp, bt, mt, st_view, rem.reset_index(drop=True), _md_stamp(), username)
+        xl = wr_to_excel({
+            "Executive Summary": pd.DataFrame([(k, str(v)) for k, v in [
+                ("Reporting Month", month), ("Unit", MD_UNIT_SHORT.get(unit_pick, unit_pick) if ho else unit), ("Buyer", buyer),
+                ("Merchant", merch), ("Style", style), ("Color", color), ("Wash Type", wash), ("MD Sir Target ($/DZN)", f"{target:.2f}"),
+                ("Total Styles with Actual Cost", kp["styles"]),
+                ("ERP Below Actual Bulk Cost", f"{kp['below_bulk']['n']} ({kp['below_bulk']['pct']:.1f}%)" if kp['below_bulk']['den'] else "Pending"),
+                ("ERP Below R&D Actual Cost", f"{kp['below_rnd']['n']} ({kp['below_rnd']['pct']:.1f}%)" if kp['below_rnd']['den'] else "Pending"),
+                ("ERP Below R&D 10% Target", f"{kp['below10']['n']} ({kp['below10']['pct']:.1f}%)" if kp['below10']['den'] else "Pending"),
+                ("ERP Meeting 10% Target", f"{kp['meet10']['n']} ({kp['meet10']['pct']:.1f}%)" if kp['meet10']['den'] else "Pending"),
+                ("ERP Meeting 20% Target", f"{kp['meet20']['n']} ({kp['meet20']['pct']:.1f}%)" if kp['meet20']['den'] else "Pending"),
+                ("ERP Meeting 30% Target", f"{kp['meet30']['n']} ({kp['meet30']['pct']:.1f}%)" if kp['meet30']['den'] else "Pending")]],
+                columns=["Particulars", "Value"]),
+            "Style-wise Cost Comparison": st_view,
+            "Buyer-wise Summary": bt, "Merchant-wise Summary": mt, "Unit-wise Summary": ut})
+        actions[1].download_button("📄 Export PDF", pdf_bytes, f"Actual_Cost_vs_ERP_RD_{month}.pdf", key="ac_pdf", use_container_width=True)
+        actions[2].download_button("📗 Export Excel", xl, f"Actual_Cost_vs_ERP_RD_{month}.xlsx", key="ac_xl", use_container_width=True)
+        if st.session_state.get("ac_view"):
+            try:
+                st.pdf(pdf_bytes, height=620)
+            except Exception:                 # optional streamlit[pdf] viewer not installed on this server
+                st.info("In-app preview is not available on this server. Use Export PDF to open the report.")
+    if not len(t_src):
+        return
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        wr_head("ERP vs Actual Bulk Cost (by buyer)")
+        ac_bars(bt.head(10), "Buyer", [("Avg ERP ($/DZN)", "ERP", "#1d6fd8"), ("Avg Bulk ($/DZN)", "Actual Bulk", "#f97316")], "")
+    with c2:
+        wr_head("ERP vs R&D Actual Cost (by buyer)")
+        ac_bars(bt.head(10), "Buyer", [("Avg ERP ($/DZN)", "ERP", "#1d6fd8"), ("Avg R&D ($/DZN)", "R&D Actual", "#7c3aed")], "")
+    with c3:
+        wr_head("Style Distribution by Profit Margin")
+        ac_donut(ent)
+    c4, c5, c6 = st.columns(3)
+    with c4:
+        wr_head("Buyer-wise Below Actual Cost")
+        bb = bt.sort_values(WR_CATS[2], ascending=False).head(10)
+        md_bar(bb, "Buyer", WR_CATS[2], "Styles below actual cost", fixed="#dc2626", tip_fmt=".0f")
+    with c5:
+        wr_head("Merchant-wise Performance")
+        if len(mt):
+            md_bar(mt.sort_values("Target Achievement %", ascending=False), "Merchant", "Target Achievement %", "Styles meeting 10% target (%)",
+                   colors=MD_BAND_FG, color_col="Performance Status", ref=100, tip_fmt=".1f")
+    with c6:
+        wr_head("Unit-wise Cost Comparison")
+        ac_bars(ut, "Unit", [("Avg ERP ($/DZN)", "ERP", "#1d6fd8"), ("Avg Bulk ($/DZN)", "Actual Bulk", "#f97316"), ("Avg R&D ($/DZN)", "R&D Actual", "#7c3aed")], "")
+
+    wr_head("Style-wise Cost Comparison  ·  ERP vs Actual Bulk, R&D and R&D Provided 10/20/30%")
+    show_cols = AC_STYLE_COLS + AC_DIFF_COLS
+    v = st_view[show_cols]
+    if len(v) > 300:
+        pg = st.selectbox(f"Page (300 of {len(v):,} styles)", range(1, (len(v) - 1) // 300 + 2), key="ac_page")
+        v = v.iloc[(pg - 1) * 300: pg * 300]
+    ac_style_view(v)
+    st.caption("Green = ERP meets the 10% R&D target · amber = below 10% or pending bulk · red = below actual cost. "
+               "Differences: positive = ERP above the benchmark. Remarks are edited in Wash Rate › Data Input.")
+
+    b1, b2 = st.columns(2)
+    with b1:
+        wr_head("Buyer-wise Summary")
+        st.dataframe(bt[["Buyer", "Merchant", "Total Styles", "Plan Quantity", "Avg ERP ($/DZN)", "Avg Bulk ($/DZN)", "Avg R&D ($/DZN)"] + WR_CATS[2:]],
+                     hide_index=True, use_container_width=True, column_config={c: st.column_config.NumberColumn(c, format="$%.2f") for c in ["Avg ERP ($/DZN)", "Avg Bulk ($/DZN)", "Avg R&D ($/DZN)"]})
+    with b2:
+        wr_head("Merchant-wise Summary")
+        st.dataframe(mt[["Merchant", "Total Styles", "Total Plan Quantity"] + WR_CATS[2:] + ["Target Achievement %", "Performance Status"]],
+                     hide_index=True, use_container_width=True, column_config={"Target Achievement %": st.column_config.NumberColumn(format="%.1f%%")})
+    st.caption("Target Achievement % (merchant) = styles meeting the 10% R&D Provided cost ÷ judged styles. All values USD ($).")
 
 
 active_tab = st.session_state.get(NAV_KEY, TAB_NAMES[0])
