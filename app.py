@@ -49894,6 +49894,85 @@ def wr_buyer_rank_html(d):
     return out
 
 
+def wr_margin_html(u, d):
+    """Profit margin achievement per washing unit: average profit on cost vs the 20% target, with style-count tiers."""
+    esc = lambda v: html_lib.escape(str(v))
+    scale = max([40.0] + [float(v) for v in u["Avg Profit on Cost %"].dropna()])
+    tgt = 20 / scale * 100
+    out = ""
+    for _, r in u.iterrows():
+        unit, v = r["Unit"], r["Avg Profit on Cost %"]
+        x = d[(d.unit == unit) & d.status.isin(WR_CATS[2:])]
+        n = len(x)
+        c10, c20, c30 = int(x.status.isin(WR_CATS[4:]).sum()), int(x.status.isin(WR_CATS[5:]).sum()), int((x.status == WR_CATS[6]).sum())
+        if pd.isna(v) or not n:
+            col, val, tag, w = "#6b7280", "No data", "Awaiting R&amp;D / ERP", 0.0
+        else:
+            col = "#15803d" if v >= 20 else "#b45309" if v >= 10 else "#dc2626"
+            val = f"{v:.1f}%"
+            tag = "✓ Target met" if v >= 20 else "Below 20% target"
+            w = max(float(v), 0) / scale * 100
+        out += (f'<div style="border:1px solid #e2e8f0;border-radius:12px;padding:10px 12px;margin-bottom:8px;background:#fff">'
+                f'<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">'
+                f'<div><div style="font-size:14px;font-weight:800;color:#0b2a6f;white-space:nowrap">{esc(MD_UNIT_SHORT.get(unit, unit))}</div>'
+                f'<div style="font-size:11px;color:#64748b;margin-top:2px">{n} styles · 10%+ {c10} · 20%+ {c20} · 30%+ {c30}</div></div>'
+                f'<div style="text-align:right;white-space:nowrap"><div style="font-size:20px;font-weight:900;color:{col};line-height:1">{val}</div>'
+                f'<div style="font-size:10px;font-weight:700;color:{col};margin-top:3px">{tag}</div></div></div>'
+                f'<div style="position:relative;background:#eef2f7;border-radius:8px;height:10px;margin-top:9px">'
+                f'<div style="width:{w:.1f}%;height:10px;border-radius:8px;background:linear-gradient(90deg,{col}66,{col})"></div>'
+                f'<div style="position:absolute;left:{tgt:.1f}%;top:-5px;bottom:-5px;border-left:2px dashed #0b2a6f"></div></div></div>')
+    return (out or '<div style="color:#6b7280">No unit data.</div>') + (
+        '<div style="font-size:11px;color:#64748b;margin-top:4px">Bar = average profit on cost (ERP ÷ R&amp;D − 1). Dashed line = 20% target.</div>')
+
+
+def wr_loss_html(d, cnt, judged):
+    """Loss analysis: share of styles priced below actual (R&D) cost, potential loss and the unit split."""
+    esc = lambda v: html_lib.escape(str(v))
+    lossN = cnt[2]
+    okN = judged - lossN
+    pct = lossN / judged * 100 if judged else 0.0
+    L = d[d.status == WR_CATS[2]]
+    loss_amt = float(L.total_loss.sum()) if len(L) else 0.0
+    if not judged:
+        return '<div style="color:#6b7280">No style with both R&amp;D and ERP entered yet.</div>'
+    ok_c, bad_c = "#15803d", "#dc2626"
+    donut = (f'<div style="width:120px;height:120px;border-radius:50%;flex:none;background:conic-gradient({bad_c} 0 {pct:.2f}%, {ok_c} {pct:.2f}% 100%);'
+             f'display:flex;align-items:center;justify-content:center">'
+             f'<div style="width:82px;height:82px;border-radius:50%;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center">'
+             f'<b style="font-size:20px;color:{bad_c if lossN else ok_c}">{pct:.0f}%</b><span style="font-size:10px;color:#64748b">loss-making</span></div></div>')
+    def tile(label, value, sub, c):
+        return (f'<div style="background:{c}12;border:1px solid {c}40;border-radius:10px;padding:7px 9px">'
+                f'<div style="font-size:10px;font-weight:700;color:#475569;text-transform:uppercase;letter-spacing:.03em">{label}</div>'
+                f'<div style="font-size:17px;font-weight:900;color:{c};line-height:1.2">{value}</div>'
+                f'<div style="font-size:10px;color:#64748b">{sub}</div></div>')
+    tiles = ('<div style="display:grid;grid-template-columns:1fr 1fr;gap:7px;flex:1">'
+             + tile("Judged styles", f"{judged}", "R&amp;D + ERP entered", "#1d4ed8")
+             + tile("Profitable", f"{okN}", f"{100 - pct:.0f}% of judged", ok_c)
+             + tile("Loss-making", f"{lossN}", f"{pct:.0f}% below actual cost", bad_c)
+             + tile("Potential loss", wr_usd(loss_amt), "loss-making styles only", bad_c) + '</div>')
+    units = ""
+    for u in WR_UNITS:
+        x = d[(d.unit == u) & d.status.isin(WR_CATS[2:])]
+        if not len(x):
+            continue
+        p = (x.status == WR_CATS[2]).mean() * 100
+        c = bad_c if p > 0 else ok_c
+        units += (f'<div style="display:grid;grid-template-columns:70px 1fr 56px;gap:8px;align-items:center;font-size:12px;margin:5px 0">'
+                  f'<b style="white-space:nowrap">{esc(MD_UNIT_SHORT.get(u, u))}</b>'
+                  f'<div style="background:#eef2f7;border-radius:6px;height:8px"><div style="width:{max(p, 1.5 if p > 0 else 0):.1f}%;height:8px;border-radius:6px;background:{c}"></div></div>'
+                  f'<b style="text-align:right;color:{c}">{p:.0f}%</b></div>')
+    if lossN == 0:
+        banner = ('<div style="margin-top:10px;background:#dcfce7;color:#166534;border-radius:10px;padding:7px 10px;font-size:12px;font-weight:700">'
+                  '✓ No judged style is priced below actual cost.</div>')
+    else:
+        banner = (f'<div style="margin-top:10px;background:#fee2e2;color:#991b1b;border-radius:10px;padding:7px 10px;font-size:12px;font-weight:700">'
+                  f'⚠ {lossN} style{"s" if lossN != 1 else ""} ({pct:.0f}%) priced below actual cost. Review these first.</div>')
+    return (f'<div style="display:flex;gap:12px;align-items:stretch;flex-wrap:wrap">'
+            f'<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px">{donut}</div>{tiles}</div>'
+            f'<div style="margin-top:10px;border-top:1px solid #e2e8f0;padding-top:8px"><div style="font-size:11px;font-weight:800;color:#0b2a6f;margin-bottom:2px">Loss-making share by unit</div>{units}</div>'
+            f'{banner}')
+
+
 def wr_dashboard(d, every, month, label, username, md_map=None):
     esc = lambda v: html_lib.escape(str(v))
     st.markdown(f'<div style="background:linear-gradient(105deg,#071d52,#1565c0 70%,#2b86e8);color:#fff;border-radius:14px;padding:10px 16px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">'
@@ -49933,16 +50012,10 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
     with c1:
         wr_panel("Style Distribution", wr_dist_panel(names, cnt, colors, n))
     with c2:
-        top_ = max([30.0] + [v for v in u["Avg Profit on Cost %"].dropna()])
-        bars = "".join(f'<div style="flex:1;display:flex;flex-direction:column;justify-content:flex-end;height:100%;align-items:center">'
-            f'<b>{"-" if pd.isna(v) else f"{v:.1f}%"}</b><div style="width:55%;height:{0 if pd.isna(v) else max(v, 0)/top_*80:.1f}%;background:{c};border-radius:6px 6px 0 0"></div></div>'
-            for v, c in zip(u["Avg Profit on Cost %"], ["#15803d", "#1d6fd8", "#7c3aed"]))
-        wr_panel("Profit Margin Achievement", f'<div style="position:relative;height:118px;display:flex">{bars}<div style="position:absolute;left:0;right:0;bottom:{20/top_*80:.1f}%;border-top:2px dashed #dc2626"></div></div>'
-                 f'<div style="display:flex;text-align:center">{"".join(f"<b style=flex:1>{esc(x)}</b>" for x in u["Unit"])}</div><div style="color:#dc2626;font-size:12px">- - Target 20% (profit on cost)</div>')
+        wr_panel("📈 Profit Margin Achievement", wr_margin_html(u, s))
     with c3:
         judged = sum(cnt[2:])
-        wr_panel("Loss Analysis", wr_ring([("Not Loss Making", judged-cnt[2], "#1d6fd8"), ("Loss Making", cnt[2], "#f59e0b")],
-                 f"{cnt[2]/judged:.0%}" if judged else "-", "Loss Making"))
+        wr_panel("🛡️ Loss Analysis", wr_loss_html(s, cnt, judged))
     top = d[d.total_loss > 0].nlargest(10, "total_loss")
     wr_panel(f"⚠️ Top 10 Loss-Making Styles | Total Potential Loss: {wr_usd(d.total_loss.sum())}",
              wr_html(["#", "Style", "Buyer", "Color", "Wash Type", "R&amp;D/DZN", "ERP/DZN", "Margin", "Loss/DZN", "Total Loss"],
