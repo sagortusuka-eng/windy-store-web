@@ -52343,24 +52343,31 @@ def rp_build(d, raw, dups, target):
            ("Projected Chemical Cost ($)", wr_usd(tot["chem"])),
            ("Chemical Cost % of Revenue", "-" if pd.isna(tot["chem_pct"]) else f"{tot['chem_pct']:.1f}%")]
     obs = []
+    judged, styles = tot["judged"], tot["styles"]
+    obs.append(f"Coverage: {judged} of {styles} styles have both R&D cost and ERP rate. Margin and loss results describe these {judged} styles only.")
     lb = U[U.Unit != "Total Consolidated"]
-    if len(lb) and lb["Below Actual Cost Styles"].max() > 0:
+    if judged and len(lb) and lb["Below Actual Cost Styles"].max() > 0:
         top = lb.loc[lb["Below Actual Cost Styles"].idxmax()]
-        obs.append(f"{MD_UNIT_SHORT.get(top.Unit, top.Unit)} has the highest number of below-actual-cost styles: {int(top['Below Actual Cost Styles'])} "
-                   f"of {tot['judged']} judged styles across all units.")
+        obs.append(f"{MD_UNIT_SHORT.get(top.Unit, top.Unit)} has the highest number of below-actual-cost styles: "
+                   f"{int(top['Below Actual Cost Styles'])} of {judged} judged styles.")
+    elif judged:
+        obs.append("No unit has a below-actual-cost style among the judged styles in this selection.")
     else:
-        obs.append("No unit has a below-actual-cost style in this selection.")
+        obs.append("No unit can be judged yet: no style has both R&D cost and ERP rate.")
     if len(BC):
         b0 = BC.iloc[0]
         obs.append(f"{b0.Buyer} contributes the highest potential loss: {wr_usd(b0['Potential Loss ($)'])} "
                    f"({b0['Share of Total Loss %']:.0f}% of total).")
-    if len(CM) and CM["Target Achievement %"].notna().any():
-        low = CM.dropna(subset=["Target Achievement %"]).iloc[0]
+    mapped = CM[CM.Merchant != "Not Mapped"].dropna(subset=["Target Achievement %"])
+    if len(mapped):
+        low = mapped.iloc[0]
         obs.append(f"{low.Merchant} has the lowest Chairman target achievement: {low['Target Achievement %']:.1f}% "
                    f"({int(low['Target Achieved Styles'])} of {int(low['Total Eligible Styles'])} eligible styles).")
     if tot["t_elig"]:
         obs.append(f"{tot['t_ach']} of {tot['t_elig']} eligible styles ({tot['t_pct']:.1f}%) achieve the ${target:.2f}/DZN target. "
                    f"Potential target gap: {wr_usd(tot['t_gap'])} (potential shortfall, not actual loss).")
+    else:
+        obs.append(f"No eligible style has an ERP rate yet, so the ${target:.2f}/DZN achievement cannot be calculated.")
     if tot["excluded"]:
         names = ", ".join(f"{w} ({int(n)} style{'s' if int(n) != 1 else ''})" for w, n in zip(EX["Wash Type"], EX["Excluded Styles"]))
         obs.append(f"Excluded from the ${target:.2f}/DZN target by wash-type policy: {names}. They do not reduce the achievement %.")
@@ -52371,9 +52378,9 @@ def rp_build(d, raw, dups, target):
     gtxt = ", ".join(f"{n} {t}" for n, t in gaps if n)
     obs.append(f"Data gaps to fix: {gtxt}." if gtxt else "All key data fields are complete for this selection.")
     if not len(LT):
-        obs.append("No style is below actual cost in this selection.")
+        obs.append("No judged style is below actual cost in this selection." if judged else "Loss cannot be assessed until R&D cost and ERP rate are entered.")
     else:
-        obs.append(f"{len(LT)} style(s) are below actual cost with total potential loss of {wr_usd(loss_total)}. Top 10 are listed first in the loss section.")
+        obs.append(f"{len(LT)} style{'s' if len(LT) != 1 else ''} below actual cost, with total potential loss of {wr_usd(loss_total)}. Top 10 are listed first in the loss section.")
     return {"tot": tot, "U": U, "B": B, "M": M, "LT": LT, "BC": BC, "CM": CM, "CB": CB, "CU": CU, "EX": EX, "DQ": DQ,
             "fin": fin, "OBS": obs, "target": target, "raw": raw, "dups": dups}
 
@@ -52505,7 +52512,7 @@ def rp_pdf(meta, R, generated, username):
         canv.rect(0, H - 24, W, 24, stroke=0, fill=1)
         canv.setFillColor(colors.white)
         canv.setFont("Helvetica-Bold", 8.5)
-        canv.drawString(M, H - 15, "KC & WINDY WASHING LTD.   ·   MONTHLY WASH RATE ANALYSIS & COST PERFORMANCE REPORT")
+        canv.drawString(M, H - 15, f"WINDY GROUP · WASHING DIVISION   ·   {meta.get('title', 'ALL WASHING REPORT')}")
         canv.setFont("Helvetica", 8)
         canv.drawRightString(W - M, H - 15, f"Reporting Month: {meta['month_label']}")
         canv.setFillColor(grey)
@@ -52516,8 +52523,8 @@ def rp_pdf(meta, R, generated, username):
 
     tot, U, B, Mt, LT, BC, CM, CB, CU, EX, DQ = (R[k] for k in ("tot", "U", "B", "M", "LT", "BC", "CM", "CB", "CU", "EX", "DQ"))
     tgt = R["target"]
-    story = [Paragraph("KC &amp; Windy Washing Ltd.", ParagraphStyle("co", parent=body, fontName="Helvetica-Bold", fontSize=11, textColor=navy)),
-             Paragraph("Monthly Wash Rate Analysis &amp; Cost Performance Report", h1),
+    story = [Paragraph("WINDY GROUP · WASHING DIVISION", ParagraphStyle("co", parent=body, fontName="Helvetica-Bold", fontSize=11, textColor=navy)),
+             Paragraph(xesc(meta.get("title", "ALL WASHING REPORT")), h1),
              Paragraph("Unit-wise | Buyer-wise | Merchant-wise | Style-wise Performance &amp; Profitability Analysis", small), Spacer(1, 8)]
     meta_rows = pd.DataFrame([("Reporting Month", meta["month_label"]), ("Reporting Scope", meta["scope"]),
                               ("Prepared By", username), ("Generated", generated), ("Version", RP_VERSION),
@@ -52626,6 +52633,16 @@ def rp_reset():
     st.session_state["rp_view"] = False
 
 
+def rp_scope_title(unit_pick):
+    if unit_pick in (None, "All Units"):
+        return "ALL WASHING REPORT"
+    return f"{MD_UNIT_SHORT.get(unit_pick, unit_pick).upper()} WASHING REPORT"
+
+
+def rp_scope_label(u):
+    return "All Washing" if u == "All Washing" else f"{MD_UNIT_SHORT.get(u, u)} Washing"
+
+
 def rp_page(base, role, ho, unit, username):
     run_once_per_process("rp_schema", rp_schema)
     target = md_target()
@@ -52636,43 +52653,46 @@ def rp_page(base, role, ho, unit, username):
     bmap = md_buyer_map()
     buyers = ["All Buyers"] + sorted(base.buyer.dropna().unique())
     merchs = ["All Merchants"] + sorted(rp_merchant_series(base, bmap).dropna().unique())
-    for k_, o in (("rp_buyer", buyers), ("rp_merch", merchs)):
+    scopes = ["All Washing"] + WR_UNITS if ho else [unit]
+    for k_, o in (("rp_buyer", buyers), ("rp_merch", merchs), ("rp_scope", scopes)):
         if st.session_state.get(k_) not in o:
             st.session_state.pop(k_, None)
+    st.markdown("<style>.st-key-rp_scope div[role=radiogroup]{gap:6px}.st-key-rp_scope label{border:1px solid #cfdcf3;border-radius:9px;padding:4px 12px;background:#fff}"
+                ".st-key-rp_scope label p{font-size:13px;font-weight:800;color:#0b2a6f}.st-key-rp_scope label>div:first-child{display:none}"
+                ".st-key-rp_scope label:has(input:checked){background:#0b2a6f;border-color:#0b2a6f}.st-key-rp_scope label:has(input:checked) p{color:#fff}</style>",
+                unsafe_allow_html=True)
+    st.radio("Report scope", scopes, horizontal=True, key="rp_scope", label_visibility="collapsed", format_func=rp_scope_label)
+    scope_sel = st.session_state.get("rp_scope", scopes[0])
+    unit_pick = "All Units" if scope_sel == "All Washing" else scope_sel
+    title = rp_scope_title(unit_pick)
     st.markdown('<div style="background:linear-gradient(105deg,#071d52,#1565c0 70%,#2b86e8);color:#fff;border-radius:14px;padding:12px 18px;'
-                'display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px">'
-                '<div><div style="font-size:12px">KC &amp; Windy Washing Ltd.</div><div style="font-size:20px;font-weight:800">REPORT – EXECUTIVE MANAGEMENT SUMMARY</div>'
-                '<div style="font-size:13px;font-weight:700">MONTHLY WASH RATE ANALYSIS &amp; COST PERFORMANCE REPORT</div>'
-                '<div style="font-size:12px;opacity:.9">Unit-wise | Buyer-wise | Merchant-wise | Style-wise Performance &amp; Profitability Analysis</div></div>'
+                'display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin:8px 0">'
+                f'<div><div style="font-size:12px;letter-spacing:.06em">WINDY GROUP · WASHING DIVISION</div><div style="font-size:22px;font-weight:900">{esc_html(title)}</div>'
+                '<div style="font-size:12px;opacity:.9">Executive Management Summary · Monthly Wash Rate Analysis &amp; Cost Performance</div></div>'
                 f'<div style="text-align:right;font-size:12px"><div>Chairman Sir target</div><div style="font-size:18px;font-weight:900">{md_money(target)} / DZN</div>'
                 f'<div style="margin-top:4px">Prepared by <b>{esc_html(username)}</b></div></div></div>', unsafe_allow_html=True)
-    f1, f2, f3, f4 = st.columns(4)
+    f1, f2, f3 = st.columns(3)
     month = f1.selectbox("Reporting Month", months, key="rp_month", format_func=rp_month_label)
-    if ho:
-        unit_pick = f2.selectbox("Unit", ["All Units"] + WR_UNITS, key="rp_unit", format_func=lambda u: MD_UNIT_SHORT.get(u, u))
-    else:
-        unit_pick = unit
-        f2.text_input("Unit", value=unit or "", disabled=True, key="rp_unit_ro")
-    buyer = f3.selectbox("Buyer", buyers, key="rp_buyer")
-    merch = f4.selectbox("Merchant", merchs, key="rp_merch")
-    if role == "admin":
-        rp_elig_editor(base, username)
+    buyer = f2.selectbox("Buyer", buyers, key="rp_buyer")
+    merch = f3.selectbox("Merchant", merchs, key="rp_merch")
 
     d, raw, dups = rp_frame(base, month, unit_pick, buyer, merch, target)
-    scope = f"{MD_UNIT_SHORT.get(unit_pick, unit_pick) if ho else unit} · Buyer: {buyer} · Merchant: {merch}"
+    scope = f"{'All washing units' if unit_pick == 'All Units' else MD_UNIT_SHORT.get(unit_pick, unit_pick) + ' Washing'} · Buyer: {buyer} · Merchant: {merch}"
     if not len(d):
         st.info("No style for this selection.")
+        if role == "admin":
+            rp_elig_editor(base, username)
         return
     R = rp_build(d, raw, dups, target)
     tot = R["tot"]
     now = _md_stamp()
-    meta = {"month_label": rp_month_label(month), "scope": scope}
+    meta = {"month_label": rp_month_label(month), "scope": scope, "title": title}
     a1, a2, a3, a4 = st.columns([1.3, 1.5, 1.5, 3])
     a1.button("👁 View PDF Report", key="rp_view_btn", type="primary", use_container_width=True,
               on_click=lambda: st.session_state.__setitem__("rp_view", not st.session_state.get("rp_view", False)))
     pdf_bytes = rp_pdf(meta, R, now, username)
     xl_bytes = wr_to_excel({
-        "Executive Summary": pd.DataFrame([("Reporting Month", meta["month_label"]), ("Scope", scope), ("Target ($/DZN)", f"{target:.2f}"),
+        "Executive Summary": pd.DataFrame([("Report", title), ("Reporting Month", meta["month_label"]), ("Scope", scope), ("Target ($/DZN)", f"{target:.2f}"),
                                            ("Total Styles", tot["styles"]), ("Total Plan Quantity", tot["plan"]),
                                            *[(a, b.replace("&#36;", "$")) for a, b in R["fin"]],
                                            ("Eligible styles", tot["t_elig"]), ("Achieving target", tot["t_ach"]),
@@ -52680,15 +52700,16 @@ def rp_page(base, role, ho, unit, username):
                                            ("Potential target gap ($)", f"{tot['t_gap']:.2f}")], columns=["Particulars", "Value"]).astype(str),
         "Unit-wise": R["U"], "Buyer-wise": R["B"], "Merchant-wise": R["M"], "Style Loss": R["LT"],
         "Chairman Merchant": R["CM"], "Chairman Buyer": R["CB"], "Chairman Unit": R["CU"], "Data Quality": R["DQ"]})
-    a2.download_button("📄 Export Management PDF", pdf_bytes, f"Management_Report_{month}.pdf", key="rp_pdf", use_container_width=True)
-    a3.download_button("📗 Export Excel", xl_bytes, f"Management_Report_{month}.xlsx", key="rp_xl", use_container_width=True)
+    a2.download_button("📄 Export Management PDF", pdf_bytes, f"{title.title().replace(' ', '_')}_{month}.pdf", key="rp_pdf", use_container_width=True)
+    a3.download_button("📗 Export Excel", xl_bytes, f"{title.title().replace(' ', '_')}_{month}.xlsx", key="rp_xl", use_container_width=True)
     if st.session_state.get("rp_view"):
         try:
             st.pdf(pdf_bytes, height=640)
         except Exception:
             st.info("In-app preview is not available on this server. Use Export Management PDF to open the report.")
-    st.caption(md_md(f"Scope: {scope} · Projected values are based on Plan Qty ÷ 12. Potential loss = actual cost loss only. Target gap = potential shortfall."))
+    st.caption(md_md(f"Scope: {scope} · Projected values use Plan Qty ÷ 12. Potential loss = actual cost loss only. Target gap = potential shortfall."))
 
+    # ---- page 1: headline numbers, financial summary, observations ----
     cards = [("👕", "Total Styles (Color Wise)", f"{tot['styles']:,}", "#1d4ed8", f"{tot['judged']} judged styles (R&D + ERP)")]
     for lbl, key, c, ic in (("Below Actual Cost", "below", RP_CLR["below"], "🔻"), ("Below 10% Margin", "b10", RP_CLR["b10"], "⚠️"),
                             ("10% Profit Margin", "m10", RP_CLR["m10"], "📊"), ("20% Profit Margin", "m20", RP_CLR["m20"], "🏆"),
@@ -52696,8 +52717,19 @@ def rp_page(base, role, ho, unit, username):
         p = tot[key] / tot["judged"] * 100 if tot["judged"] else float("nan")
         cards.append((ic, lbl, f"{tot[key]:,} · {p:.1f}%" if tot["judged"] else "-", c, "of judged styles"))
     md_cards(cards)
+    wr_head("Key Financial Summary  ·  projected unless marked actual")
+    fcols = st.columns(len(R["fin"]))
+    for col, (lbl, val) in zip(fcols, R["fin"]):
+        col.markdown(f'<div style="background:#eef4ff;border:1px solid #cfdcf3;border-radius:10px;padding:8px 10px">'
+                     f'<div style="font-size:11px;font-weight:700;color:#0b2a6f">{esc_html(lbl)}</div>'
+                     f'<div style="font-size:18px;font-weight:900;color:#0b2a6f">{val}</div></div>', unsafe_allow_html=True)
+    wr_head("Important Management Observations")
+    for o in R["OBS"]:
+        st.markdown("• " + md_md(o))
 
-    wr_head("1. Unit-wise Summary")
+    # ---- unit-wise report (direct) ----
+    single = unit_pick != "All Units"
+    wr_head(f"Unit-wise Report · {MD_UNIT_SHORT.get(unit_pick, unit_pick)} Washing" if single else "1. Unit-wise Summary")
     st.dataframe(R["U"][["Unit", "Total Styles", "Total Plan Quantity", "Avg ERP Rate/DZN ($)", "Avg R&D Actual Cost/DZN ($)",
                          "Avg Actual Bulk Cost/DZN ($)", "Below Actual Cost Styles", "Below 10% Styles", "10% Margin Styles",
                          "20% Margin Styles", "30% Margin Styles", "Projected Revenue ($)", "Potential Loss Value ($)",
@@ -52736,7 +52768,8 @@ def rp_page(base, role, ho, unit, username):
         with st.expander(f"All {len(lt)} loss-making styles (sorted by highest potential loss)"):
             st.dataframe(lt, hide_index=True, use_container_width=True, column_config=rp_cfg(lt))
     else:
-        st.success("No style is below actual cost in this selection.")
+        st.info("No judged style is below actual cost in this selection." if tot["judged"] else
+                "Loss cannot be assessed yet: no style in this selection has both R&D cost and ERP rate.")
 
     wr_head("4. Merchant-wise Summary")
     st.dataframe(R["M"][["Merchant", "Total Buyers", "Total Styles", "Total Plan Quantity", "Avg ERP Rate/DZN ($)", "Avg R&D Actual Cost/DZN ($)",
@@ -52744,27 +52777,31 @@ def rp_page(base, role, ho, unit, username):
                          "20% Margin Styles", "30% Margin Styles", "Projected Revenue ($)", "Potential Loss Value ($)",
                          "Projected Chemical Cost ($)", "Chemical Cost % of Revenue"]],
                  hide_index=True, use_container_width=True, column_config=rp_cfg(R["M"]))
+    mapped_m = R["M"][R["M"].Merchant != "Not Mapped"]
     m1, m2, m3 = st.columns(3)
     with m1:
-        rp_simple_bar(R["M"], "Merchant", "Potential Loss Value ($)", "Highest loss by merchant (USD)", "#dc2626", ",.2f")
+        rp_simple_bar(mapped_m, "Merchant", "Potential Loss Value ($)", "Highest loss by merchant (USD)", "#dc2626", ",.2f")
     with m2:
-        rp_simple_bar(R["M"], "Merchant", "Below Actual Cost Styles", "Below-actual-cost styles by merchant", "#ea580c", ".0f")
+        rp_simple_bar(mapped_m, "Merchant", "Below Actual Cost Styles", "Below-actual-cost styles by merchant", "#ea580c", ".0f")
     with m3:
-        rp_simple_bar(R["M"], "Merchant", "Chemical Cost % of Revenue", "Chemical cost % of revenue", "#0d9488", ".1f")
+        rp_simple_bar(mapped_m, "Merchant", "Chemical Cost % of Revenue", "Chemical cost % of revenue", "#0d9488", ".1f")
     def rp_profit(g):
         e, r_ = rp_wavg(g, "erp"), rp_wavg(g, "rnd")
         return (e / r_ - 1) * 100 if r_ and r_ == r_ and e == e else float("nan")
-    mj = pd.Series({m: rp_profit(g) for m, g in d[d.judged].groupby("merchant")}, dtype=float).dropna()
-    if len(mj):
-        best = mj.idxmax(); worst_loss = R["M"].sort_values("Potential Loss Value ($)", ascending=False).iloc[0]
-        hi_below = R["M"].sort_values("Below Actual Cost Styles", ascending=False).iloc[0]
-        hi_chem = R["M"].dropna(subset=["Chemical Cost % of Revenue"]).sort_values("Chemical Cost % of Revenue", ascending=False)
+    mj = pd.Series({m: rp_profit(g) for m, g in d[d.judged & (d.merchant != "Not Mapped")].groupby("merchant")}, dtype=float).dropna()
+    if len(mapped_m):
+        worst_loss = mapped_m.sort_values("Potential Loss Value ($)", ascending=False).iloc[0]
+        hi_below = mapped_m.sort_values("Below Actual Cost Styles", ascending=False).iloc[0]
+        hi_chem = mapped_m.dropna(subset=["Chemical Cost % of Revenue"]).sort_values("Chemical Cost % of Revenue", ascending=False)
         ins = [f"Highest loss: **{worst_loss.Merchant}** ({wr_usd(worst_loss['Potential Loss Value ($)'])})",
-               f"Most below-actual-cost styles: **{hi_below.Merchant}** ({int(hi_below['Below Actual Cost Styles'])})",
-               f"Best profitability: **{best}** ({mj[best]:.1f}% profit on cost)"]
+               f"Most below-actual-cost styles: **{hi_below.Merchant}** ({int(hi_below['Below Actual Cost Styles'])})"]
+        if len(mj):
+            ins.append(f"Best profitability: **{mj.idxmax()}** ({mj.max():.1f}% profit on cost)")
         if len(hi_chem):
             ins.append(f"Highest chemical cost %: **{hi_chem.iloc[0].Merchant}** ({hi_chem.iloc[0]['Chemical Cost % of Revenue']:.1f}%)")
         st.markdown("  \n".join("• " + x for x in ins))
+    if (R["M"].Merchant == "Not Mapped").any():
+        st.caption("'Not Mapped' styles are shown in the table but are not ranked as a merchant. Map their buyers in the merchant mapping to include them.")
 
     wr_head(f"5. Chairman Sir Target Achievement  ·  {md_money(target)} per DZN")
     md_cards([("🎯", "Total Eligible Styles", f"{tot['t_elig']:,}", "#1d4ed8", "wash types compared with target"),
@@ -52795,19 +52832,11 @@ def rp_page(base, role, ho, unit, username):
         st.dataframe(R["CB"][R["CB"]["Below Target Styles"] > 0].head(10)[["Buyer", "Below Target Styles", "Target Achievement %", "Potential Target Gap ($)"]],
                      hide_index=True, use_container_width=True, column_config=ccfg)
 
-    wr_head("6. Key Financial Summary")
-    fcols = st.columns(len(R["fin"]))
-    for col, (lbl, val) in zip(fcols, R["fin"]):
-        col.markdown(f'<div style="background:#eef4ff;border:1px solid #cfdcf3;border-radius:10px;padding:8px 10px">'
-                     f'<div style="font-size:11px;font-weight:700;color:#0b2a6f">{esc_html(lbl)}</div>'
-                     f'<div style="font-size:18px;font-weight:900;color:#0b2a6f">{esc_html(val)}</div></div>', unsafe_allow_html=True)
-
-    wr_head("7. Management Observations")
-    st.markdown("\n".join(f"- {o}" for o in R["OBS"]))
-
-    wr_head("8. Data Quality & Reconciliation")
+    wr_head("6. Data Quality & Reconciliation")
     st.dataframe(R["DQ"], hide_index=True, use_container_width=True, column_config={"Share %": st.column_config.NumberColumn(format="%.1f%%")})
     st.caption("Consolidated totals equal the sum of the unit rows. Projected values use Plan Qty ÷ 12. All financial values are in USD ($).")
+    if role == "admin":
+        rp_elig_editor(base, username)
 
 
 def esc_html(v):
