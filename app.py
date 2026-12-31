@@ -49816,7 +49816,7 @@ WR_NAV = ["🏠 Overview", "📝 Data Input", "👥 Buyer-wise Report", "👕 St
 def wr_go(i, buyer=None):
     st.session_state["wr_nav"] = WR_NAV[i]
     if buyer:
-        st.session_state["wr_merch"], st.session_state["wr_buyer"] = "All", buyer
+        st.session_state["bw_merch"], st.session_state["bw_buyer"], st.session_state["bw_open"] = "All Merchants", buyer, buyer
 
 def wr_usd(v, d=2):
     return "Pending" if pd.isna(v) else f"&#36;{v:,.{d}f}"
@@ -50085,6 +50085,9 @@ def wr_screen(role, unit, ho, username):
     if nav == WR_NAV[1]:
         if ho:
             with st.expander("📥 Monthly Wash Plan import"): wr_plan_input(ho)
+    if nav == WR_NAV[2]:                      # Buyer-wise Report (BI dashboard)
+        bw_page(base, role, ho, unit, username)
+        return
     if nav == WR_NAV[7]:
         md_target_screen(base, role, ho, unit, username)
         return
@@ -50101,7 +50104,6 @@ def wr_screen(role, unit, ho, username):
     if nav == WR_NAV[1]:
         if ho: wr_merchant_form(d, username)
         wr_master(d, role, username)
-    if nav == WR_NAV[2]: wr_buyer_report(d)
     if nav == WR_NAV[3]:
         wr_table(d[WR_COLS + ["chem_est", "chem_act", "act_qty", "act_cost"]])
         wr_style_analysis(d, "wr_st")
@@ -50996,6 +50998,457 @@ def wr_access_panel():
     if st.button("Save access", key="wr_as") and wr_save_access(u, r, n):
         st.success("Saved.")
     st.dataframe(qdf("SELECT * FROM wr_access"), hide_index=True)
+
+
+# ===================== BUYER-WISE REPORT – BI DASHBOARD (USD) =====================
+# Replaces the old Buyer-wise Report screen. Data = wr_plan + wr_bulk (actual DB data only).
+# MD Sir target = wash price per DZN (Admin setting). Profit figures use the existing Wash Rate rules.
+BW_OK, BW_BAD = "#1d6fd8", "#f97316"
+BW_BAND_ORDER = ["Good Performance", "Needs Improvement", "Below Target", "Critical Performance", MD_NO_DATA]
+
+
+def bw_lines(base, target):
+    """One row per MD style line (all months): merchant, MD status and gap, plus profitability and actual bulk figures."""
+    bulk = qdf("SELECT * FROM wr_bulk")
+    ev = wr_enrich(wr_analyse(base.copy()), bulk)           # row level, same formulas as the Wash Rate screens
+    ev["loss_ok"] = ev.total_loss.where(~ev.status.isin(WR_CATS[:2]))   # missing R&D / ERP never counts as loss
+    agg = ev.groupby(MD_KEYS, as_index=False).agg(
+        rnd=("rnd", "first"), cost_status=("status", "first"), loss=("loss_ok", "sum"),
+        chem_est=("chem_est", "sum"), act_qty=("act_qty", "sum"),
+        act_cost=("act_cost", lambda s: s.sum(min_count=1)))
+    L = md_prepare(base, target).merge(agg, on=MD_KEYS, how="left")
+    L["judged"] = L.cost_status.isin(WR_CATS[2:])
+    return L
+
+
+def bw_filter(L, month, unit, merch, buyer):
+    x = L[L.month == month]
+    if unit != "All Units": x = x[x.unit == unit]
+    if merch != "All Merchants": x = x[x.merchant == merch]
+    if buyer != "All Buyers": x = x[x.buyer == buyer]
+    return x
+
+
+def bw_kpis(x, target):
+    t = md_totals(x, target)
+    return {"styles": t["n"], "ach": t["ach"], "bel": t["bel"], "miss": t["miss"], "pct": t["pct"], "avg": t["avg"],
+            "plan": t["plan"], "chem": float(x.chem_est.sum()), "loss": float(x.loss.sum()), "gap": t["pot"],
+            "act_qty": float(x.act_qty.sum()), "act_cost": float(x.act_cost.sum(min_count=1)) if x.act_cost.notna().any() else float("nan"),
+            "judged": int(x.judged.sum()), "loss_styles": int((x.cost_status == WR_CATS[2]).sum())}
+
+
+def bw_buyers(x, target):
+    rows = []
+    for buyer, g in x.groupby("buyer", sort=False):
+        t = md_totals(g, target)
+        r = g[(g.rnd > 0) & (g.erp > 0)]
+        w = r.qty.sum()
+        cnt = {k: int((g.cost_status == k).sum()) for k in WR_CATS}
+        rows.append({"Buyer": buyer, "Merchant": ", ".join(sorted(set(g.merchant))), "Total Styles": t["n"],
+                     "Plan Qty": t["plan"], "Target Achieved": t["ach"], "Below Target": t["bel"], "Missing Rate": t["miss"],
+                     "Achievement %": t["pct"], "Avg Wash Rate/DZN ($)": t["avg"],
+                     "R&D/DZN ($)": (r.rnd * r.qty).sum() / w if w else float("nan"),
+                     "ERP/DZN ($)": (r.erp * r.qty).sum() / w if w else float("nan"),
+                     "Avg Profit Margin %": ((r.erp * r.qty).sum() / (r.rnd * r.qty).sum() - 1) * 100 if w else float("nan"),
+                     "Below Actual Cost": cnt[WR_CATS[2]], "Below 10%": cnt[WR_CATS[3]], "10% Margin": cnt[WR_CATS[4]],
+                     "20% Margin": cnt[WR_CATS[5]], "30% Margin": cnt[WR_CATS[6]],
+                     "Potential Loss ($)": float(g.loss.sum()), "MD Potential Gap ($)": t["pot"],
+                     "Chemical Cost ($)": float(g.chem_est.sum()),
+                     "Actual Bulk Cost ($)": float(g.act_cost.sum(min_count=1)) if g.act_cost.notna().any() else float("nan"),
+                     "Status": md_band(t["pct"])})
+    cols = ["Buyer", "Merchant", "Total Styles", "Plan Qty", "Target Achieved", "Below Target", "Missing Rate", "Achievement %",
+            "Avg Wash Rate/DZN ($)", "R&D/DZN ($)", "ERP/DZN ($)", "Avg Profit Margin %", "Below Actual Cost", "Below 10%",
+            "10% Margin", "20% Margin", "30% Margin", "Potential Loss ($)", "MD Potential Gap ($)", "Chemical Cost ($)",
+            "Actual Bulk Cost ($)", "Status"]
+    b = pd.DataFrame(rows, columns=cols)
+    return b.sort_values("Potential Loss ($)", ascending=False).reset_index(drop=True)
+
+
+def bw_style_frame(g, target):
+    g = g.sort_values(["buyer", "unit", "style"])
+    margin = (g.erp / g.rnd - 1) * 100
+    return pd.DataFrame({
+        "Month": g.month.values, "Buyer": g.buyer.values, "Merchant": g.merchant.values, "Unit": g.unit.map(MD_UNIT_SHORT).values,
+        "Style": g["style"].values, "Color": g.color.values, "Wash Type": g.wash_type.values, "Plan Qty": g.qty.values,
+        "R&D/DZN ($)": g.rnd.values, "ERP/DZN ($)": g.erp.values, "Profit Margin %": margin.where((g.rnd > 0) & (g.erp > 0)).values,
+        "Cost Status": g.cost_status.fillna("-").values, "Target Status": g.status.values,
+        "Gap/DZN ($)": g.gap.values, "Potential Loss ($)": g.loss.values, "Chemical Cost ($)": g.chem_est.values,
+        "Actual Bulk Cost ($)": g.act_cost.values}).reset_index(drop=True)
+
+
+def bw_money(v):
+    return "Pending" if v is None or pd.isna(v) else f"${v:,.2f}"
+
+
+def bw_cards(k, target):
+    md_cards([
+        ("👕", "Total Styles (Color Wise)", f"{k['styles']:,}", "#1d4ed8", ""),
+        ("✅", "Target Achieved", f"{k['ach']:,}", MD_STYLE_FG[MD_ACH],
+         "Pending" if pd.isna(k["pct"]) else f"{k['pct']:.1f}% of rated · MD target"),
+        ("🔻", "Below Target", f"{k['bel']:,}", MD_STYLE_FG[MD_BELOW],
+         "" if not k["bel"] + k["ach"] else f"{k['bel'] / (k['bel'] + k['ach']):.1f}% of rated"),
+        ("📈", "Avg Wash Rate/DZN (USD)", md_money(k["avg"]), "#7c3aed", ""),
+        ("🧪", "Total Chemical Cost (USD)", md_money(k["chem"]), "#0891b2", "estimated, plan qty"),
+        ("⚠️", "Potential Loss (USD)", md_money(k["loss"]), MD_STYLE_FG[MD_BELOW], "profit analysis, not actual loss"),
+    ])
+
+
+def bw_overview_chart(b):
+    import altair as alt
+    rows = []
+    for _, r in b.sort_values("Total Styles", ascending=False).head(8).iterrows():
+        rated = r["Target Achieved"] + r["Below Target"]
+        if rated:
+            rows.append({"cat": str(r.Buyer), "metric": "Target Achieved", "val": r["Target Achieved"] / rated * 100})
+            rows.append({"cat": str(r.Buyer), "metric": "Below Target", "val": r["Below Target"] / rated * 100})
+    if not rows:
+        st.caption("No rated styles yet for this selection.")
+        return
+    df = pd.DataFrame(rows)
+    ch = alt.Chart(df).mark_bar(cornerRadius=3).encode(
+        x=alt.X("cat:N", sort=None, title=None), xOffset=alt.XOffset("metric:N"),
+        y=alt.Y("val:Q", title="% of rated styles", scale=alt.Scale(domain=[0, 100])),
+        color=alt.Color("metric:N", scale=alt.Scale(domain=["Target Achieved", "Below Target"], range=[BW_OK, BW_BAD]),
+                        legend=alt.Legend(orient="top", title=None)),
+        tooltip=[alt.Tooltip("cat:N", title="Buyer"), alt.Tooltip("metric:N", title="Status"), alt.Tooltip("val:Q", format=".1f", title="%")])
+    st.altair_chart(ch.properties(height=260), use_container_width=True)
+
+
+def bw_donut(b):
+    import altair as alt
+    s = b.sort_values("Total Styles", ascending=False)
+    rows = [(str(r.Buyer), int(r["Total Styles"])) for _, r in s.head(4).iterrows() if r["Total Styles"]]
+    rest = int(s.iloc[4:]["Total Styles"].sum())
+    if rest: rows.append(("Others", rest))
+    if not rows:
+        st.caption("No styles.")
+        return
+    df = pd.DataFrame(rows, columns=["Buyer", "Styles"])
+    st.altair_chart(alt.Chart(df).mark_arc(innerRadius=58).encode(
+        theta="Styles:Q", color=alt.Color("Buyer:N", legend=alt.Legend(orient="right", title=None)),
+        tooltip=["Buyer:N", "Styles:Q"]).properties(height=230), use_container_width=True)
+
+
+def bw_insight(b, k, target):
+    if not len(b):
+        return "No buyer data for this selection."
+    top = b.sort_values("Potential Loss ($)", ascending=False).head(2)
+    share = top["Potential Loss ($)"].sum() / k["loss"] * 100 if k["loss"] else 0
+    names = " and ".join(top.Buyer.astype(str))
+    msg = f"{names} contribute {share:.0f}% of the potential loss." if k["loss"] else "No potential loss in this selection."
+    if k["bel"]:
+        worst = b.sort_values("MD Potential Gap ($)", ascending=False).iloc[0]
+        msg += f" Focus on achieving the ${target:.2f}/DZN target: {worst.Buyer} has the largest MD gap."
+    return msg
+
+
+def bw_top5(b):
+    t = b.sort_values("Potential Loss ($)", ascending=False).head(5)[["Buyer", "Potential Loss ($)", "MD Potential Gap ($)"]]
+    t.insert(0, "#", range(1, len(t) + 1))
+    return t.reset_index(drop=True)
+
+
+def bw_go_buyer(buyer):
+    st.session_state["bw_open"] = buyer
+
+
+def bw_back():
+    st.session_state["bw_open"] = None
+    st.session_state["bw_ver"] = st.session_state.get("bw_ver", 0) + 1
+
+
+def bw_buyer_dashboard(x, buyer, target, unit, merch):
+    b = x[x.buyer == buyer]
+    bf = bw_buyers(b, target)
+    st.button("← Back to Buyer-wise Report", key="bw_back", on_click=bw_back)
+    merch_txt = ", ".join(sorted(set(b.merchant))) if len(b) else "-"
+    st.markdown(f'<div style="background:linear-gradient(105deg,#071d52,#1565c0 70%,#2b86e8);color:#fff;border-radius:14px;padding:10px 16px;margin:4px 0 8px">'
+                f'<div style="font-size:12px">Buyer-wise Dashboard</div><div style="font-size:19px;font-weight:800">{html_lib.escape(str(buyer))}</div>'
+                f'<div style="font-size:12px">Merchant: {html_lib.escape(merch_txt)} · Unit: {html_lib.escape(unit)} · Merchant filter: {html_lib.escape(merch)}</div></div>',
+                unsafe_allow_html=True)
+    if not len(b):
+        st.info("No style for this buyer in the selected filters.")
+        return
+    bw_cards(bw_kpis(b, target), target)
+    rated = b[b.status != MD_MISS].copy()
+    if len(rated):
+        rated["Style Label"] = rated["style"] + " / " + rated.color
+        md_bar(rated.nlargest(15, "gap"), "Style Label", "erp", f"ERP/DZN vs ${target:.2f} target - top 15 by gap (USD)",
+               fixed=BW_OK, ref=target, tip_fmt="$.2f")
+    st.markdown("**All styles of this buyer**")
+    f = bw_style_frame(b, target)
+    st.dataframe(f, hide_index=True, use_container_width=True, height=min(520, 60 + 35 * len(f)), column_config={
+        c: st.column_config.NumberColumn(c, format="$%.2f") for c in f.columns if "($)" in c})
+
+
+def bw_page(base, role, ho, unit, username):
+    run_once_per_process("md_target_schema", md_schema)
+    if st.session_state.get("bw_msg"):
+        st.success(st.session_state.pop("bw_msg"))
+    target = md_target()
+    L = bw_lines(base, target)
+    months = sorted(L.month.dropna().unique(), reverse=True)
+    if not months:
+        st.info("No plan month found for this scope.")
+        return
+    units = ["All Units"] + WR_UNITS if ho else [unit or "Your scope"]
+    merchants = ["All Merchants"] + sorted(L.merchant.unique())
+    buyers = ["All Buyers"] + sorted(L.buyer.unique())
+    for k_, opts in (("bw_merch", merchants), ("bw_buyer", buyers)):
+        if st.session_state.get(k_) not in opts:
+            st.session_state.pop(k_, None)            # stale value (e.g. after an import): reset quietly
+    st.markdown(f'<div style="background:linear-gradient(105deg,#071d52,#1565c0 70%,#2b86e8);color:#fff;border-radius:14px;padding:10px 16px;'
+                f'display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px">'
+                f'<div><div style="font-size:12px">KC &amp; Windy Washing Ltd.</div><div style="font-size:19px;font-weight:800">📊 Buyer-wise Report</div>'
+                f'<div style="font-size:12px">Buyer Performance &amp; Wash Rate Analysis</div></div>'
+                f'<div style="text-align:right"><div style="font-size:11px">MD Sir Target</div><div style="font-size:18px;font-weight:900">{md_money(target)} per DZN</div></div></div>',
+                unsafe_allow_html=True)
+    c1, c2, c3, c4 = st.columns(4)
+    month = c1.selectbox("Month", months, key="bw_month")
+    if ho:
+        unit_pick = c2.selectbox("Unit", units, key="bw_unit", format_func=lambda u: MD_UNIT_SHORT.get(u, u))
+    else:
+        unit_pick = "All Units"
+        c2.text_input("Unit", value=unit or "", disabled=True, key="bw_unit_ro")
+    merch = c3.selectbox("Merchant", merchants, key="bw_merch")
+    buyer = c4.selectbox("Buyer", buyers, key="bw_buyer")
+    x = bw_filter(L, month, unit_pick, merch, buyer)
+    scope = f"Month {month} · Unit: {MD_UNIT_SHORT.get(unit_pick, unit_pick) if ho else unit} · Merchant: {merch} · Buyer: {buyer}"
+    b1, b2, b3 = st.columns([2, 1, 1])
+    b1.caption(md_md(scope))
+    b2.button("📊 View Report", key="bw_view", on_click=wr_go, args=(6,), use_container_width=True)
+
+    bf = bw_buyers(x, target)
+    kp = bw_kpis(x, target)
+    if len(x):
+        now = _md_stamp()
+        pdf_bytes = bw_pdf(scope, target, kp, bf, bw_top5(bf), bw_style_frame(x, target), now, username)
+        xl_bytes = wr_to_excel({"Summary": bw_summary_frame(kp, target, scope),
+                                "Buyer-wise": bf, "Style details": bw_style_frame(x, target),
+                                "Top 5 Potential Loss": bw_top5(bf)})
+    else:
+        pdf_bytes = xl_bytes = None
+    if pdf_bytes:
+        b2.download_button("📄 Export PDF", pdf_bytes, f"Buyer_wise_Report_{month}.pdf", key="bw_pdf", use_container_width=True)
+        b3.download_button("📗 Export Excel", xl_bytes, f"Buyer_wise_Report_{month}.xlsx", key="bw_xl", use_container_width=True)
+    if not len(x):
+        st.info("No style for this selection.")
+        return
+
+    if st.session_state.get("bw_open") and st.session_state["bw_open"] in set(x.buyer):
+        bw_buyer_dashboard(x, st.session_state["bw_open"], target, MD_UNIT_SHORT.get(unit_pick, unit_pick) if ho else unit, merch)
+        return
+    st.session_state["bw_open"] = None
+
+    bw_cards(kp, target)
+    left, mid, right = st.columns([5, 3, 3])
+    with left:
+        wr_head("Buyer Performance Overview")
+        bw_overview_chart(bf)
+    with mid:
+        wr_head("Buyer-wise Style Distribution")
+        bw_donut(bf)
+    with right:
+        wr_head("Top 5 Buyers by Potential Loss")
+        t5 = bw_top5(bf)
+        st.dataframe(t5, hide_index=True, use_container_width=True, height=260, column_config={
+            "Potential Loss ($)": st.column_config.NumberColumn("Potential Loss (USD)", format="$%.2f"),
+            "MD Potential Gap ($)": st.column_config.NumberColumn("MD Gap (USD)", format="$%.2f")})
+
+    wr_head("Buyer-wise Details  ·  click a row to open the buyer dashboard")
+    view = bf.copy()
+    view.insert(0, "#", range(1, len(view) + 1))
+    cfg = {c: st.column_config.NumberColumn(c, format="$%.2f") for c in view.columns if "($)" in c}
+    cfg.update({c: st.column_config.NumberColumn(c, format="%.1f%%") for c in view.columns if "%" in c})
+    cfg.update({c: st.column_config.NumberColumn(c, format="%.0f") for c in ["Total Styles", "Plan Qty", "Target Achieved", "Below Target", "Missing Rate", "Below Actual Cost", "Below 10%", "10% Margin", "20% Margin", "30% Margin"]})
+    ver = st.session_state.get("bw_ver", 0)
+    ev = st.dataframe(view, hide_index=True, use_container_width=True, height=min(560, 60 + 35 * len(view)), column_config=cfg,
+                      on_select="rerun", selection_mode="single-row", key=f"bw_tbl_{ver}")
+    try:
+        sel = ev.selection.rows
+    except Exception:
+        sel = []
+    if sel:
+        bw_go_buyer(str(view.iloc[sel[0]].Buyer))
+        st.rerun()
+    c1, c2 = st.columns([3, 1])
+    pick = c1.selectbox("Or open a buyer dashboard", ["—"] + list(bf.Buyer), key="bw_open_pick")
+    c2.button("Open Buyer Dashboard", key="bw_open_btn", disabled=pick == "—", on_click=bw_go_buyer, args=(pick,), use_container_width=True)
+
+    m1, m2 = st.columns([2, 3])
+    with m1:
+        wr_head("Monthly Summary")
+        prev_m = str(pd.Period(month, "M") - 1)
+        kp_prev = bw_kpis(bw_filter(L, prev_m, unit_pick, merch, buyer), target) if prev_m in set(L.month) else None
+        cmp_ = [("Total Plan Quantity", f"{kp['plan']:,.0f}", "Plan Quantity"),
+                ("Actual Wash Quantity", "Pending" if not kp["act_qty"] else f"{kp['act_qty']:,.0f}", ""),
+                ("Avg Wash Rate/DZN", md_money(kp["avg"]), ""),
+                ("Chemical Cost (USD)", md_money(kp["chem"]), ""),
+                ("Potential Loss (USD)", md_money(kp["loss"]), ""),
+                ("Loss-making Styles %", "Pending" if not kp["judged"] else f"{kp['loss_styles'] / kp['judged'] * 100:.1f}%", "")]
+        st.markdown(wr_html(["Particulars", "This Month", "Last Month"], [[a, b_, (md_money(kp_prev["avg"]) if (kp_prev and "Wash" in a) else "-")] for a, b_, _ in cmp_]), unsafe_allow_html=True)
+    with m2:
+        wr_head("Key Insight")
+        st.info(md_md(bw_insight(bf, kp, target)))
+    st.caption("All financial values in USD ($). Potential Loss = profit analysis (R&D − ERP) for judged styles; MD Gap = (target − ERP) × plan qty ÷ 12 for below-target styles. Potential figures, not actual loss.")
+
+
+def bw_summary_frame(kp, target, scope):
+    rows = [("Scope", scope), ("MD Sir Target per DZN ($)", f"{target:.2f}"), ("Total Styles (Color Wise)", kp["styles"]),
+            ("Target Achieved", kp["ach"]), ("Below Target", kp["bel"]), ("Missing Rate", kp["miss"]),
+            ("Target Achievement % (rated)", "Pending" if pd.isna(kp["pct"]) else f"{kp['pct']:.1f}"),
+            ("Avg Wash Rate/DZN ($)", "Pending" if pd.isna(kp["avg"]) else f"{kp['avg']:.2f}"),
+            ("Total Plan Quantity", f"{kp['plan']:,.0f}"), ("Total Chemical Cost ($, estimated)", f"{kp['chem']:,.2f}"),
+            ("Potential Loss ($, profit analysis)", f"{kp['loss']:,.2f}"), ("MD Potential Gap ($)", f"{kp['gap']:,.2f}")]
+    return pd.DataFrame(rows, columns=["Particulars", "Value"]).astype(str)
+
+
+def bw_pdf(scope, target, kp, bf, top5, sf, generated, username):
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer, KeepTogether
+    from reportlab.graphics.shapes import Drawing, String
+    from reportlab.graphics.charts.barcharts import VerticalBarChart
+    from reportlab.graphics.charts.piecharts import Pie
+    W, H = landscape(A4)
+    M = 24
+    usable = W - 2 * M
+    ink = colors.HexColor(MG_NAVY)
+    buf = io.BytesIO()
+    base_s = ParagraphStyle("b", fontName="Helvetica", fontSize=8, leading=10, textColor=colors.HexColor("#0f172a"))
+    h2 = ParagraphStyle("h2", parent=base_s, fontName="Helvetica-Bold", fontSize=12, leading=15, textColor=ink, spaceBefore=6, spaceAfter=4)
+    small = ParagraphStyle("s", parent=base_s, fontSize=7, leading=8.5, textColor=colors.HexColor(MG_GREY))
+
+    def money(v):
+        return "Pending" if v is None or pd.isna(v) else (f"-${abs(v):,.2f}" if v < 0 else f"${v:,.2f}")
+
+    def fmt_cell(c, v):
+        if v is None or (not isinstance(v, str) and pd.isna(v)):
+            return "-"
+        if isinstance(v, str):
+            return v
+        if "($)" in c: return money(v)
+        if "%" in c: return f"{v:.1f}%"
+        return f"{v:,.0f}" if float(v).is_integer() else f"{v:,.2f}"
+
+    def grid(df, widths, status_col=None, font=7):
+        cell = ParagraphStyle("c", parent=base_s, fontSize=font, leading=font + 1.6)
+        hcell = ParagraphStyle("hc", parent=cell, fontName="Helvetica-Bold", textColor=colors.white, alignment=1)
+        rows = [[Paragraph(escape(str(c)), hcell) for c in df.columns]]
+        for r in df.itertuples(index=False):
+            rows.append([Paragraph(escape(fmt_cell(c, v)), cell) for c, v in zip(df.columns, r)])
+        t = Table(rows, colWidths=widths, repeatRows=1)
+        stl = [("BACKGROUND", (0, 0), (-1, 0), ink), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+               ("GRID", (0, 0), (-1, -1), .25, colors.HexColor("#cbd5e1")),
+               ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f5f8ff")]),
+               ("TOPPADDING", (0, 0), (-1, -1), 2.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5)]
+        if status_col in df.columns:
+            ci = list(df.columns).index(status_col)
+            for i, v in enumerate(df[status_col].tolist(), start=1):
+                if v in MD_BAND_BG:
+                    stl.append(("BACKGROUND", (ci, i), (ci, i), colors.HexColor(MD_BAND_BG[v])))
+        t.setStyle(TableStyle(stl))
+        return t
+
+    def cards(items):
+        lab = ParagraphStyle("kl", parent=base_s, fontName="Helvetica-Bold", fontSize=7.5, leading=10, textColor=colors.HexColor("#334155"))
+        cells = []
+        for label, value, c in items:
+            val = ParagraphStyle("kv", parent=base_s, fontName="Helvetica-Bold", fontSize=15, leading=19, textColor=colors.HexColor(c))
+            cells.append([Paragraph(escape(label), lab), Paragraph(escape(value), val)])
+        t = Table([cells], colWidths=[usable / len(items)] * len(items))
+        t.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), .5, colors.HexColor("#cfdcf3")),
+                               ("INNERGRID", (0, 0), (-1, -1), .5, colors.HexColor("#cfdcf3")),
+                               ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(MG_LIGHT)), ("TOPPADDING", (0, 0), (-1, -1), 7),
+                               ("BOTTOMPADDING", (0, 0), (-1, -1), 7), ("LEFTPADDING", (0, 0), (-1, -1), 8)]))
+        return t
+
+    def bar_chart(w, h):
+        d = Drawing(w, h)
+        d.add(String(4, h - 12, "Target Achieved vs Below Target (% of rated styles, top buyers)", fontSize=9, fillColor=ink))
+        b8 = bf.sort_values("Total Styles", ascending=False).head(8)
+        b8 = b8[(b8["Target Achieved"] + b8["Below Target"]) > 0]
+        if not len(b8):
+            d.add(String(20, h / 2, "No rated styles", fontSize=9)); return d
+        rated = (b8["Target Achieved"] + b8["Below Target"]).astype(float)
+        c = VerticalBarChart()
+        c.x, c.y, c.width, c.height = 40, 26, w - 70, h - 52
+        c.data = [(b8["Target Achieved"] / rated * 100).tolist(), (b8["Below Target"] / rated * 100).tolist()]
+        c.categoryAxis.categoryNames = b8.Buyer.astype(str).tolist()
+        c.categoryAxis.labels.fontSize = 7.5
+        c.valueAxis.valueMin, c.valueAxis.valueMax, c.valueAxis.valueStep = 0, 100, 20
+        c.valueAxis.labels.fontSize = 7
+        c.valueAxis.labelTextFormat = "%d%%"
+        c.barLabelFormat = "%.0f%%"
+        c.barLabels.fontSize = 7
+        c.bars[0].fillColor, c.bars[1].fillColor = colors.HexColor("#1d6fd8"), colors.HexColor("#f97316")
+        d.add(c)
+        return d
+
+    def donut(w, h):
+        d = Drawing(w, h)
+        d.add(String(4, h - 12, "Buyer-wise Style Distribution", fontSize=9, fillColor=ink))
+        s = bf.sort_values("Total Styles", ascending=False)
+        rows = [(str(r.Buyer), float(r["Total Styles"])) for _, r in s.head(4).iterrows() if r["Total Styles"]]
+        rest = float(s.iloc[4:]["Total Styles"].sum())
+        if rest: rows.append(("Others", rest))
+        if not rows:
+            return d
+        p = Pie()
+        p.x, p.y, p.width, p.height = w * .2, 10, min(w * .5, h - 40), min(w * .5, h - 40)
+        p.data = [v for _, v in rows]
+        p.labels = [f"{n} {v / sum(p.data) * 100:.0f}%" for n, v in rows]
+        p.slices.strokeWidth = .5
+        palette = ["#1d6fd8", "#f97316", "#15803d", "#7c3aed", "#94a3b8"]
+        for i in range(len(rows)):
+            p.slices[i].fillColor = colors.HexColor(palette[i % len(palette)])
+        d.add(p)
+        return d
+
+    def on_page(canv, doc):
+        canv.saveState()
+        canv.setFillColor(ink)
+        canv.rect(0, H - 16, W, 16, stroke=0, fill=1)
+        canv.setFillColor(colors.white)
+        canv.setFont("Helvetica-Bold", 7.5)
+        canv.drawString(M, H - 11, "KC & WINDY WASHING LTD.  ·  BUYER-WISE REPORT  ·  MD SIR TARGET")
+        canv.setFillColor(colors.HexColor(MG_GREY))
+        canv.setFont("Helvetica", 7)
+        canv.drawString(M, 12, f"Confidential - management use only · Generated {generated} by {username} · All values in USD ($)")
+        canv.drawRightString(W - M, 12, f"Page {doc.page}")
+        canv.restoreState()
+
+    pct_txt = "Pending" if pd.isna(kp["pct"]) else f"{kp['pct']:.1f}%"
+    story = [Paragraph("Buyer-wise Report", ParagraphStyle("t", parent=base_s, fontName="Helvetica-Bold", fontSize=18, leading=22, textColor=ink)),
+             Paragraph(escape(scope), ParagraphStyle("st", parent=base_s, fontSize=9.5, leading=13, textColor=colors.HexColor(MG_GREY))),
+             Spacer(1, 8),
+             cards([("Total Styles (Color Wise)", f"{kp['styles']:,}", MG_NAVY), ("Target Achieved", f"{kp['ach']:,} ({pct_txt})", MG_GREEN),
+                    ("Below Target", f"{kp['bel']:,}", MG_RED), ("Avg Wash Rate/DZN (USD)", money(kp["avg"]), "#7c3aed"),
+                    ("Total Chemical Cost (USD)", money(kp["chem"]), "#0891b2"), ("Potential Loss (USD)", money(kp["loss"]), MG_RED)]),
+             Spacer(1, 6)]
+    charts = Table([[bar_chart(usable * .62, 200), donut(usable * .36, 200)]], colWidths=[usable * .62, usable * .36])
+    charts.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
+    story += [charts, Spacer(1, 6)]
+    story += [KeepTogether([Paragraph("Top 5 Buyers by Potential Loss", h2),
+                            grid(top5, [usable * w for w in [.05, .35, .3, .3]])])]
+    bcols = ["Buyer", "Merchant", "Total Styles", "Plan Qty", "Target Achieved", "Below Target", "Achievement %", "Avg Wash Rate/DZN ($)",
+             "ERP/DZN ($)", "Below Actual Cost", "Potential Loss ($)", "MD Potential Gap ($)", "Chemical Cost ($)", "Status"]
+    story += [Spacer(1, 6), Paragraph("Buyer-wise Comparison", h2),
+              grid(bf[bcols], [usable * w for w in [.08, .10, .05, .06, .06, .06, .07, .07, .06, .06, .07, .07, .07, .11]], status_col="Status", font=6.5)]
+    story += [Spacer(1, 6), Paragraph(f"Detailed Style Table ({len(sf):,} style lines)", h2)]
+    scols = ["Month", "Buyer", "Merchant", "Unit", "Style", "Color", "Wash Type", "Plan Qty", "R&D/DZN ($)", "ERP/DZN ($)",
+             "Profit Margin %", "Cost Status", "Target Status", "Gap/DZN ($)", "Potential Loss ($)", "Chemical Cost ($)"]
+    story.append(grid(sf[scols], [usable * w for w in [.06, .08, .09, .05, .06, .06, .06, .05, .06, .06, .06, .09, .07, .06, .06, .06]], font=6))
+    story += [Spacer(1, 8), KeepTogether([Paragraph("Definitions", h2), Paragraph(escape(
+        f"Target Achieved / Below Target: ERP Wash Rate per DZN against the MD Sir target of ${target:.2f} (missing rates excluded). "
+        "Potential Loss: profit analysis (R&D − ERP) for judged styles; missing ERP is never counted as loss. "
+        "MD Potential Gap: (target − ERP) × plan qty ÷ 12 for below-target styles. Both are potential figures, not actual financial loss."), small)])]
+    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=M, rightMargin=M, topMargin=30, bottomMargin=30,
+                            title="Buyer-wise Report", author="KC & Windy Washing Ltd.")
+    doc.build(story, onFirstPage=on_page, onLaterPages=on_page)
+    return buf.getvalue()
 
 
 active_tab = st.session_state.get(NAV_KEY, TAB_NAMES[0])
