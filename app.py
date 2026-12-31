@@ -49414,6 +49414,10 @@ NAV_GROUPS.append(("Purchase", [("Purchase Management", NAV_PUR)]))
 NAV_GROUPS.append(("Audit Management", [("Audit Management System", NAV_AUDIT_MGMT)]))
 NAV_GROUPS.append(("Chemical Saving", [("Chemical Cost Saving", NAV_CSO)]))
 NAV_GROUPS.append(("Settings", [("Settings & Access Control", NAV_SETTINGS)]))      # shown to the Store Manager only (see acl_level)
+NAV_WASH_RATE = "💲 Wash Rate Analysis"
+if NAV_WASH_RATE not in TAB_NAMES:
+    TAB_NAMES.append(NAV_WASH_RATE)
+NAV_GROUPS.append(("Wash Rate Analysis", [("Wash Rate Analysis", NAV_WASH_RATE)]))
 _NAV_GROUP_NAMES = [_g for _g, _p in NAV_GROUPS]
 _NAV_PAGES = {_g: dict(_p) for _g, _p in NAV_GROUPS}                       # group -> {visible label: route}
 _NAV_ROUTE_GROUP = {_r: _g for _g, _p in NAV_GROUPS for _l, _r in _p}      # route -> group
@@ -49589,9 +49593,6 @@ RENDERERS = [tab_dashboard, tab_transactions, tab_inventory, tab_stock_report, t
              tab_unit_compare, tab_exec_summary, tab_mgmt_pack, tab_consumption_trend, tab_issued_stock_check,
              tab_item_journey, tab_edit_center, tab_asset, tab_settings]
 # ===================== WASH RATE ANALYSIS (USD only) =====================
-NAV_WASH_RATE = "💲 Wash Rate Analysis"
-if NAV_WASH_RATE not in TAB_NAMES:
-    TAB_NAMES.append(NAV_WASH_RATE)
 WR_UNITS = ["KC Washing", "Windy Washing", "Vogra Washing"]
 WR_KEY = ["month", "unit", "sewing_unit", "buyer", "style", "color", "wash_type"]
 WR_CATS = ["Without R&D Cost", "ERP Rate Missing", "Below Actual Cost", "Below 10%",
