@@ -49668,12 +49668,16 @@ def wr_schema():
         "CREATE TABLE IF NOT EXISTS wr_audit(id SERIAL PRIMARY KEY, plan_id INTEGER, field TEXT, old TEXT, new TEXT, by_user TEXT, at TIMESTAMPTZ DEFAULT now())",
         "CREATE TABLE IF NOT EXISTS wr_access(username TEXT PRIMARY KEY, role TEXT, unit TEXT)"):
         run(sql)
+    run("ALTER TABLE wr_plan ADD COLUMN IF NOT EXISTS dev_unit TEXT")
     get_conn().commit()
 
 @tx
 def wr_save_plan(rows):
     for r in rows:
         run(f"INSERT INTO wr_plan({','.join(WR_KEY)},qty) VALUES({','.join(['%s']*8)}) ON CONFLICT DO NOTHING", r)
+    # next month's import keeps the development unit already set for the same buyer + style
+    run("UPDATE wr_plan p SET dev_unit=(SELECT o.dev_unit FROM wr_plan o WHERE o.buyer=p.buyer AND o.style=p.style "
+        "AND o.dev_unit IS NOT NULL ORDER BY o.id DESC LIMIT 1) WHERE p.dev_unit IS NULL")
 
 @tx
 def wr_save_edits(changes):
@@ -49733,7 +49737,7 @@ def tab_wash_rate():
         st.error("Wash Rate Analysis-er access nei. Store Manager-ke bolun."); return
     wr_screen(role, unit, ho, username)
 
-WR_LABEL = {"rnd": "R&D Cost/DZN ($)", "erp": "ERP Rate/DZN ($)", "chem": "Chemical Cost/DZN ($)", "qty": "Plan Qty",
+WR_LABEL = {"dev_unit": "Development Unit", "rnd": "R&D Cost/DZN ($)", "erp": "ERP Rate/DZN ($)", "chem": "Chemical Cost/DZN ($)", "qty": "Plan Qty",
             "total_loss": "Potential Loss ($)", "loss_per_dzn": "Loss/DZN ($)", "target_10": "10% Target ($)",
             "target_20": "20% Target ($)", "target_30": "30% Target ($)", "profit_on_cost_pct": "Profit on Cost %"}
 WR_COLORS = ["#6b7280", "#a16207", "#e11d48", "#f59e0b", "#16a34a", "#0ea5e9", "#166534"]
@@ -49746,142 +49750,249 @@ def wr_donut(names, values, colors):
         color=alt.Color("Category:N", scale=alt.Scale(domain=names, range=colors), legend=alt.Legend(orient="bottom", columns=2))),
         use_container_width=True)
 
-def wr_dashboard(d, month, label):
-    import altair as alt
-    st.markdown(f'<div style="background:linear-gradient(90deg,#0b2a6f,#1565c0);color:#fff;padding:16px 20px;border-radius:12px;margin-bottom:10px">'
-                f'<div style="font-size:21px;font-weight:800">Washing R&amp;D Cost vs ERP Rate Analysis - {month}</div>'
-                f'<div>{label} | Style-wise Performance, Loss &amp; Profitability (USD)</div></div>', unsafe_allow_html=True)
-    s = (d.assign(o=d.status.map(WR_CATS.index)).sort_values("o").drop_duplicates(["unit", "style", "color"]))
-    n = len(s); cnt = [int((s.status == c).sum()) for c in WR_CATS]
-    pct = lambda k: f"{k/n:.0%}" if n else "0%"
-    cards = [("Total Style (Color wise)", n, "#1565c0")] + [(c, f"{k} ({pct(k)})", col) for c, k, col in zip(WR_CATS, cnt, WR_COLORS)]
-    st.markdown('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px">' + "".join(
-        f'<div style="background:#fff;border:1px solid {col}55;border-top:5px solid {col};border-radius:12px;padding:10px;color:#0b2a6f">'
-        f'<div style="font-size:12px;font-weight:700">{t}</div><div style="font-size:22px;font-weight:800;color:{col}">{v}</div></div>'
-        for t, v, col in cards) + '</div>', unsafe_allow_html=True)
-    t = wr_summary(d, label)
-    left, right = st.columns(2)
-    left.markdown("#### Style Analysis Summary")
-    left.dataframe(pd.DataFrame({"Category": ["Total Style"] + WR_CATS, "Count": [n] + cnt,
-                                 "% of Total": [pct(n)] + [pct(k) for k in cnt]}), hide_index=True, use_container_width=True)
-    left.info(f"Total Buyer: {t['Total Buyer']}  |  Remarks: {t['Remarks Entered']}\n\n"
-              f"Potential Loss: {t['Potential Loss (USD)'].replace('$', chr(92)+'$')}  |  Avg Wash Rate/DZN: {t['Avg Wash Rate / DZN'].replace('$', chr(92)+'$')}  |  Loss Making: {pct(cnt[2])}")
-    rows = []
-    for u, g in d.groupby("unit"):
+def wr_head(t, color="#0b2a6f"):
+    st.markdown(f'<div style="background:{color};color:#fff;padding:8px 14px;border-radius:10px;font-weight:700;margin:6px 0">{t}</div>', unsafe_allow_html=True)
+
+def wr_cards(items):
+    st.markdown('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin:6px 0">' + "".join(
+        f'<div style="background:{c}14;border:1px solid {c}66;border-radius:12px;padding:12px">'
+        f'<div style="font-size:12px;font-weight:700;color:#0b2a6f">{t}</div><div style="font-size:22px;font-weight:800;color:{c}">{str(v).replace("$", "&#36;")}</div></div>'
+        for t, v, c in items) + '</div>', unsafe_allow_html=True)
+
+def wr_table(f):
+    cfg = {c: st.column_config.NumberColumn(format="$%.2f") for c in f.columns if "($)" in c}
+    cfg.update({c: st.column_config.NumberColumn(format="%.1f%%") for c in f.columns if "%" in c})
+    st.dataframe(f.rename(columns=WR_LABEL), hide_index=True, use_container_width=True, column_config=cfg)
+
+def wr_group(d, by):
+    out = []
+    for key, g in d.groupby(by):
+        key = key if isinstance(key, tuple) else (key,)
         m = g[(g.rnd > 0) & (g.erp > 0)]; w = m.qty.sum()
-        rows.append({"Unit": u, "Total Style": len(g.drop_duplicates(["style", "color"])),
-                     "R&D Cost/DZN": (m.rnd*m.qty).sum()/w if w else None, "ERP Rate/DZN": (m.erp*m.qty).sum()/w if w else None,
-                     "Avg Profit %": ((m.erp*m.qty).sum()/(m.rnd*m.qty).sum()-1)*100 if w else None})
-    perf = pd.DataFrame(rows)
-    right.markdown("#### Unit Wise Performance (USD)")
-    right.dataframe(perf.round(2), hide_index=True, use_container_width=True)
-    c1, c2, c3 = st.columns(3)
+        s = g.assign(o=g.status.map(WR_CATS.index)).sort_values("o").drop_duplicates(["month", "unit", "style", "color"])
+        out.append({**dict(zip([k.title() for k in by], key)), "Total Styles": len(s), "Plan Qty": g.qty.sum(),
+            "R&D/DZN ($)": (m.rnd*m.qty).sum()/w if w else None, "ERP/DZN ($)": (m.erp*m.qty).sum()/w if w else None,
+            "Avg Profit on Cost %": ((m.erp*m.qty).sum()/(m.rnd*m.qty).sum()-1)*100 if w else None,
+            "Below Actual Cost": int((s.status == WR_CATS[2]).sum()), "Below 10%": int((s.status == WR_CATS[3]).sum()),
+            "Potential Loss ($)": g.total_loss.sum(), "Est. Chemical ($)": g.chem_est.sum(), "Actual Chemical ($)": g.chem_act.sum(),
+            "Remaining Est. Chemical ($)": g.chem_rem.sum(), "Actual Bulk Qty": g.act_qty.sum(), "Actual Bulk Cost ($)": g.act_cost.sum()})
+    return pd.DataFrame(out)
+
+def wr_enrich(d, bulk):
+    """Latest entry per style line is the current actual figure; older entries stay as history."""
+    last = bulk.sort_values("id").groupby("plan_id")[["qty", "cost"]].last()
+    d = d.copy()
+    d["act_qty"] = d.id.map(last.qty).astype(float)
+    d["act_cost"] = d.id.map(last.cost).astype(float)
+    d["chem_est"] = d.chem / 12 * d.qty
+    d["chem_act"] = d.chem / 12 * d.act_qty
+    d["chem_rem"] = d.chem / 12 * (d.qty - d.act_qty.fillna(0)).clip(lower=0)
+    return d
+
+def wr_report_pdf(title, f):
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Table
+    ss, b = getSampleStyleSheet(), io.BytesIO()
+    cell = ss["BodyText"].clone("wrc", fontSize=6, leading=7)
+    rows = [list(f.columns)] + f.round(2).astype(object).where(f.notna(), "-").values.tolist()
+    SimpleDocTemplate(b, pagesize=landscape(A4), leftMargin=20, rightMargin=20).build([
+        Paragraph("KC &amp; Windy Washing Ltd.", ss["Title"]), Paragraph(escape(title) + " (USD)", ss["Heading2"]),
+        Table([[Paragraph(escape(str(v)), cell) for v in r] for r in rows], repeatRows=1,
+              style=[("GRID", (0,0), (-1,-1), .3, colors.grey), ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#cfe2ff"))])])
+    return b.getvalue()
+
+WR_COLS = ["unit", "dev_unit", "buyer", "style", "color", "wash_type", "qty", "rnd", "erp", "chem", "total_loss", "status"]
+
+def wr_dashboard(d, every, month, label):
+    wr_head(f"R&amp;D Cost vs ERP Rate Analysis - {month} | {label}", "linear-gradient(90deg,#0b2a6f,#1565c0)")
+    s = d.assign(o=d.status.map(WR_CATS.index)).sort_values("o").drop_duplicates(["unit", "style", "color"])
+    n = len(s); cnt = [int((s.status == c).sum()) for c in WR_CATS]
+    wr_cards([("Total Style (Color wise)", n, "#1565c0")] +
+             [(c, f"{k} ({k/n:.0%})", col) for c, k, col in zip(WR_CATS, cnt, WR_COLORS)])
+    wr_head("Unit-wise Performance (USD)")
+    u = wr_group(d, ["unit"])
+    wr_table(u[["Unit", "Total Styles", "R&D/DZN ($)", "ERP/DZN ($)", "Avg Profit on Cost %", "Potential Loss ($)"]])
+    wr_head(f"Chemical Cost - {month}", "#15803d")
+    w = d[d.chem.notna()].qty.sum()
+    mm = wr_group(every, ["month"]).set_index("Month")
+    prev = str(pd.Period(month, "M") - 1)
+    change = "No data"
+    if prev in mm.index and mm.at[prev, "Est. Chemical ($)"] > 0:
+        change = f"{d.chem_est.sum()/mm.at[prev, 'Est. Chemical ($)']-1:+.1%}"
+    wr_cards([("Estimated (plan qty)", f"${d.chem_est.sum():,.2f}", "#15803d"),
+              ("Actual (rate x actual qty)", f"${d.chem_act.sum():,.2f}", "#1565c0"),
+              ("Remaining Estimated", f"${d.chem_rem.sum():,.2f}", "#a16207"),
+              ("Avg Chemical / DZN", f"${d.chem_est.sum()/w*12:,.2f}" if w else "Pending", "#6d28d9"),
+              ("Estimate vs Last Month", change, "#0ea5e9"),
+              ("Lines without chemical rate", int(d.chem.isna().sum()), "#e11d48")])
+    c1, c2 = st.columns(2)
     with c1:
-        st.markdown("#### Style Distribution"); wr_donut(WR_CATS, cnt, WR_COLORS)
+        st.caption("Unit-wise"); wr_table(u[["Unit", "Est. Chemical ($)", "Actual Chemical ($)", "Remaining Est. Chemical ($)"]])
+        st.caption("Style-wise"); wr_table(d.groupby(["buyer", "style", "color"], as_index=False)[["chem_est", "chem_act"]].sum()
+                  .rename(columns={"chem_est": "Est. ($)", "chem_act": "Actual ($)"}).sort_values("Est. ($)", ascending=False))
     with c2:
-        st.markdown("#### Profit Achievement")
-        x = perf.dropna(subset=["Avg Profit %"])
-        if len(x):
-            bar = alt.Chart(x).mark_bar(color="#1565c0").encode(x=alt.X("Unit:N", title=None), y=alt.Y("Avg Profit %:Q"), tooltip=["Unit", "Avg Profit %"])
-            line = alt.Chart(pd.DataFrame({"t": [20]})).mark_rule(color="red", strokeDash=[6, 4]).encode(y="t:Q")
-            st.altair_chart(bar + line, use_container_width=True)
-        else:
-            st.caption("R&D cost ar ERP rate dile chart ashbe.")
-    with c3:
-        st.markdown("#### Loss Analysis")
+        st.caption("Monthly Chemical Cost Trend (USD)"); st.line_chart(mm[["Est. Chemical ($)", "Actual Chemical ($)"]])
+    wr_head("Buyer-wise Analysis")
+    wr_table(wr_group(d, ["buyer"]).drop(columns=["Remaining Est. Chemical ($)", "Actual Bulk Qty"]))
+    c1, c2 = st.columns(2)
+    with c1:
+        wr_head("Style Distribution"); wr_donut(WR_CATS, cnt, WR_COLORS)
+    with c2:
+        wr_head("Profit on Cost Achievement %")
+        st.bar_chart(u.set_index("Unit")[["Avg Profit on Cost %"]].astype(float))
+    c1, c2 = st.columns(2)
+    with c1:
+        wr_head("Loss Analysis", "#6d28d9")
         judged = sum(cnt[2:])
-        if judged: wr_donut(["No Loss", "Loss Making"], [judged-cnt[2], cnt[2]], ["#1565c0", "#f59e0b"])
-        else: st.caption("R&D cost ar ERP rate dile chart ashbe.")
-    top = d[d.total_loss > 0].nlargest(10, "total_loss")
-    if len(top):
-        st.markdown("#### Top Loss-Making Styles")
-        st.dataframe(top[["unit", "buyer", "style", "color", "total_loss"]].rename(columns=WR_LABEL), hide_index=True)
+        wr_cards([("Potential Loss", f"${d.total_loss.sum():,.2f}", "#e11d48"),
+                  ("Loss Making (of priced styles)", f"{cnt[2]/judged:.0%}" if judged else "Pending", "#e11d48")])
+    with c2:
+        wr_head("Top 10 Loss-Making Styles", "#e11d48")
+        wr_table(d[d.total_loss > 0].nlargest(10, "total_loss")[["style", "buyer", "color", "loss_per_dzn", "total_loss"]])
+    wr_head("Monthly Summary", "#0f766e"); wr_table(mm.reset_index())
+
+def wr_set_dev(d, username):
+    with st.container(border=True):
+        wr_head("Development Unit set korun", "#6d28d9")
+        if st.session_state.get("wr_dmsg"): st.success(st.session_state.pop("wr_dmsg"))
+        with st.form("wr_f_dev", border=False, enter_to_submit=False):
+            x = d.set_index("id")
+            ids = st.multiselect("Style (ek sathe onekgulo select kora jay)", x.index, key="wr_dids",
+                                 format_func=lambda i: " | ".join(str(x.at[i, k]) for k in ["unit", "buyer", "style", "color", "wash_type"]))
+            du = st.selectbox("Development Unit", WR_UNITS, key="wr_du")
+            if st.form_submit_button("💾 Save", type="primary") and ids:
+                if wr_save_edits([(int(i), "dev_unit", str(x.at[i, "dev_unit"]), du, username) for i in ids]):
+                    st.session_state["wr_dmsg"] = "Development Unit saved."; st.rerun()
+
+def wr_pick(d, key):
+    x = d.set_index("id")
+    i = st.selectbox("Unit | Buyer | Style | Color | Wash Type (likhe khujun)", x.index, key=key,
+                     format_func=lambda i: " | ".join(str(x.at[i, k]) for k in WR_KEY[1:] if k != "sewing_unit") + f" | Dev: {x.at[i, 'dev_unit'] or '-'}")
+    return int(i), x.loc[i]
+
+def wr_entry(d, role, username):
+    if st.session_state.get("wr_msg"):
+        st.success(st.session_state.pop("wr_msg"))
+    def done_(ok):
+        if ok:
+            st.session_state["wr_msg"] = "Saved successfully. Dashboard updated."; st.rerun()
+    def change(i, row, field, v):
+        return [(i, field, str(row[field]), v, username)] if v not in (None, "") and v != row[field] else []
+    for field, title, label, roles in (("rnd", "A. R&D Cost Entry", "R&D Cost / DZN (USD)", ("admin", "rnd")),
+                                       ("erp", "B. ERP Wash Rate", "ERP Wash Rate / DZN (USD)", ("admin",)),
+                                       ("chem", "C. Chemical Cost Entry", "Chemical Cost / DZN (USD)", ("admin", "store"))):
+        if role not in roles: continue
+        with st.container(border=True):
+            wr_head(title)
+            i, row = wr_pick(d, f"wr_p_{field}")
+            with st.form(f"wr_f_{field}", border=False, enter_to_submit=False):
+                v = st.number_input(label, min_value=0.0, format="%.3f", value=None if pd.isna(row[field]) else float(row[field]), key=f"wr_v_{field}_{i}")
+                note = st.text_input("Remarks", value=row.remarks or "", key=f"wr_n_{field}_{i}") if field != "erp" else None
+                aq = st.number_input("Actual bulk quantity (optional)", min_value=0, key=f"wr_q_{i}") if field == "chem" else 0
+                if st.form_submit_button("💾 Save", type="primary"):
+                    ch = change(i, row, field, v) + (change(i, row, "remarks", note.strip()) if note is not None else [])
+                    ok = wr_save_edits(ch) if ch else None
+                    if aq > 0: ok = wr_save_bulk(i, float(aq), None, "Quantity from chemical entry", username)
+                    done_(ok)
+    if role in ("admin", "store"):
+        with st.container(border=True):
+            wr_head("D. Actual Bulk Cost - Store", "#15803d")
+            i, row = wr_pick(d, "wr_p_bulk")
+            with st.form("wr_f_bulk", border=False, enter_to_submit=False):
+                q_ = st.number_input("Actual Bulk Quantity", min_value=0, key=f"wr_bq_{i}")
+                cost = st.number_input("Actual Bulk Cost, total (USD)", min_value=0.0, key=f"wr_bc_{i}")
+                note = st.text_input("Remarks", key=f"wr_bn_{i}")
+                if st.form_submit_button("💾 Save", type="primary") and q_ > 0 and cost > 0:
+                    done_(wr_save_bulk(i, float(q_), float(cost), note, username))
+            st.caption("Ek line-er notun entry ager figure-er jaygay gonona hoy; history theke jay.")
+    fields = {"admin": ["rnd", "erp", "chem"], "rnd": ["rnd"], "store": ["chem"]}.get(role, [])
+    if not fields:
+        st.info("Apnar role shudhu report dekhte pare."); return
+    with st.expander("Onek style ek sathe (table entry)"):
+        with st.form("wr_f_tbl", border=False, enter_to_submit=False):
+            view = d.set_index("id")[["unit", "dev_unit", "buyer", "style", "color", "wash_type"] + fields]
+            new = st.data_editor(view, disabled=["unit", "dev_unit", "buyer", "style", "color", "wash_type"], key="wr_tbl")
+            if st.form_submit_button("💾 Save table", type="primary"):
+                ch = [(int(i), f, str(view.at[i, f]), float(new.at[i, f]), username) for f in fields for i in view.index
+                      if pd.notna(new.at[i, f]) and new.at[i, f] != view.at[i, f]]
+                if ch: done_(wr_save_edits(ch))
 
 def wr_screen(role, unit, ho, username):
-    dash, data, plan, down = st.tabs(["📊 Dashboard", "📝 Data Input", "📥 Plan Input", "⬇ Download"])
-    with plan:
-        if not ho:
-            st.info("Plan input shudhu Admin / Head Office korte parbe.")
-        else:
-            st.markdown("**Excel theke monthly plan**")
-            f = st.file_uploader("Wash plan (.xlsx)", type="xlsx", key="wr_file")
-            if f:
-                good, bad = wr_read_plan(f)
-                st.write(f"{len(good)} rows ready, {len(bad)} rejected.")
-                st.dataframe(good)
-                if len(bad): st.dataframe(bad)
-                if st.button("Save import", key="wr_save") and wr_save_plan(good[WR_KEY+["qty"]].astype(object).values.tolist()):
-                    st.success("Saved. Duplicate rows were skipped.")
-            with st.form("wr_manual", clear_on_submit=True):
-                st.markdown("**Ekta style hate likhe add korun**")
-                m = st.date_input("Plan month").strftime("%Y-%m")
-                un = st.selectbox("Washing unit", WR_UNITS)
-                vals = [st.text_input(x) for x in ["Sewing Unit", "Buyer", "Style", "Color", "Wash Type"]]
-                qty = st.number_input("Plan quantity", min_value=0)
-                if st.form_submit_button("Add to plan"):
-                    if not (vals[2].strip() and qty > 0): st.error("Style ar quantity din.")
-                    elif wr_save_plan([[m, un] + [v.strip() for v in vals] + [float(qty)]]): st.success("Saved.")
     d = qdf("SELECT * FROM wr_plan")
-    if not ho: d = d[d.unit == unit]
+    if role == "rnd":          # R&D works on styles its unit developed (not yet set: washing unit)
+        d = d[(d.dev_unit == unit) | (d.dev_unit.isna() & (d.unit == unit))]
+    elif not ho:
+        d = d[d.unit == unit]
+    dash, data, buyer, report, plan = st.tabs(["🏠 Dashboard", "📝 Data Input", "👥 Buyer-wise Report", "📊 Report", "📥 Plan Input"])
+    with plan:
+        wr_plan_input(ho)
     if d.empty:
-        with dash: st.info("Ekhono plan nei. 📥 Plan Input tab theke plan din, tarpor dashboard ashbe.")
-        with data: st.info("Age plan input korun.")
+        with dash: st.info("Ekhono plan nei. 📥 Plan Input tab theke plan din.")
         return
-    c1, c2 = st.columns(2)
+    c1, c2, c3 = st.columns(3)
     month = c1.selectbox("Month", sorted(d.month.unique(), reverse=True), key="wr_month")
     pick = c2.selectbox("Unit", ["All Units"] + WR_UNITS, key="wr_unit") if ho else unit
     if pick != "All Units": d = d[d.unit == pick]
-    every = d
-    d = d[d.month == month]
-    if d.empty: st.info("Ei unit/month-e data nei."); return
-    d = wr_analyse(d)
-    with dash:
-        wr_dashboard(d, month, pick)
-        st.markdown("#### Monthly Potential Loss (USD)")
-        st.bar_chart(wr_analyse(every).groupby("month").total_loss.sum())
-    with data:
-        find = st.text_input("Search buyer / style / color / wash type", key="wr_find").strip().lower()
-        view = d.set_index("id")
-        if find:
-            view = view[view[["buyer", "style", "color", "wash_type"]].astype(str).agg(" ".join, axis=1).str.lower().str.contains(find, regex=False)]
-        view = view.assign(remarks=view.remarks.fillna(""))
-        editable = {"admin": ["rnd", "chem", "erp", "remarks"], "rnd": ["rnd", "chem", "remarks"]}.get(role, [])
-        cols = WR_KEY[1:] + ["qty", "rnd", "erp", "chem", "remarks", "status"]
-        new = st.data_editor(view[cols], disabled=[c for c in cols if c not in editable], key=f"wr_edit_{month}_{pick}_{find}",
-                             column_config={c: st.column_config.Column(WR_LABEL[c]) for c in cols if c in WR_LABEL})
-        if editable and st.button("💾 Save changes", key="wr_upd"):
-            ch = []
-            for c in editable:
-                for i in view.index:
-                    o, v = view.at[i, c], new.at[i, c]
-                    if (pd.isna(o) and pd.isna(v)) or o == v: continue
-                    v = None if pd.isna(v) else (str(v) if c == "remarks" else float(v))
-                    ch.append((int(i), c, str(o), v, username))
-            if wr_save_edits(ch): st.rerun()
-        if role in ("store", "admin") and len(view):
-            with st.form("wr_bulk_form", clear_on_submit=True):
-                st.markdown("**Actual Bulk Cost (Store)**")
-                pid = st.selectbox("Style line", view.index, format_func=lambda i: " | ".join(str(view.at[i, k]) for k in WR_KEY[1:]))
-                bq = st.number_input("Actual bulk quantity", min_value=0)
-                cost = st.number_input("Actual bulk cost, total USD", min_value=0.0)
-                note = st.text_input("Remarks")
-                if st.form_submit_button("Save") and bq > 0 and cost > 0 and wr_save_bulk(int(pid), float(bq), float(cost), note, username):
-                    st.success("Saved.")
+    dev = c3.selectbox("Development Unit", ["All"] + WR_UNITS + ["Not set"], key="wr_dev")
+    if dev == "Not set": d = d[d.dev_unit.isna()]
+    elif dev != "All": d = d[d.dev_unit == dev]
+    if not (d.month == month).any(): st.info("Ei unit/month-e data nei."); return
     bulk = qdf("SELECT * FROM wr_bulk")
-    bulk = d[["id"]+WR_KEY].merge(bulk.rename(columns={"id": "entry", "plan_id": "id"}), on="id")
-    if "at" in bulk: bulk["at"] = bulk["at"].astype(str)          # Excel cannot store time zones
+    every = wr_enrich(wr_analyse(d), bulk)
+    d = every[every.month == month]
+    with dash: wr_dashboard(d, every, month, pick)
     with data:
-        st.markdown("**Actual Bulk Cost History**"); st.dataframe(bulk, hide_index=True)
-    with down:
-        total = wr_summary(d, pick)
-        units = pd.DataFrame([wr_summary(g, u) for u, g in d.groupby("unit")])
-        buyers = pd.DataFrame([wr_summary(g, f"{u} / {x}") for (u, x), g in d.groupby(["unit", "buyer"])])
-        st.download_button("Download Excel", wr_to_excel({
-            "Executive Summary": pd.DataFrame(total.items(), columns=["Particulars", "Value"]).astype(str),
-            "Unit-wise Summary": units, "Style-wise Details": d, "Buyer-wise Analysis": buyers,
-            "Loss Analysis": d[d.total_loss > 0].sort_values("total_loss", ascending=False),
-            "Actual Bulk Cost": bulk}), f"wash_rate_{month}.xlsx", key="wr_dl")
-        st.download_button("Download PDF", wr_pdf(month, total, units, d), f"wash_rate_{month}.pdf", key="wr_pdf")
+        if ho: wr_set_dev(d, username)
+        wr_entry(d, role, username)
+    with buyer:
+        wr_head("Buyer Comparison"); wr_table(wr_group(d, ["buyer"]))
+        x = st.selectbox("Buyer select korun", sorted(d.buyer.unique()), key="wr_buyer")
+        one = d[d.buyer == x]
+        wr_table(wr_group(one, ["buyer"])); wr_head(f"Style-wise Performance"); wr_table(one[WR_COLS + ["act_cost"]])
+    with report:
+        hist = d[["id"]+WR_KEY].merge(bulk.rename(columns={"id": "entry", "plan_id": "id"}), on="id")
+        if "at" in hist: hist["at"] = hist["at"].astype(str)
+        reports = {
+            "Executive Summary": lambda: pd.DataFrame(wr_summary(d, pick).items(), columns=["Particulars", "Value"]).astype(str),
+            "Unit-wise": lambda: wr_group(d, ["unit"]), "Buyer-wise": lambda: wr_group(d, ["buyer"]),
+            "Style-wise Detailed": lambda: d[WR_COLS],
+            "Chemical Cost": lambda: d[["unit", "buyer", "style", "color", "wash_type", "qty", "chem", "chem_est", "act_qty", "chem_act", "chem_rem"]],
+            "Actual Bulk Cost": lambda: hist.drop(columns=["id"]),
+            "Loss Analysis": lambda: d[d.total_loss > 0].sort_values("total_loss", ascending=False)[WR_COLS],
+            "Monthly Comparison": lambda: wr_group(every, ["month"])}
+        name = st.selectbox("Report", list(reports), key="wr_rep")
+        f = reports[name]().rename(columns=WR_LABEL)
+        st.dataframe(f, hide_index=True, use_container_width=True)
+        title = f"{name} Report - {pick} - {month}"
+        c1, c2 = st.columns(2)
+        c1.download_button("Export Excel", wr_to_excel({name: f}), title + ".xlsx", key="wr_xl")
+        c2.download_button("Export PDF", wr_report_pdf(title, f), title + ".pdf", key="wr_pf")
+
+def wr_plan_input(ho):
+    if not ho:
+        st.info("Plan input shudhu Admin / Head Office korte parbe.")
+    else:
+        st.markdown("**Excel theke monthly plan**")
+        f = st.file_uploader("Wash plan (.xlsx)", type="xlsx", key="wr_file")
+        if f:
+            good, bad = wr_read_plan(f)
+            st.write(f"{len(good)} rows ready, {len(bad)} rejected.")
+            st.dataframe(good)
+            if len(bad): st.dataframe(bad)
+            if st.button("Save import", key="wr_save") and wr_save_plan(good[WR_KEY+["qty"]].astype(object).values.tolist()):
+                st.success("Saved. Duplicate rows were skipped.")
+        with st.form("wr_manual", clear_on_submit=True):
+            st.markdown("**Ekta style hate likhe add korun**")
+            m = st.date_input("Plan month").strftime("%Y-%m")
+            un = st.selectbox("Washing unit", WR_UNITS)
+            vals = [st.text_input(x) for x in ["Sewing Unit", "Buyer", "Style", "Color", "Wash Type"]]
+            qty = st.number_input("Plan quantity", min_value=0)
+            if st.form_submit_button("Add to plan"):
+                if not (vals[2].strip() and qty > 0): st.error("Style ar quantity din.")
+                elif wr_save_plan([[m, un] + [v.strip() for v in vals] + [float(qty)]]): st.success("Saved.")
 
 active_tab = st.session_state.get(NAV_KEY, TAB_NAMES[0])
 if st.session_state.get("user") and st.session_state.get("role") in ("Purchase", "Factory User") and active_tab != NAV_PUR:
