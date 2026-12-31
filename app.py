@@ -49588,6 +49588,228 @@ RENDERERS = [tab_dashboard, tab_transactions, tab_inventory, tab_stock_report, t
              tab_warranty, tab_scrap, tab_old_materials, tab_price_history, tab_item_audit,
              tab_unit_compare, tab_exec_summary, tab_mgmt_pack, tab_consumption_trend, tab_issued_stock_check,
              tab_item_journey, tab_edit_center, tab_asset, tab_settings]
+# ===================== WASH RATE ANALYSIS (USD only) =====================
+NAV_WASH_RATE = "💲 Wash Rate Analysis"
+if NAV_WASH_RATE not in TAB_NAMES:
+    TAB_NAMES.append(NAV_WASH_RATE)
+WR_UNITS = ["KC Washing", "Windy Washing", "Vogra Washing"]
+WR_KEY = ["month", "unit", "sewing_unit", "buyer", "style", "color", "wash_type"]
+WR_CATS = ["Without R&D Cost", "ERP Rate Missing", "Below Actual Cost", "Below 10%",
+        "10% Margin", "20% Margin", "30% Margin"]   # also the worst-first order
+
+def wr_unit_name(x):
+    s = str(x).strip().lower()
+    return next((u for u in WR_UNITS if s.startswith(u.split()[0].lower())), None)
+
+def wr_read_plan(file):
+    raw = pd.read_excel(file, header=None)
+    h = next(i for i, r in raw.iterrows() if "Washing Factory" in [str(v).strip() for v in r])
+    d = raw.iloc[h+1:].copy()
+    d.columns = [str(v).strip() for v in raw.iloc[h]]
+    d = d[["Month", "Washing Factory", "Sewing Unit", "Buyer", "Style", "Color", "Wash Type", "Wash Plan"]]
+    d.columns = WR_KEY + ["qty"]
+    d = d.dropna(subset=["style"])
+    d["month"] = pd.to_datetime(d.month, errors="coerce").dt.strftime("%Y-%m")
+    d["unit"] = d.unit.map(wr_unit_name)
+    d["qty"] = pd.to_numeric(d.qty, errors="coerce")
+    for k in WR_KEY[2:]:
+        d[k] = d[k].fillna("").astype(str).str.strip()
+    bad = d[d.month.isna() | d.unit.isna() | d.qty.isna()]
+    good = d.drop(bad.index).groupby(WR_KEY, as_index=False).qty.sum()   # split lines are added together
+    return good, bad
+
+def wr_category(rnd, erp):
+    if pd.isna(rnd) or rnd <= 0: return WR_CATS[0]
+    if pd.isna(erp) or erp <= 0: return WR_CATS[1]
+    r = erp / rnd + 1e-9          # targets = cost x 1.1 / 1.2 / 1.3, as in the workbook
+    return WR_CATS[2 + (r >= 1) + (r >= 1.1) + (r >= 1.2) + (r >= 1.3)]
+
+def wr_analyse(d):
+    d = d.copy()
+    for c in ["qty", "rnd", "erp", "chem"]:
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+    d["status"] = [wr_category(a, b) for a, b in zip(d.rnd, d.erp)]
+    for p in (10, 20, 30):
+        d[f"target_{p}"] = d.rnd * (1 + p/100)
+    d["profit_on_cost_pct"] = (d.erp / d.rnd - 1) * 100
+    d["loss_per_dzn"] = (d.rnd - d.erp).clip(lower=0)
+    d["total_loss"] = d.loss_per_dzn / 12 * d.qty
+    return d
+
+def wr_summary(d, label):
+    s = (d.assign(o=d.status.map(WR_CATS.index)).sort_values("o")
+          .drop_duplicates(["month", "unit", "style", "color"]))   # one count per style-colour, worst case
+    n, priced = len(s), d[d.erp > 0]
+    out = {"Unit": label, "Total Style (Color wise)": n, "Total Buyer": d.buyer.str.lower().nunique()}
+    for c in WR_CATS:
+        k = int((s.status == c).sum())
+        out[c] = f"{k} ({k/n:.1%})" if n else "0"
+    out["Potential Loss (USD)"] = f"${d.total_loss.sum():,.2f}"
+    out["Avg Wash Rate / DZN"] = (f"${(priced.erp*priced.qty).sum()/priced.qty.sum():,.2f}"
+                                  if priced.qty.sum() else "Pending")
+    out["Remarks Entered"] = int(d.remarks.fillna("").ne("").sum())
+    return out
+
+def wr_to_excel(sheets):
+    b = io.BytesIO()
+    with pd.ExcelWriter(b, engine="openpyxl") as w:
+        for name, f in sheets.items():
+            f.wr_to_excel(w, sheet_name=name, index=False)
+    return b.getvalue()
+
+
+def wr_schema():
+    cols = ",".join(k + " TEXT NOT NULL" for k in WR_KEY)
+    log = "remarks TEXT, by_user TEXT, at TIMESTAMPTZ DEFAULT now()"
+    for sql in (
+        f"CREATE TABLE IF NOT EXISTS wr_plan(id SERIAL PRIMARY KEY, {cols}, qty DOUBLE PRECISION, rnd DOUBLE PRECISION, erp DOUBLE PRECISION, chem DOUBLE PRECISION, remarks TEXT, UNIQUE({','.join(WR_KEY)}))",
+        f"CREATE TABLE IF NOT EXISTS wr_bulk(id SERIAL PRIMARY KEY, plan_id INTEGER, qty DOUBLE PRECISION, cost DOUBLE PRECISION, {log})",
+        "CREATE TABLE IF NOT EXISTS wr_audit(id SERIAL PRIMARY KEY, plan_id INTEGER, field TEXT, old TEXT, new TEXT, by_user TEXT, at TIMESTAMPTZ DEFAULT now())",
+        "CREATE TABLE IF NOT EXISTS wr_access(username TEXT PRIMARY KEY, role TEXT, unit TEXT)"):
+        run(sql)
+    get_conn().commit()
+
+@tx
+def wr_save_plan(rows):
+    for r in rows:
+        run(f"INSERT INTO wr_plan({','.join(WR_KEY)},qty) VALUES({','.join(['%s']*8)}) ON CONFLICT DO NOTHING", r)
+
+@tx
+def wr_save_edits(changes):
+    for i, c, old, v, who in changes:          # c comes from a fixed column list
+        run(f"UPDATE wr_plan SET {c}=%s WHERE id=%s", (v, i))
+        run("INSERT INTO wr_audit(plan_id,field,old,new,by_user) VALUES(%s,%s,%s,%s,%s)", (i, c, old, str(v), who))
+
+@tx
+def wr_save_bulk(pid, qty, cost, note, who):
+    run("INSERT INTO wr_bulk(plan_id,qty,cost,remarks,by_user) VALUES(%s,%s,%s,%s,%s)", (pid, qty, cost, note, who))
+
+@tx
+def wr_save_access(user, role, unit):
+    run("DELETE FROM wr_access WHERE username=%s", (user,))
+    if role != "none":
+        run("INSERT INTO wr_access VALUES(%s,%s,%s)", (user, role, unit))
+
+def wr_pdf(month, total, units, d):
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Table
+    ss, b = getSampleStyleSheet(), io.BytesIO()
+    cell = ss["BodyText"].clone("wr", fontSize=7, leading=8)
+    def tbl(rows):
+        return Table([[Paragraph(escape(str(v)), cell) for v in r] for r in rows], repeatRows=1,
+                     style=[("GRID", (0,0), (-1,-1), .3, colors.grey), ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#cfe2ff"))])
+    det = d[["unit","buyer","style","color","wash_type","qty","rnd","erp","total_loss","status"]].round(3).fillna("Pending")
+    SimpleDocTemplate(b, pagesize=landscape(A4)).build([
+        Paragraph("KC &amp; Windy - Wash Rate Analysis (USD)", ss["Title"]),
+        Paragraph(f"Month: {month} | Unit: {escape(str(total['Unit']))}", ss["Normal"]),
+        Paragraph("Executive Summary", ss["Heading2"]), tbl([["Particulars","Value"]] + list(total.items())),
+        Paragraph("Unit-wise Summary", ss["Heading2"]), tbl([["Particulars"] + list(units.Unit)] + [[c] + list(units[c]) for c in units.columns[1:]]),
+        Paragraph("Style-wise Details", ss["Heading2"]), tbl([list(det.columns)] + det.values.tolist())])
+    return b.getvalue()
+
+def tab_wash_rate():
+    wr_schema()
+    username = st.session_state.get("user")
+    if not username:
+        st.error("Login korun."); return
+    if st.session_state.get("role") == "Store Manager":
+        role, unit = "admin", None
+        with st.expander("Wash Rate access (user-wise)"):
+            u = st.selectbox("User", [r["username"] for r in q("SELECT username FROM users ORDER BY username")], key="wr_au")
+            r = st.selectbox("Module role", ["none","rnd","store","unit_head","head_office"], key="wr_ar")
+            n = st.selectbox("Unit", WR_UNITS, key="wr_an")
+            if st.button("Save access", key="wr_as") and wr_save_access(u, r, n):
+                st.success("Saved.")
+            st.dataframe(qdf("SELECT * FROM wr_access"), hide_index=True)
+    else:
+        row = q("SELECT role, unit FROM wr_access WHERE username=%s", (username,))
+        role, unit = (row[0]["role"], row[0]["unit"]) if row else (None, None)
+    ho = role in ("admin", "head_office")
+    if not ho and (role not in ("rnd","store","unit_head") or unit not in WR_UNITS):
+        st.error("Wash Rate Analysis-er access nei. Store Manager-ke bolun."); return
+    st.header("Wash Rate Analysis (USD)")
+    if ho:
+        with st.expander("Import monthly wash plan"):
+            f = st.file_uploader("Wash plan (.xlsx)", type="xlsx", key="wr_file")
+            if f:
+                good, bad = wr_read_plan(f)
+                st.write(f"{len(good)} rows ready, {len(bad)} rejected. Existing rows are skipped.")
+                st.dataframe(good)
+                if len(bad): st.dataframe(bad)
+                if st.button("Save import", key="wr_save"):
+                    if wr_save_plan(good[WR_KEY+["qty"]].astype(object).values.tolist()):
+                        st.success("Saved. Duplicate rows were skipped.")
+
+    d = qdf("SELECT * FROM wr_plan")
+    if not ho: d = d[d.unit == unit]                 # access filter before anything is shown
+    if d.empty: st.info("No plan imported yet."); return
+    every = d
+    month = st.selectbox("Month", sorted(d.month.unique(), reverse=True), key="wr_month")
+    d = d[d.month == month]
+    if ho:
+        pick = st.selectbox("Unit", ["All Units"] + WR_UNITS, key="wr_unit")
+        if pick != "All Units": d = d[d.unit == pick]
+    for col in ["buyer", "style", "color", "wash_type"]:
+        sel = st.multiselect(col.replace("_", " ").title(), sorted(d[col].unique()), key="wr_"+col)
+        if sel: d = d[d[col].isin(sel)]
+    if d.empty: st.info("No matching rows."); return
+    d = wr_analyse(d)
+
+    total = wr_summary(d, "Consolidated" if d.unit.nunique() > 1 else d.unit.iloc[0])
+    cols = st.columns(4)
+    for i, (k, v) in enumerate(list(total.items())[1:]):
+        cols[i % 4].metric(k, v)
+    units = pd.DataFrame([wr_summary(g, u) for u, g in d.groupby("unit")])
+    st.subheader("Unit-wise Summary"); st.dataframe(units, hide_index=True)
+    st.bar_chart(d.status.value_counts())
+    top = d[d.total_loss > 0].sort_values("total_loss", ascending=False).head(10)
+    if len(top):
+        st.subheader("Top Loss-Making Styles (USD)")
+        st.dataframe(top[["unit","buyer","style","color","total_loss"]], hide_index=True)
+    mm = wr_analyse(every if not ho or pick == "All Units" else every[every.unit == pick])
+    st.subheader("Monthly Potential Loss (USD)"); st.bar_chart(mm.groupby("month").total_loss.sum())
+    st.subheader("Style-wise Details")
+
+    editable = {"admin": ["rnd", "chem", "erp", "remarks"], "rnd": ["rnd", "chem", "remarks"]}.get(role, [])
+    view = d.set_index("id")
+    if editable:
+        new = st.data_editor(view, disabled=[c for c in view if c not in editable], key="wr_edit")
+        if st.button("Save changes", key="wr_upd"):
+            ch=[]
+            for c in editable:
+                for i in view.index:
+                    o, v = view.at[i, c], new.at[i, c]
+                    if (pd.isna(o) and pd.isna(v)) or o == v: continue
+                    v = None if pd.isna(v) else (str(v) if c == "remarks" else float(v))
+                    ch.append((int(i), c, str(o), v, username))
+            if wr_save_edits(ch): st.rerun()
+    else:
+        st.dataframe(view)
+
+    if role in ("store", "admin"):
+        with st.form("wr_bulk_form", clear_on_submit=True):
+            st.write("Actual bulk cost (a correction is a new entry; history is kept)")
+            pid = st.selectbox("Style line", view.index, format_func=lambda i: " | ".join(str(view.at[i, k]) for k in WR_KEY[1:]))
+            q_ = st.number_input("Actual bulk quantity", min_value=0)
+            cost = st.number_input("Actual bulk cost, total USD", min_value=0.0)
+            note = st.text_input("Remarks")
+            if st.form_submit_button("Save") and q_ > 0 and cost > 0:
+                if wr_save_bulk(int(pid), float(q_), float(cost), note, username): st.success("Saved.")
+
+    bulk = qdf("SELECT * FROM wr_bulk")
+    bulk = d[["id"]+WR_KEY].merge(bulk.rename(columns={"id": "entry", "plan_id": "id"}), on="id")
+    st.subheader("Actual Bulk Cost History"); st.dataframe(bulk, hide_index=True)
+    buyers = pd.DataFrame([wr_summary(g, f"{u} / {b}") for (u, b), g in d.groupby(["unit", "buyer"])])
+    st.download_button("Download Excel", wr_to_excel({
+        "Executive Summary": pd.DataFrame(total.items(), columns=["Particulars", "Value"]).astype(str),
+        "Unit-wise Summary": units, "Style-wise Details": d, "Buyer-wise Analysis": buyers,
+        "Loss Analysis": d[d.total_loss > 0].sort_values("total_loss", ascending=False),
+        "Actual Bulk Cost": bulk}), f"wash_rate_{month}.xlsx", key="wr_dl")
+    st.download_button("Download PDF", wr_pdf(month, total, units, d), f"wash_rate_{month}.pdf", key="wr_pdf")
+
 active_tab = st.session_state.get(NAV_KEY, TAB_NAMES[0])
 if st.session_state.get("user") and st.session_state.get("role") in ("Purchase", "Factory User") and active_tab != NAV_PUR:
     active_tab = st.session_state[NAV_KEY] = NAV_PUR            # Purchase / Factory users only ever see the Purchase page
@@ -49626,6 +49848,8 @@ else:
         st.markdown(_ST_CSS + '<div class="st-vo">👁 এই page আপনার জন্য <b>শুধু দেখার (View only)</b> — কোনো তথ্য যোগ / বদল করা যাবে না।</div>', unsafe_allow_html=True)
     if active_tab == NAV_SUBCON:
         tab_subcon()
+    elif active_tab == NAV_WASH_RATE:
+        tab_wash_rate()
     elif active_tab == NAV_CRM:
         tab_crm()
     elif active_tab == NAV_PUR:
