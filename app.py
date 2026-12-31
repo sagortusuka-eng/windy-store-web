@@ -51150,6 +51150,78 @@ def bw_top5(b):
     t.insert(0, "#", range(1, len(t) + 1))
     return t.reset_index(drop=True)
 
+def bw_rank(b):
+    """Buyers ranked by % of rated styles meeting the MD Sir target (best first). Buyers with no rated style are left out."""
+    r = b[b["Achievement %"].notna()].copy()
+    return r.sort_values(["Achievement %", "Plan Qty"], ascending=[False, False]).reset_index(drop=True)
+
+
+def bw_rank_cards(b):
+    r = bw_rank(b)
+    if not len(r):
+        st.caption("No buyer has a rated style yet, so no best or lowest buyer can be shown.")
+        return
+    best, low = r.iloc[0], r.iloc[-1]
+    def sub(x):
+        return f"{int(x['Target Achieved'])} of {int(x['Target Achieved'] + x['Below Target'])} rated styles at/above target · {x['Status']}"
+    cards = [("🏆", "Best Performing Buyer", f"{best.Buyer} · {best['Achievement %']:.1f}%", "#15803d", sub(best))]
+    if len(r) > 1:
+        cards.append(("⚠️", "Lowest Performing Buyer", f"{low.Buyer} · {low['Achievement %']:.1f}%", "#dc2626", sub(low)))
+    md_cards(cards)
+
+
+def bw_rank_chart(b):
+    import altair as alt
+    r = bw_rank(b)
+    if not len(r):
+        return
+    df = pd.DataFrame({"buyer": r.Buyer.astype(str), "ach": r["Achievement %"].astype(float), "status": r.Status.astype(str),
+                       "ok": r["Target Achieved"].astype(int), "rated": (r["Target Achieved"] + r["Below Target"]).astype(int),
+                       "erp": r["ERP/DZN ($)"].astype(float), "plan": r["Plan Qty"].astype(float)})
+    ch = alt.Chart(df).mark_bar(cornerRadius=3).encode(
+        y=alt.Y("buyer:N", sort=list(df.buyer), title=None),
+        x=alt.X("ach:Q", scale=alt.Scale(domain=[0, 100]), title="% of rated styles at/above MD target"),
+        color=alt.Color("status:N", scale=alt.Scale(domain=list(MD_BAND_FG), range=list(MD_BAND_FG.values())),
+                        legend=alt.Legend(orient="top", title=None)),
+        tooltip=[alt.Tooltip("buyer:N", title="Buyer"), alt.Tooltip("ach:Q", format=".1f", title="Achieved %"),
+                 alt.Tooltip("ok:Q", title="Styles at/above target"), alt.Tooltip("rated:Q", title="Rated styles"),
+                 alt.Tooltip("erp:Q", format="$.2f", title="ERP/DZN"), alt.Tooltip("status:N", title="Status")])
+    text = ch.mark_text(align="left", dx=4, color="#0f172a").encode(text=alt.Text("ach:Q", format=".0f"))
+    st.altair_chart((ch + text).properties(height=max(220, 30 * len(df) + 50)), use_container_width=True)
+
+
+def bw_trend(L, unit, merch, buyer, target, top=8):
+    """Monthly % of rated styles at/above the MD target, per buyer (all months, same unit/merchant/buyer filters)."""
+    x = L
+    if unit != "All Units": x = x[x.unit == unit]
+    if merch != "All Merchants": x = x[x.merchant == merch]
+    if buyer != "All Buyers": x = x[x.buyer == buyer]
+    rows = []
+    for (m, bu), g in x.groupby(["month", "buyer"]):
+        t = md_totals(g, target)
+        if t["rated"]:
+            rows.append({"month": str(m), "buyer": str(bu), "pct": t["pct"], "plan": t["plan"]})
+    df = pd.DataFrame(rows, columns=["month", "buyer", "pct", "plan"])
+    if not len(df): return df
+    keep = df.groupby("buyer").plan.sum().nlargest(top).index
+    return df[df.buyer.isin(keep)].sort_values(["month", "buyer"]).reset_index(drop=True)
+
+
+def bw_trend_chart(df):
+    import altair as alt
+    if not len(df):
+        st.caption("No rated styles across months for this selection.")
+        return
+    months = sorted(df.month.unique())
+    base = alt.Chart(df).encode(
+        x=alt.X("month:N", sort=months, title=None),
+        y=alt.Y("pct:Q", scale=alt.Scale(domain=[0, 100]), title="% at/above MD target"),
+        color=alt.Color("buyer:N", legend=alt.Legend(orient="right", title="Buyer")),
+        tooltip=[alt.Tooltip("buyer:N", title="Buyer"), alt.Tooltip("month:N", title="Month"),
+                 alt.Tooltip("pct:Q", format=".1f", title="Achieved %"), alt.Tooltip("plan:Q", format=",.0f", title="Plan Qty")])
+    st.altair_chart((base.mark_line(point=True) + base.mark_text(dy=-9, fontSize=10).encode(text=alt.Text("pct:Q", format=".0f")))
+                    .properties(height=260), use_container_width=True)
+
 
 def bw_go_buyer(buyer):
     st.session_state["bw_open"] = buyer
@@ -51244,10 +51316,11 @@ def bw_page(base, role, ho, unit, username):
     st.session_state["bw_open"] = None
 
     bw_cards(kp, target)
+    bw_rank_cards(bf)
     left, mid, right = st.columns([5, 3, 3])
     with left:
-        wr_head("Buyer Performance Overview")
-        bw_overview_chart(bf)
+        wr_head("Buyer Ranking  ·  best to lowest (% styles at/above MD target)")
+        bw_rank_chart(bf)
     with mid:
         wr_head("Buyer-wise Style Distribution")
         bw_donut(bf)
@@ -51257,6 +51330,9 @@ def bw_page(base, role, ho, unit, username):
         st.dataframe(t5, hide_index=True, use_container_width=True, height=260, column_config={
             "Potential Loss ($)": st.column_config.NumberColumn("Potential Loss (USD)", format="$%.2f"),
             "MD Potential Gap ($)": st.column_config.NumberColumn("MD Gap (USD)", format="$%.2f")})
+
+    wr_head("Buyer Performance Trend  ·  monthly % of styles at/above MD target")
+    bw_trend_chart(bw_trend(L, unit_pick, merch, buyer, target))
 
     wr_head("Buyer-wise Details  ·  click a row to open the buyer dashboard")
     view = bf.copy()
