@@ -49776,7 +49776,7 @@ def wr_group(d, by):
         out.append({**dict(zip([k.title() for k in by], key)), "Total Styles": len(s), "Plan Qty": g.qty.sum(),
             "R&D/DZN ($)": (m.rnd*m.qty).sum()/w if w else None, "ERP/DZN ($)": (m.erp*m.qty).sum()/w if w else None,
             "Avg Profit on Cost %": ((m.erp*m.qty).sum()/(m.rnd*m.qty).sum()-1)*100 if w else None,
-            "Below Actual Cost": int((s.status == WR_CATS[2]).sum()), "Below 10%": int((s.status == WR_CATS[3]).sum()),
+            "Below Actual Cost": int((s.status == WR_CATS[2]).sum()), "Below 10%": int((s.status == WR_CATS[3]).sum()), **{WR_CATS[k]: int((s.status == WR_CATS[k]).sum()) for k in (4, 5, 6)},
             "Potential Loss ($)": g.total_loss.sum(), "Est. Chemical ($)": g.chem_est.sum(), "Actual Chemical ($)": g.chem_act.sum(),
             "Remaining Est. Chemical ($)": g.chem_rem.sum(), "Actual Bulk Qty": g.act_qty.sum(), "Actual Bulk Cost ($)": g.act_cost.sum()})
     return pd.DataFrame(out)
@@ -49818,49 +49818,128 @@ def wr_unit_table(d, pick):
     if pick == "All Units": u = u.reindex(WR_UNITS)
     return u.reset_index()
 
+WR_NAV = ["🏠 Overview", "📝 Data Input", "👥 Buyer-wise Report", "👕 Style-wise Details", "🏭 Unit Report", "🧪 Chemical Cost Analysis", "📊 Report"]
+
+def wr_go(i, buyer=None):
+    st.session_state["wr_nav"] = WR_NAV[i]
+    if buyer:
+        st.session_state["wr_merch"], st.session_state["wr_buyer"] = "All", buyer
+
+def wr_usd(v, d=2):
+    return "Pending" if pd.isna(v) else f"&#36;{v:,.{d}f}"
+
+def wr_panel(title, body):
+    st.markdown(f'<div style="background:#fff;border:1px solid #cfdcf3;border-radius:14px;overflow:hidden;box-shadow:0 4px 14px #0b2a6f14;color:#0b2a6f;margin-bottom:6px">'
+                f'<div style="background:linear-gradient(90deg,#0b2a6f,#14479e);color:#fff;font-weight:800;font-size:16px;padding:9px 14px">{title}</div>'
+                f'<div style="padding:10px;overflow-x:auto">{body}</div></div>', unsafe_allow_html=True)
+
+def wr_html(head, rows):
+    cell = "padding:8px;border:1px solid #dbe5f6;text-align:center;font-size:14px;color:#0b2a6f"
+    return ('<table style="width:100%;border-collapse:collapse;margin:0"><tr style="background:#e8f0fc">' + "".join(f'<th style="{cell}">{h}</th>' for h in head) + "</tr>"
+            + "".join("<tr>" + "".join(f'<td style="{cell}">{v}</td>' for v in r) + "</tr>" for r in rows) + "</table>")
+
+def wr_pill(v):
+    if pd.isna(v): return "Pending"
+    c = "#dc2626" if v < 10 else "#b45309" if v < 20 else "#15803d"
+    return f'<span style="background:{c}1f;color:{c};border-radius:12px;padding:3px 10px;font-weight:800">{v:.1f}%</span>'
+
+def wr_ring(parts, center, sub):
+    total = sum(v for _, v, _ in parts)
+    stops, a = [], 0.0
+    for _, v, c in parts:
+        b = a + (v / total * 100 if total else 0); stops.append(f"{c} {a:.2f}% {b:.2f}%"); a = b
+    legend = "".join(f'<div style="font-size:13px;white-space:nowrap"><span style="color:{c};font-size:18px">■</span> <b>{v/total:.0%}</b> {n}</div>' for n, v, c in parts) if total else ""
+    return (f'<div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:center;min-height:200px">'
+            f'<div style="width:160px;height:160px;border-radius:50%;background:conic-gradient({",".join(stops) or "#e5e7eb 0 100%"});display:flex;align-items:center;justify-content:center">'
+            f'<div style="width:100px;height:100px;border-radius:50%;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center">'
+            f'<b style="font-size:24px">{center}</b><span style="font-size:11px">{sub}</span></div></div><div>{legend}</div></div>')
+
 def wr_dashboard(d, every, month, label, username):
-    import altair as alt
-    wr_head(f'<div style="font-size:13px">KC &amp; Windy Washing Ltd.</div><div style="font-size:22px">📈 Wash Rate Analysis Dashboard</div>'
-            f'<div style="font-size:13px;font-weight:400">{month} | {label} | User: {html_lib.escape(str(username))}</div>', "linear-gradient(90deg,#0b2a6f,#1565c0)")
+    esc = lambda v: html_lib.escape(str(v))
+    st.markdown(f'<div style="background:linear-gradient(105deg,#071d52,#1565c0 70%,#2b86e8);color:#fff;border-radius:14px;padding:16px 22px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">'
+                f'<div><div style="font-size:14px">KC &amp; Windy Washing Ltd.</div><div style="font-size:26px;font-weight:800">📈 Wash Rate Analysis – Executive Overview</div>'
+                f'<div>{pd.Period(month, "M").strftime("%B-%Y")} | {esc(label)}</div></div><div style="text-align:right"><b>{esc(username)}</b><br>{esc(st.session_state.get("role", ""))}</div></div>', unsafe_allow_html=True)
     s = d.assign(o=d.status.map(WR_CATS.index)).sort_values("o").drop_duplicates(["unit", "style", "color"])
     n = len(s); cnt = [int((s.status == c).sum()) for c in WR_CATS]
-    wr_cards([("Total Style (Color wise)", n, "#1565c0")] +
-             [(c, f"{k} ({k/n:.0%})", col) for c, k, col in zip(WR_CATS, cnt, WR_COLORS)])
+    names = ["Without R&amp;D Validation", "ERP Rate Missing", "Below Actual Cost", "Below 10% Cost", "10% Profit Margin", "20% Profit Margin", "30% Profit Margin"]
+    colors = ["#ea580c", "#64748b", "#dc2626", "#7c3aed", "#15803d", "#1d6fd8", "#166534"]
+    cards = [("👕", "Total Style (Color Wise)", f"{n}", "#1565c0")] + [(ic, names[i], f"{cnt[i]} <span style='font-size:16px'>({cnt[i]/n:.0%})</span>", colors[i])
+             for i, ic in zip([2, 0, 3, 4, 5, 6], ["🔻", "⚠️", "🪙", "📊", "🏆", "⭐"])]
+    st.markdown('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:10px 0">' + "".join(
+        f'<div style="background:linear-gradient(160deg,#fff,{c}22);border:1px solid {c}66;border-radius:14px;padding:12px;color:{c}">'
+        f'<div style="font-size:26px">{ic}</div><div style="font-size:13px;font-weight:800;min-height:36px">{t}</div><div style="font-size:30px;font-weight:900">{v}</div></div>'
+        for ic, t, v, c in cards) + '</div>', unsafe_allow_html=True)
+    if cnt[1]: st.warning(f"{cnt[1]} ta style-e ERP rate nei.")
     u = wr_unit_table(d, label)
+    u = u.fillna({c: 0 for c in ["Total Styles", "Plan Qty", "Below Actual Cost", "Potential Loss ($)", "Est. Chemical ($)", "Actual Chemical ($)"]})
     left, right = st.columns([3, 2])
     with left:
-        wr_head("Unit-wise Performance (USD)")
-        wr_table(u[["Unit", "Total Styles", "R&D/DZN ($)", "ERP/DZN ($)", "Avg Profit on Cost %", "Potential Loss ($)"]])
+        wr_panel("🏭 Unit-wise Performance", wr_html(["Unit", "Total Styles", "Plan Qty", "R&amp;D/DZN", "ERP/DZN", "Below Cost", "Avg Margin", "Potential Loss"],
+            [[f"<b>{esc(r['Unit'])}</b>", int(r["Total Styles"]), f"{r['Plan Qty']:,.0f}", wr_usd(r["R&D/DZN ($)"]), wr_usd(r["ERP/DZN ($)"]),
+              int(r["Below Actual Cost"]), wr_pill(r["Avg Profit on Cost %"]),
+              f'<b style="color:{"#dc2626" if r["Potential Loss ($)"] else "#15803d"}">{wr_usd(r["Potential Loss ($)"])}</b>'] for _, r in u.iterrows()]))
+        st.button("View Details → Unit Report", key="wr_v_unit", on_click=wr_go, args=(4,))
     with right:
-        wr_head("🧪 Chemical Cost (This Month)")
         w = d[d.chem.notna()].qty.sum()
-        wr_cards([("Estimated Total", f"${d.chem_est.sum():,.2f}", "#1565c0"), ("Actual", f"${d.chem_act.sum():,.2f}", "#15803d"),
-                  ("Avg / DZN", f"${d.chem_est.sum()/w*12:,.2f}" if w else "Pending", "#6d28d9"),
-                  ("Estimate vs Last Month", wr_chem_change(d, every, month), "#0ea5e9")])
-        wr_table(u[["Unit", "Est. Chemical ($)", "Actual Chemical ($)"]])
-    c1, c2, c3, c4 = st.columns(4)
+        boxes = [("Estimated (Plan Qty)", wr_usd(d.chem_est.sum()), "#1d6fd8"), ("Actual (Actual Qty)", wr_usd(d.chem_act.sum()), "#15803d"),
+                 ("Average / DZN", wr_usd(d.chem_est.sum()/w*12) if w else "Pending", "#7c3aed"), ("Estimate vs Last Month", wr_chem_change(d, every, month), "#0891b2")]
+        wr_panel("🧪 Chemical Cost – This Month", '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">' + "".join(
+            f'<div style="background:{c}14;border-radius:10px;padding:10px"><div style="font-size:12px;font-weight:700">{t}</div><div style="font-size:22px;font-weight:900;color:{c}">{v}</div></div>'
+            for t, v, c in boxes) + '</div>' + wr_html(["Unit", "Estimated", "Actual"], [[esc(r["Unit"]), wr_usd(r["Est. Chemical ($)"]), wr_usd(r["Actual Chemical ($)"])] for _, r in u.iterrows()]))
+        st.button("View Details → Chemical Cost", key="wr_v_chem", on_click=wr_go, args=(5,))
+    c1, c2, c3 = st.columns(3)
     with c1:
-        wr_head("Style Distribution"); wr_donut(WR_CATS, cnt, WR_COLORS)
+        wr_panel("Style Distribution", wr_ring([(names[i], cnt[i], colors[i]) for i in range(7) if cnt[i]], n, "Total Styles"))
     with c2:
-        wr_head("Profit on Cost Achievement")
-        x = u[["Unit", "Avg Profit on Cost %"]].dropna().astype({"Avg Profit on Cost %": float})
-        if len(x):
-            bar = alt.Chart(x).mark_bar(color="#1565c0").encode(x=alt.X("Unit:N", title=None), y=alt.Y("Avg Profit on Cost %:Q", title="%"))
-            line = alt.Chart(pd.DataFrame({"t": [20]})).mark_rule(color="red", strokeDash=[6, 4]).encode(y="t:Q")
-            st.altair_chart(bar + line, use_container_width=True)
-        else: st.caption("R&D cost ar ERP rate dile ashbe.")
+        top_ = max([30.0] + [v for v in u["Avg Profit on Cost %"].dropna()])
+        bars = "".join(f'<div style="flex:1;display:flex;flex-direction:column;justify-content:flex-end;height:100%;align-items:center">'
+            f'<b>{"-" if pd.isna(v) else f"{v:.1f}%"}</b><div style="width:55%;height:{0 if pd.isna(v) else max(v, 0)/top_*80:.1f}%;background:{c};border-radius:6px 6px 0 0"></div></div>'
+            for v, c in zip(u["Avg Profit on Cost %"], ["#15803d", "#1d6fd8", "#7c3aed"]))
+        wr_panel("Profit Margin Achievement", f'<div style="position:relative;height:180px;display:flex">{bars}<div style="position:absolute;left:0;right:0;bottom:{20/top_*80:.1f}%;border-top:2px dashed #dc2626"></div></div>'
+                 f'<div style="display:flex;text-align:center">{"".join(f"<b style=flex:1>{esc(x)}</b>" for x in u["Unit"])}</div><div style="color:#dc2626;font-size:12px">- - Target 20% (profit on cost)</div>')
     with c3:
-        wr_head("Loss Analysis")
         judged = sum(cnt[2:])
-        if judged: wr_donut(["Not Loss Making", "Loss Making"], [judged-cnt[2], cnt[2]], ["#1565c0", "#f59e0b"])
-        else: st.caption("R&D cost ar ERP rate dile ashbe.")
-    with c4:
-        wr_head("Top 10 Loss-Making Styles")
-        wr_table(d[d.total_loss > 0].nlargest(10, "total_loss")[["style", "buyer", "total_loss"]])
-    wr_head("Buyer-wise Analysis"); wr_table(wr_group(d, ["buyer"]))
-    mm = wr_group(every, ["month"])
-    wr_head("Monthly Summary"); wr_table(mm)
-    wr_head("Chemical Cost Trend (USD)"); st.line_chart(mm.set_index("Month")[["Est. Chemical ($)", "Actual Chemical ($)"]])
+        wr_panel("Loss Analysis", wr_ring([("Not Loss Making", judged-cnt[2], "#1d6fd8"), ("Loss Making", cnt[2], "#f59e0b")],
+                 f"{cnt[2]/judged:.0%}" if judged else "-", "Loss Making"))
+    top = d[d.total_loss > 0].nlargest(10, "total_loss")
+    wr_panel(f"⚠️ Top 10 Loss-Making Styles | Total Potential Loss: {wr_usd(d.total_loss.sum())}",
+             wr_html(["#", "Style", "Buyer", "Color", "Wash Type", "R&amp;D/DZN", "ERP/DZN", "Margin", "Loss/DZN", "Total Loss"],
+             [[i, esc(r["style"]), esc(r.buyer), esc(r.color), esc(r.wash_type), wr_usd(r.rnd), wr_usd(r.erp), wr_pill(r.profit_on_cost_pct),
+               wr_usd(r.loss_per_dzn), f'<b style="color:#dc2626">{wr_usd(r.total_loss)}</b>'] for i, (_, r) in enumerate(top.iterrows(), 1)])
+             if len(top) else "Kono loss-making style nei (ba cost/rate ekhono dewa hoyni).")
+    st.button("View All → Style-wise Report", key="wr_v_style", on_click=wr_go, args=(3,))
+    b = wr_group(d, ["buyer"]).sort_values("Potential Loss ($)", ascending=False)
+    wr_head("👥 Buyer-wise Performance")
+    find = st.text_input("Buyer search", key="wr_obs").strip().lower()
+    cols = ["Buyer", "Total Styles", "Plan Qty", "R&D/DZN ($)", "ERP/DZN ($)", "Avg Profit on Cost %", "Below Actual Cost", "Below 10%",
+            "10% Margin", "20% Margin", "30% Margin", "Potential Loss ($)", "Est. Chemical ($)", "Actual Bulk Cost ($)"]
+    wr_table(b[b.Buyer.str.lower().str.contains(find, regex=False)][cols])
+    c1, c2 = st.columns([3, 1])
+    who = c1.selectbox("Buyer", list(b.Buyer), key="wr_obuyer")
+    c2.button("View Details →", key="wr_v_buyer", type="primary", on_click=wr_go, args=(2, who))
+    prev = every[every.month == str(pd.Period(month, "M") - 1)]
+    def facts(x):
+        if x.empty: return ["-"] * 7
+        r = x[x.erp > 0]; j = x[(x.rnd > 0) & (x.erp > 0)].drop_duplicates(["unit", "style", "color"])
+        return [f"{x.qty.sum():,.0f}", f"{x.act_qty.sum():,.0f}", wr_usd((r.erp*r.qty).sum()/r.qty.sum()) if r.qty.sum() else "Pending",
+                wr_usd(x.total_loss.sum()), wr_usd(x.chem_est.sum()), wr_usd(x.chem_act.sum()), f"{(j.erp < j.rnd).mean():.0%}" if len(j) else "Pending"]
+    c1, c2 = st.columns(2)
+    with c1:
+        wr_panel("📋 Monthly Executive Summary", wr_html(["Particulars", "This Month", "Last Month"], list(zip(
+            ["Total Plan Quantity", "Actual Wash Quantity", "Avg Wash Rate/DZN", "Total Potential Loss", "Estimated Chemical Cost", "Actual Chemical Cost", "Loss Making Styles"],
+            facts(d), facts(prev)))))
+    with c2:
+        big = b[b["Potential Loss ($)"] > 0].head(8)
+        wr_panel("Buyer-wise Potential Loss", "".join(f'<div style="display:flex;gap:8px;align-items:center;margin:6px 0"><div style="width:90px">{esc(x)}</div>'
+            f'<div style="flex:1"><div style="height:16px;border-radius:5px;background:#dc2626;width:{v/big["Potential Loss ($)"].max()*100:.1f}%"></div></div><b>{wr_usd(v)}</b></div>'
+            for x, v in zip(big.Buyer, big["Potential Loss ($)"])) or "Kono potential loss nei.")
+        st.caption("Monthly Chemical Cost Trend (USD)")
+        st.line_chart(wr_group(every, ["month"]).set_index("Month")[["Est. Chemical ($)", "Actual Chemical ($)"]])
+    total = wr_summary(d, label)
+    c1, c2, c3 = st.columns(3)
+    c1.button("📊 View Report", key="wr_v_rep", on_click=wr_go, args=(6,), use_container_width=True)
+    c2.download_button("📄 Download PDF", wr_pdf(month, total, wr_group(d, ["unit"]), d), f"wash_overview_{month}.pdf", key="wr_o_pdf", use_container_width=True)
+    c3.download_button("📗 Download Excel", wr_to_excel({"Unit-wise": u, "Buyer-wise": b, "Style-wise": d[WR_COLS]}), f"wash_overview_{month}.xlsx", key="wr_o_xl", use_container_width=True)
 
 WR_EDIT = {"admin": ["merchant", "dev_unit", "rnd", "erp", "chem", "act_qty", "act_cost", "remarks"], "rnd": ["rnd", "remarks"],
            "erp": ["erp"], "store": ["chem", "act_qty", "act_cost", "remarks"], "head_office": ["merchant", "dev_unit"]}
@@ -50003,33 +50082,32 @@ def wr_screen(role, unit, ho, username):
     dev = c3.selectbox("Development Unit", ["All"] + WR_UNITS + ["Not set"], key="wr_dev")
     if dev == "Not set": d = d[d.dev_unit.isna()]
     elif dev != "All": d = d[d.dev_unit == dev]
-    t_over, t_data, t_buyer, t_style, t_unit, t_chem, t_rep = st.tabs(
-        ["🏠 Overview", "📝 Data Input", "👥 Buyer-wise Report", "👕 Style-wise Details", "🏭 Unit Report", "🧪 Chemical Cost Analysis", "📊 Report"])
-    with t_data:
+    nav = st.radio("Section", WR_NAV, horizontal=True, key="wr_nav", label_visibility="collapsed")
+    if nav == WR_NAV[1]:
         if ho:
             with st.expander("📥 Monthly Wash Plan import"): wr_plan_input(ho)
     if not (d.month == month).any():
-        with t_over: st.info("Ei filter-e data nei.")
+        if nav == WR_NAV[0]: st.info("Ei filter-e data nei.")
         return
     bulk = qdf("SELECT * FROM wr_bulk")
     every = wr_enrich(wr_analyse(d), bulk)
     d = every[every.month == month]
-    with t_over: wr_dashboard(d, every, month, pick, username)
-    with t_data:
+    if nav == WR_NAV[0]: wr_dashboard(d, every, month, pick, username)
+    if nav == WR_NAV[1]:
         if ho: wr_merchant_form(d, username)
         wr_master(d, role, username)
-    with t_buyer: wr_buyer_report(d)
-    with t_style:
+    if nav == WR_NAV[2]: wr_buyer_report(d)
+    if nav == WR_NAV[3]:
         wr_table(d[WR_COLS + ["chem_est", "chem_act", "act_qty", "act_cost"]])
         wr_style_analysis(d, "wr_st")
-    with t_unit: wr_table(wr_unit_table(d, pick))
-    with t_chem:
+    if nav == WR_NAV[4]: wr_table(wr_unit_table(d, pick))
+    if nav == WR_NAV[5]:
         wr_cards([("Estimated (plan qty)", f"${d.chem_est.sum():,.2f}", "#1565c0"), ("Actual (actual qty)", f"${d.chem_act.sum():,.2f}", "#15803d"),
                   ("Remaining Estimated", f"${d.chem_rem.sum():,.2f}", "#a16207"), ("Lines without rate", int(d.chem.isna().sum()), "#e11d48")])
         for by in (["unit"], ["buyer"], ["buyer", "style", "color"]):
             wr_head(" / ".join(by).title() + " Chemical Cost")
             wr_table(wr_group(d, by)[[k.title() for k in by] + ["Est. Chemical ($)", "Actual Chemical ($)", "Remaining Est. Chemical ($)"]])
-    with t_rep:
+    if nav == WR_NAV[6]:
         hist = d[["id"]+WR_KEY].merge(bulk.rename(columns={"id": "entry", "plan_id": "id"}), on="id")
         if "at" in hist: hist["at"] = hist["at"].astype(str)
         reports = {
