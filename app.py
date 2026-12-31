@@ -49818,7 +49818,7 @@ def wr_unit_table(d, pick):
     if pick == "All Units": u = u.reindex(WR_UNITS)
     return u.reset_index()
 
-WR_NAV = ["🏠 Overview", "📝 Data Input", "👥 Buyer-wise Report", "👕 Style-wise Details", "🏭 Unit Report", "🧪 Chemical Cost Analysis", "📊 Report"]
+WR_NAV = ["🏠 Overview", "📝 Data Input", "👥 Buyer-wise Report", "👕 Style-wise Details", "🏭 Unit Report", "🧪 Chemical Cost Analysis", "📊 Report", "🎯 MD Sir Target"]
 
 def wr_go(i, buyer=None):
     st.session_state["wr_nav"] = WR_NAV[i]
@@ -50075,6 +50075,7 @@ def wr_screen(role, unit, ho, username):
     if d.empty:
         st.info("Ekhono plan nei. Niche theke monthly plan import korun.")
         wr_plan_input(ho); return
+    base = d                                   # role-scoped plan, all months (used by the MD Sir Target section)
     c1, c2, c3 = st.columns(3)
     month = c1.selectbox("Month", sorted(d.month.unique(), reverse=True), key="wr_month")
     pick = c2.selectbox("Unit", ["All Units"] + WR_UNITS, key="wr_unit") if ho else unit
@@ -50089,6 +50090,9 @@ def wr_screen(role, unit, ho, username):
     if nav == WR_NAV[1]:
         if ho:
             with st.expander("📥 Monthly Wash Plan import"): wr_plan_input(ho)
+    if nav == WR_NAV[7]:
+        md_target_screen(base, role, ho, unit, username)
+        return
     if not (d.month == month).any():
         if nav == WR_NAV[0]: st.info("Ei filter-e data nei.")
         return
@@ -50151,6 +50155,534 @@ def wr_plan_input(ho):
             if st.form_submit_button("Add to plan"):
                 if not (vals[2].strip() and qty > 0): st.error("Style ar quantity din.")
                 elif wr_save_plan([[m, un] + [v.strip() for v in vals] + [float(qty)]]): st.success("Saved.")
+
+# ===================== MD SIR TARGET – WASH PRICE ANALYSIS (USD) =====================
+# Independent section inside Wash Rate Analysis. Reads the existing wr_plan rows (plan qty, ERP rate, merchant)
+# and checks every style's ERP Wash Rate/DZN against MD Sir's wash price target. The profitability maths above is untouched.
+MD_KEY = "md_target_per_dzn"
+MD_DEFAULT_TARGET = 6.00
+MD_ACH, MD_BELOW, MD_MISS = "Target Achieved", "Below Target", "Missing Rate"
+MD_KEYS = ["month", "unit", "buyer", "style", "color", "wash_type"]          # one style line
+MD_UNIT_SHORT = {"KC Washing": "KC", "Windy Washing": "Windy", "Vogra Washing": "Vogra"}
+# Performance bands on Target Achievement % (rated styles only). Lowest band below the last floor = Critical.
+MD_BANDS = [("Good Performance", 80.0), ("Needs Improvement", 60.0), ("Below Target", 40.0)]
+MD_NO_DATA = "No Rated Data"
+MD_BAND_FG = {"Good Performance": "#15803d", "Needs Improvement": "#b45309", "Below Target": "#c2410c",
+              "Critical Performance": "#b91c1c", MD_NO_DATA: "#6b7280"}
+MD_BAND_BG = {"Good Performance": "#dcfce7", "Needs Improvement": "#fef3c7", "Below Target": "#ffedd5",
+              "Critical Performance": "#fecaca", MD_NO_DATA: "#e5e7eb"}
+MD_STYLE_BG = {MD_ACH: "#dcfce7", MD_BELOW: "#fee2e2", MD_MISS: "#e5e7eb"}
+MD_STYLE_FG = {MD_ACH: "#16a34a", MD_BELOW: "#dc2626", MD_MISS: "#9ca3af"}
+MD_GROUP_COLS = ["Total Styles", "Total Plan Quantity", "Target Achieved Styles", "Below Target Styles", "Missing Rate Styles",
+                 "Target Achievement %", "Avg ERP/DZN ($)", "Avg Gap from Target ($)", "Potential Target Gap ($)", "Performance Status"]
+MD_COUNT_COLS = ["Total Styles", "Total Plan Quantity", "Target Achieved Styles", "Below Target Styles", "Missing Rate Styles"]
+MD_SUB = ["📊 Executive Dashboard", "🏭 Unit-wise", "🧩 Merchant-wise", "👥 Buyer-wise", "👕 Style-wise",
+          "📈 Charts & Top 10", "📄 Reports", "⚙️ Merchant Map & Target"]
+MD_SORTS = ["Lowest Target Achievement %", "Highest Number of Below Target Styles", "Highest Potential Target Gap"]
+
+
+def md_money(v, d=2):
+    """USD for HTML (the $ is written as an entity so Streamlit does not read it as LaTeX)."""
+    return "Pending" if v is None or pd.isna(v) else f"&#36;{v:,.{d}f}"
+
+
+def md_md(s):
+    """Text for st.info / st.warning / st.caption: escape $ so Streamlit does not render LaTeX."""
+    return str(s).replace("$", "\\$")
+
+
+def md_band(pct):
+    if pct is None or pd.isna(pct):
+        return MD_NO_DATA
+    for name, floor in MD_BANDS:
+        if pct >= floor:
+            return name
+    return "Critical Performance"
+
+
+def md_status(erp, target):
+    """A blank or zero ERP rate is 'Missing Rate' - never treated as $0."""
+    if erp is None or pd.isna(erp) or erp <= 0:
+        return MD_MISS
+    return MD_ACH if round(erp, 6) >= round(target, 6) else MD_BELOW
+
+
+def md_schema():
+    for sql in (
+        "CREATE TABLE IF NOT EXISTS md_target_config(key TEXT PRIMARY KEY, value DOUBLE PRECISION NOT NULL, by_user TEXT, at TIMESTAMPTZ DEFAULT now())",
+        "CREATE TABLE IF NOT EXISTS md_buyer_merchant(buyer TEXT PRIMARY KEY, merchant TEXT NOT NULL, by_user TEXT, at TIMESTAMPTZ DEFAULT now())",
+        "CREATE TABLE IF NOT EXISTS md_target_audit(id SERIAL PRIMARY KEY, item TEXT, old TEXT, new TEXT, by_user TEXT, at TIMESTAMPTZ DEFAULT now())"):
+        run(sql)
+    get_conn().commit()
+
+
+def md_target():
+    rows = q("SELECT value FROM md_target_config WHERE key=%s", (MD_KEY,))
+    return float(rows[0]["value"]) if rows else MD_DEFAULT_TARGET
+
+
+def md_buyer_map():
+    rows = qdf("SELECT buyer, merchant FROM md_buyer_merchant")
+    return dict(zip(rows.buyer, rows.merchant)) if len(rows) else {}
+
+
+@tx
+def md_save_target(value, who):
+    old = md_target()
+    run("INSERT INTO md_target_config(key,value,by_user) VALUES(%s,%s,%s) ON CONFLICT (key) "
+        "DO UPDATE SET value=EXCLUDED.value, by_user=EXCLUDED.by_user, at=now()", (MD_KEY, float(value), who))
+    run("INSERT INTO md_target_audit(item,old,new,by_user) VALUES(%s,%s,%s,%s)", ("target_per_dzn", str(old), str(value), who))
+
+
+@tx
+def md_save_buyer_merchant(pairs, who):
+    for buyer, merchant in pairs:
+        old = run("SELECT merchant FROM md_buyer_merchant WHERE buyer=%s", (buyer,))
+        run("INSERT INTO md_buyer_merchant(buyer,merchant,by_user) VALUES(%s,%s,%s) ON CONFLICT (buyer) "
+            "DO UPDATE SET merchant=EXCLUDED.merchant, by_user=EXCLUDED.by_user, at=now()", (buyer, merchant, who))
+        run("INSERT INTO md_target_audit(item,old,new,by_user) VALUES(%s,%s,%s,%s)",
+            (f"merchant:{buyer}", old[0][0] if old else "", merchant, who))
+
+
+def md_prepare(base, target):
+    """One row per style line. Merchant = style's own merchant, else the buyer mapping, else 'Not Mapped'."""
+    d = base.copy()
+    d["qty"] = pd.to_numeric(d.qty, errors="coerce").fillna(0.0)
+    d["erp"] = pd.to_numeric(d.erp, errors="coerce")
+    bmap = md_buyer_map()
+    m = d.merchant.astype("object").fillna("").astype(str).str.strip()
+    m = m.where(m != "", d.buyer.map(bmap).fillna("").astype(str).str.strip())
+    d["merchant"] = m.where(m != "", "Not Mapped")
+    g = d.groupby(MD_KEYS, as_index=False).agg(qty=("qty", "sum"), erp=("erp", "first"), merchant=("merchant", "first"))
+    g["erp"] = g.erp.astype(float)
+    g["target"] = float(target)
+    g["status"] = [md_status(e, target) for e in g.erp]
+    short = target - g.erp                                   # + = short of target, - = above target
+    g["gap"] = short.where(g.status != MD_MISS)
+    pg = short.clip(lower=0) * g.qty / 12                    # Gap/DZN x Plan Qty / 12, shortfalls only
+    g["pot_gap"] = pg.where(g.status == MD_BELOW, 0.0).where(g.status != MD_MISS)
+    return g
+
+
+def md_totals(g, target):
+    n = len(g)
+    ach, bel = int((g.status == MD_ACH).sum()), int((g.status == MD_BELOW).sum())
+    miss = int((g.status == MD_MISS).sum())
+    rated = ach + bel
+    r = g[g.status != MD_MISS]
+    w = r.qty.sum()
+    avg = (r.erp * r.qty).sum() / w if w else float("nan")
+    return {"n": n, "ach": ach, "bel": bel, "miss": miss, "rated": rated,
+            "pct": ach / rated * 100 if rated else float("nan"), "avg": avg,
+            "gap": (target - avg) if w else float("nan"), "plan": float(g.qty.sum()), "pot": float(g.pot_gap.sum())}
+
+
+MD_GROUP_KEYS_DOC = "Target Achievement % = achieved / rated styles (missing rates are excluded, not counted as failures)."
+
+
+def md_group(g, by):
+    out = []
+    for key, x in g.groupby(by, sort=False):
+        key = key if isinstance(key, tuple) else (key,)
+        t = md_totals(x, float(x.target.iloc[0]))
+        out.append({**dict(zip(by, key)), "Total Styles": t["n"], "Total Plan Quantity": t["plan"],
+                    "Target Achieved Styles": t["ach"], "Below Target Styles": t["bel"], "Missing Rate Styles": t["miss"],
+                    "Target Achievement %": t["pct"], "Avg ERP/DZN ($)": t["avg"], "Avg Gap from Target ($)": t["gap"],
+                    "Potential Target Gap ($)": t["pot"], "Performance Status": md_band(t["pct"])})
+    return pd.DataFrame(out, columns=list(by) + MD_GROUP_COLS)
+
+
+def md_units(g):
+    u = md_group(g, ["unit"])
+    u = pd.DataFrame({"unit": list(WR_UNITS)}).merge(u, on="unit", how="left")   # KC, Windy, Vogra always shown
+    u["Unit"] = u.unit.map(MD_UNIT_SHORT)
+    u[MD_COUNT_COLS + ["Potential Target Gap ($)"]] = u[MD_COUNT_COLS + ["Potential Target Gap ($)"]].fillna(0)
+    u["Performance Status"] = u["Performance Status"].fillna(MD_NO_DATA)
+    return u.drop(columns="unit")
+
+
+def md_buyer_table(g):
+    mj = g.groupby("buyer").merchant.agg(lambda s: ", ".join(sorted(set(s))))
+    b = md_group(g, ["buyer"]).rename(columns={"buyer": "Buyer"})
+    b.insert(1, "Merchant", b.Buyer.map(mj))
+    return b
+
+
+def md_style_frame(x):
+    return pd.DataFrame({
+        "Month": x.month.values, "Unit": x.unit.map(MD_UNIT_SHORT).values, "Buyer": x.buyer.values,
+        "Merchant": x.merchant.values, "Style": x["style"].values, "Color": x.color.values,
+        "Wash Type": x.wash_type.values, "Plan Quantity": x.qty.values,
+        "ERP Wash Rate/DZN ($)": x.erp.values, "MD Sir Target/DZN ($)": x.target.values,
+        "Gap/DZN ($)": x.gap.values, "Potential Target Gap ($)": x.pot_gap.values,
+        "Target Status": x.status.values}).reset_index(drop=True)
+
+
+def md_summary(g, target, label, month):
+    t = md_totals(g, target)
+    rows = [("Month", month), ("Scope", label), ("MD Sir Target per DZN ($)", f"{target:.2f}"),
+            ("Total Styles (Color Wise)", t["n"]), ("Styles Achieving Target", t["ach"]), ("Styles Below Target", t["bel"]),
+            ("Missing Rate Styles (not counted as $0)", t["miss"]),
+            ("Target Achievement % (rated styles)", f"{t['pct']:.1f}" if t["rated"] else "Pending"),
+            ("Average ERP Wash Rate/DZN ($)", f"{t['avg']:.2f}" if t["rated"] else "Pending"),
+            ("Average Gap from Target ($)", f"{t['gap']:.2f}" if t["rated"] else "Pending"),
+            ("Total Plan Quantity", f"{t['plan']:,.0f}"),
+            ("Potential Target Gap ($) - not actual financial loss", f"{t['pot']:,.2f}")]
+    return pd.DataFrame(rows, columns=["Particulars", "Value"]).astype(str)
+
+
+def md_to_excel(sheets):
+    b = io.BytesIO()
+    with pd.ExcelWriter(b, engine="openpyxl") as w:
+        for name, f in sheets.items():
+            f.to_excel(w, sheet_name=name[:31], index=False)
+    return b.getvalue()
+
+
+def md_pdf(title, sections):
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, Spacer
+    ss, b = getSampleStyleSheet(), io.BytesIO()
+    cell = ss["BodyText"].clone("mdc", fontSize=6.5, leading=7.5)
+
+    def tbl(f):
+        rows = [list(f.columns)] + f.round(2).astype(object).where(f.notna(), "-").values.tolist()
+        return Table([[Paragraph(escape(str(v)), cell) for v in r] for r in rows], repeatRows=1,
+                     style=[("GRID", (0, 0), (-1, -1), .3, colors.grey), ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#cfe2ff"))])
+    story = [Paragraph("KC &amp; Windy Washing Ltd. - MD Sir Target", ss["Title"]),
+             Paragraph(escape(title) + " (USD)", ss["Heading2"])]
+    for name, f in sections.items():
+        story += [Paragraph(escape(name), ss["Heading3"]), tbl(f) if len(f) else Paragraph("No rows.", ss["Normal"]), Spacer(1, 8)]
+    SimpleDocTemplate(b, pagesize=landscape(A4), leftMargin=20, rightMargin=20).build(story)
+    return b.getvalue()
+
+
+def md_cards(items):
+    def card(ic, t, v, c, sub):
+        s = f'<div style="font-size:11px;color:#475569;margin-top:2px">{sub}</div>' if sub else ""
+        return (f'<div style="background:linear-gradient(160deg,#fff,{c}1a);border:1px solid {c}66;border-left:5px solid {c};border-radius:12px;padding:8px 10px">'
+                f'<div style="font-size:11px;font-weight:800;color:#0b2a6f;min-height:28px;line-height:1.25">{ic} {html_lib.escape(t)}</div>'
+                f'<div style="font-size:21px;font-weight:900;color:{c};line-height:1.2">{v}</div>{s}</div>')
+    st.markdown('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:9px;margin:6px 0">'
+                + "".join(card(*it) for it in items) + "</div>", unsafe_allow_html=True)
+
+
+def md_pct_bar(pct, c):
+    w = 0 if pd.isna(pct) else max(0.0, min(float(pct), 100.0))
+    return (f'<div style="height:14px;background:#e5e7eb;border-radius:8px;overflow:hidden">'
+            f'<div style="width:{w:.1f}%;height:100%;background:{c}"></div></div>')
+
+
+def md_show(f, cols=None, status=None, row_status=None):
+    f = (f[cols] if cols else f).reset_index(drop=True)
+    cfg = {}
+    for c in f.columns:
+        if "($)" in c:
+            cfg[c] = st.column_config.NumberColumn(c, format="$%.2f")
+        elif "%" in c:
+            cfg[c] = st.column_config.NumberColumn(c, format="%.1f%%")
+        elif c in MD_COUNT_COLS or c == "Plan Quantity":
+            cfg[c] = st.column_config.NumberColumn(c, format="%.0f")
+    sty = f.style
+    if status and status in f.columns:
+        fn = lambda v: f"background-color:{MD_BAND_BG.get(v, '')};font-weight:700;color:{MD_BAND_FG.get(v, '#0b2a6f')}"
+        sty = sty.map(fn, subset=[status]) if hasattr(sty, "map") else sty.applymap(fn, subset=[status])
+    if row_status and row_status in f.columns:
+        sty = sty.apply(lambda r: [f"background-color:{MD_STYLE_BG.get(r[row_status], '')}"] * len(r), axis=1)
+    st.dataframe(sty, hide_index=True, use_container_width=True, column_config=cfg)
+
+
+def md_bar(df, cat, val, title, colors=None, color_col=None, ref=None, fixed="#2563eb", tip_fmt=".1f"):
+    import altair as alt
+    x = pd.DataFrame({"cat": df[cat].astype(str).values, "val": pd.to_numeric(df[val], errors="coerce").values,
+                      "col": df[color_col].astype(str).values if color_col else ""}).dropna(subset=["val"])
+    if x.empty:
+        st.caption(f"{title}: no rated data yet.")
+        return
+    if color_col:
+        enc = alt.Color(field="col", type="nominal", scale=alt.Scale(domain=list(colors), range=list(colors.values())),
+                        legend=alt.Legend(orient="bottom", title=None))
+    else:
+        enc = alt.value(fixed)
+    bars = alt.Chart(x).mark_bar(cornerRadius=4).encode(
+        x=alt.X(field="cat", type="nominal", sort=None, title=None, axis=alt.Axis(labelAngle=-35, labelLimit=160)),
+        y=alt.Y(field="val", type="quantitative", title=None),
+        color=enc, tooltip=[alt.Tooltip(field="cat", type="nominal"), alt.Tooltip(field="val", type="quantitative", format=tip_fmt)])
+    layers = [bars]
+    if ref is not None:
+        layers.append(alt.Chart(pd.DataFrame({"ref": [float(ref)]})).mark_rule(color="#1d4ed8", strokeDash=[6, 4], strokeWidth=2)
+                      .encode(y=alt.Y(field="ref", type="quantitative")))
+    st.altair_chart(alt.layer(*layers).properties(height=250, title=title), use_container_width=True)
+
+
+def md_exec(g, target, label, month):
+    t = md_totals(g, target)
+    st.caption(md_md(f"Month {month} · Unit: {label} · Target ${target:.2f}/DZN (set by Admin)"))
+    share = lambda k: f"{t[k] / t['n']:.1%} of styles" if t["n"] else ""
+    md_cards([
+        ("👕", "Total Styles (Color Wise)", f"{t['n']:,}", "#1d4ed8", ""),
+        ("✅", f"Styles Achieving {md_money(target)}/DZN", f"{t['ach']:,}", MD_STYLE_FG[MD_ACH], share("ach")),
+        ("🔻", f"Styles Below {md_money(target)}/DZN", f"{t['bel']:,}", MD_STYLE_FG[MD_BELOW], share("bel")),
+        ("⚪", "Missing Rate (not entered)", f"{t['miss']:,}", MD_STYLE_FG[MD_MISS], "Not counted as $0"),
+        ("🏆", "Target Achievement %", "Pending" if pd.isna(t["pct"]) else f"{t['pct']:.1f}%", MD_BAND_FG[md_band(t["pct"])], md_band(t["pct"])),
+        ("💲", "Average ERP Wash Rate/DZN", md_money(t["avg"]), "#1d4ed8", "" if pd.isna(t["gap"]) else f"Gap to target: {md_money(t['gap'])}"),
+        ("📦", "Total Plan Quantity", f"{t['plan']:,.0f}", "#1d4ed8", "pieces"),
+        ("⚠️", "Potential Target Gap (USD)", md_money(t["pot"]), MD_STYLE_FG[MD_BELOW], "Potential, not actual loss"),
+    ])
+    st.markdown(md_pct_bar(t["pct"], MD_BAND_FG[md_band(t["pct"])]), unsafe_allow_html=True)
+    if t["bel"]:
+        top = md_group(g, ["merchant"]).sort_values("Potential Target Gap ($)", ascending=False).head(1)
+        msg = f"{t['bel']} style(s) are below ${target:.2f}/DZN."
+        if len(top):
+            msg += f" Largest potential gap: {top.iloc[0]['merchant']} (${top.iloc[0]['Potential Target Gap ($)']:,.2f})."
+        st.warning(md_md(msg))
+    m = md_group(g, ["merchant"]).rename(columns={"merchant": "Merchant"})
+    failing = m[m["Performance Status"].isin(["Critical Performance", "Below Target"])]
+    if len(failing):
+        st.error(md_md(f"Merchants failing the target: {', '.join(failing.Merchant.head(10))}"))
+    elif len(m):
+        st.success("No merchant is in the Below Target or Critical band this month.")
+
+
+def md_unit_section(g, target):
+    u = md_units(g)
+    u["Vs Target"] = [md_status(v, target) for v in u["Avg ERP/DZN ($)"]]
+    cols = ["Unit", "Total Styles", "Target Achieved Styles", "Below Target Styles", "Missing Rate Styles", "Target Achievement %",
+            "Avg ERP/DZN ($)", "Avg Gap from Target ($)", "Potential Target Gap ($)", "Performance Status"]
+    md_show(u, cols, status="Performance Status")
+    md_bar(u, "Unit", "Avg ERP/DZN ($)", f"Average ERP/DZN vs ${target:.2f} target (USD)", colors=MD_STYLE_FG,
+           color_col="Vs Target", ref=target, tip_fmt="$.2f")
+
+
+def md_top10(df, name_col, title):
+    x = df[df["Below Target Styles"] > 0].sort_values(["Below Target Styles", "Potential Target Gap ($)"], ascending=False).head(10)
+    st.markdown(f"**{title}**")
+    if x.empty:
+        st.success("Nobody is below target in this selection.")
+        return
+    md_show(x, [name_col, "Total Styles", "Below Target Styles", "Target Achievement %", "Avg ERP/DZN ($)", "Potential Target Gap ($)", "Performance Status"],
+            status="Performance Status")
+
+
+def md_merchant_section(g, target):
+    m = md_group(g, ["merchant"]).rename(columns={"merchant": "Merchant"})
+    st.caption("Performance bands on Target Achievement %: Good ≥ 80% · Needs Improvement 60–79.9% · Below Target 40–59.9% · Critical < 40%")
+    sort = st.selectbox("Sort by", MD_SORTS, key="md_msort")
+    if sort == MD_SORTS[0]:
+        m = m.sort_values("Target Achievement %", ascending=True, na_position="last")
+    elif sort == MD_SORTS[1]:
+        m = m.sort_values(["Below Target Styles", "Potential Target Gap ($)"], ascending=False)
+    else:
+        m = m.sort_values("Potential Target Gap ($)", ascending=False)
+    cols = ["Merchant", "Total Styles", "Total Plan Quantity", "Target Achieved Styles", "Below Target Styles", "Target Achievement %",
+            "Avg ERP/DZN ($)", "Avg Gap from Target ($)", "Potential Target Gap ($)", "Performance Status"]
+    md_show(m, cols, status="Performance Status")
+    if (m["Performance Status"] == MD_NO_DATA).any():
+        st.caption("Merchants marked 'No Rated Data' have no ERP rate entered yet - they are not counted as failing.")
+
+
+def md_buyer_section(g, target):
+    b = md_buyer_table(g).sort_values("Potential Target Gap ($)", ascending=False)
+    find = st.text_input("Search buyer", key="md_bfind").strip().lower()
+    cols = ["Buyer", "Merchant", "Total Styles", "Total Plan Quantity", "Target Achieved Styles", "Below Target Styles",
+            "Target Achievement %", "Avg ERP/DZN ($)", "Potential Target Gap ($)", "Performance Status"]
+    view = b[b.Buyer.str.lower().str.contains(find, regex=False)] if find else b
+    md_show(view, cols, status="Performance Status")
+    if view.empty:
+        return
+    pick = st.selectbox("Select a buyer to see all its styles", list(view.Buyer), key="md_bpick")
+    x = g[g.buyer == pick]
+    st.markdown(f"**All styles for {html_lib.escape(str(pick))}**")
+    md_show(md_style_frame(x.sort_values("pot_gap", ascending=False, na_position="last")),
+            ["Month", "Unit", "Merchant", "Style", "Color", "Wash Type", "Plan Quantity", "ERP Wash Rate/DZN ($)",
+             "MD Sir Target/DZN ($)", "Gap/DZN ($)", "Potential Target Gap ($)", "Target Status"], row_status="Target Status")
+
+
+def md_style_section(allg, target):
+    c1, c2, c3, c4, c5 = st.columns(5)
+    months = ["All Months"] + sorted(allg.month.unique(), reverse=True)
+    mon = c1.selectbox("Month", months, key="md_smon")
+    un = c2.selectbox("Unit", ["All Units"] + WR_UNITS, key="md_sunit", format_func=lambda u: MD_UNIT_SHORT.get(u, u))
+    mer = c3.selectbox("Merchant", ["All"] + sorted(allg.merchant.unique()), key="md_smer")
+    buy = c4.selectbox("Buyer", ["All"] + sorted(allg.buyer.unique()), key="md_sbuy")
+    sta = c5.selectbox("Target Status", ["All", MD_ACH, MD_BELOW, MD_MISS], key="md_ssta")
+    find = st.text_input("Search style / colour / wash type / buyer", key="md_sfind").strip().lower()
+    x = allg
+    if mon != "All Months": x = x[x.month == mon]
+    if un != "All Units": x = x[x.unit == un]
+    if mer != "All": x = x[x.merchant == mer]
+    if buy != "All": x = x[x.buyer == buy]
+    if sta != "All": x = x[x.status == sta]
+    if find:
+        x = x[(x.style + " " + x.color + " " + x.wash_type + " " + x.buyer).str.lower().str.contains(find, regex=False)]
+    if x.empty:
+        st.info("No style matches these filters.")
+        return
+    f = md_style_frame(x.sort_values("pot_gap", ascending=False, na_position="last"))
+    st.caption(f"{len(f):,} style lines · green = achieved, red = below target, grey = missing rate. Sorted by potential gap.")
+    pages = (len(f) - 1) // 300 + 1
+    page = st.selectbox(f"Page (300 rows, total {len(f):,})", range(1, pages + 1), key="md_spage") if pages > 1 else 1
+    md_show(f.iloc[(page - 1) * 300: page * 300], row_status="Target Status")
+
+
+def md_charts(g, target):
+    m = md_group(g, ["merchant"]).rename(columns={"merchant": "Merchant"})
+    b = md_buyer_table(g)
+    u = md_units(g)
+    c1, c2 = st.columns(2)
+    with c1:
+        md_bar(m.sort_values("Target Achievement %"), "Merchant", "Target Achievement %", "Merchant-wise Target Achievement %",
+               colors=MD_BAND_FG, color_col="Performance Status", ref=100, tip_fmt=".1f")
+    with c2:
+        md_bar(m.sort_values("Below Target Styles", ascending=False), "Merchant", "Below Target Styles",
+               "Merchant-wise Below Target Style Count", fixed="#dc2626", tip_fmt=".0f")
+    c3, c4 = st.columns(2)
+    with c3:
+        md_bar(b.sort_values("Target Achievement %").head(20), "Buyer", "Target Achievement %",
+               "Buyer-wise Target Achievement % (20 lowest)", colors=MD_BAND_FG, color_col="Performance Status", ref=100)
+    with c4:
+        md_bar(u, "Unit", "Target Achievement %", "Unit-wise Target Achievement %", colors=MD_BAND_FG,
+               color_col="Performance Status", ref=100)
+    below = g[g.status == MD_BELOW].nlargest(10, "pot_gap").copy()
+    below["Style Label"] = below["style"] + " / " + below.color + " / " + below.buyer
+    md_bar(below, "Style Label", "pot_gap", "Style-wise Below Target: Top 10 by Potential Gap (USD)", fixed="#dc2626", tip_fmt="$.2f")
+    st.divider()
+    md_top10(m, "Merchant", "Top 10 Merchants Below Target")
+    md_top10(b, "Buyer", "Top 10 Buyers Below Target")
+
+
+def md_admin_section(base, target, ho, role, username):
+    st.markdown("**MD Sir wash price target (USD per DZN)**")
+    if role == "admin":
+        with st.form("md_target_form", border=False):
+            v = st.number_input("Target per DZN ($)", min_value=0.01, value=float(target), step=0.10, format="%.2f", key="md_tgt_in")
+            if st.form_submit_button("💾 Save target") and abs(v - target) > 1e-9:
+                if md_save_target(float(v), username):
+                    st.session_state["md_msg"] = f"Target changed to ${v:.2f} per DZN."
+                    st.rerun()
+        st.dataframe(qdf("SELECT item, old, new, by_user, at FROM md_target_audit ORDER BY id DESC LIMIT 30"), hide_index=True)
+    else:
+        st.info(f"Current target: ${target:.2f} per DZN. Only Admin can change it.")
+
+    st.markdown("**Buyer → Merchant mapping**")
+    st.caption("A style's own merchant (Wash Rate › Data Input, Admin/Head Office) is used first. If it is blank, the buyer's mapping below is used. "
+               "Existing merchant values are never overwritten by this table. Blank = 'Not Mapped' in every report.")
+    bmap = md_buyer_map()
+    own = base.assign(m=base.merchant.astype("object").fillna("").astype(str).str.strip())
+    own = own[own.m != ""].groupby("buyer").m.agg(lambda s: s.mode().iloc[0])
+    lines = base.groupby("buyer").size()
+    rows = []
+    for buyer in sorted(base.buyer.unique()):
+        cur = bmap.get(buyer) or own.get(buyer) or ""
+        src = "Buyer mapping" if buyer in bmap else ("Style record" if buyer in own.index else "Not set")
+        rows.append({"Buyer": buyer, "Merchant": cur, "Source": src, "Style Lines": int(lines.get(buyer, 0))})
+    mt = pd.DataFrame(rows).sort_values(["Source", "Buyer"]).reset_index(drop=True)
+    st.metric("Buyers without a merchant", int((mt.Source == "Not set").sum()))
+    orig = dict(zip(mt.Buyer, mt.Merchant))
+    ver = st.session_state.get("md_map_ver", 0)
+    with st.form("md_map_form", border=False, enter_to_submit=False):
+        new = st.data_editor(mt, key=f"md_map_ed_{ver}", hide_index=True, use_container_width=True,
+                             disabled=[c for c in mt.columns if not (ho and c == "Merchant")],
+                             column_config={"Merchant": st.column_config.TextColumn("Merchant (type the name)")})
+        save = st.form_submit_button("💾 Save merchant mapping", type="primary", disabled=not ho)
+    if save:
+        pairs = []
+        for _, r in new.iterrows():
+            nm = "" if pd.isna(r["Merchant"]) else str(r["Merchant"]).strip()
+            if nm and nm != str(orig.get(r["Buyer"], "")).strip():
+                pairs.append((r["Buyer"], nm))
+        if not pairs:
+            st.info("No change to save.")
+        elif md_save_buyer_merchant(pairs, username):
+            st.session_state["md_msg"] = f"Merchant mapping saved for {len(pairs)} buyer(s)."
+            st.session_state["md_map_ver"] = ver + 1
+            st.rerun()
+    st.caption("To set the merchant of a single style, edit its Merchant cell in Wash Rate Analysis › Data Input (Admin / Head Office).")
+
+
+def md_report_sets(g, target, label, month, allg):
+    style = md_style_frame(g.sort_values("pot_gap", ascending=False, na_position="last"))
+    sheets = {"Executive Summary": md_summary(g, target, label, month),
+              "Unit-wise": md_units(g)[["Unit", "Total Styles", "Target Achieved Styles", "Below Target Styles", "Missing Rate Styles",
+                                        "Target Achievement %", "Avg ERP/DZN ($)", "Avg Gap from Target ($)", "Potential Target Gap ($)", "Performance Status"]],
+              "Merchant-wise": md_group(g, ["merchant"]).rename(columns={"merchant": "Merchant"}),
+              "Buyer-wise": md_buyer_table(g),
+              "Below Target Styles": style[style["Target Status"] == MD_BELOW].reset_index(drop=True),
+              "Missing Rate Styles": style[style["Target Status"] == MD_MISS].reset_index(drop=True)}
+    return sheets
+
+
+def md_reports(g, target, label, month):
+    sheets = md_report_sets(g, target, label, month, g)
+    choice = st.selectbox("Report", ["Executive MD Target Report", "Merchant-wise Report", "Buyer-wise Report",
+                                     "Unit-wise Report", "Below Target Style Details"], key="md_rep")
+    part = {"Executive MD Target Report": ["Executive Summary", "Unit-wise", "Merchant-wise"],
+            "Merchant-wise Report": ["Merchant-wise"], "Buyer-wise Report": ["Buyer-wise"],
+            "Unit-wise Report": ["Unit-wise"], "Below Target Style Details": ["Below Target Styles"]}[choice]
+    for name in part:
+        st.markdown(f"**{name}**")
+        st.dataframe(sheets[name], hide_index=True, use_container_width=True)
+    c1, c2 = st.columns(2)
+    c1.download_button("📗 Download Excel (all MD Target reports)", md_to_excel(sheets), f"md_sir_target_{month}.xlsx",
+                       key="md_xl", use_container_width=True)
+    c2.download_button("📄 Download PDF (selected report)", md_pdf(f"{choice} - {month} - {label}", {n: sheets[n] for n in part}),
+                       f"md_sir_target_{choice.replace(' ', '_').lower()}_{month}.pdf", key="md_pdf", use_container_width=True)
+
+
+def md_target_screen(base, role, ho, unit, username):
+    run_once_per_process("md_target_schema", md_schema)
+    if st.session_state.get("md_msg"):
+        st.success(st.session_state.pop("md_msg"))
+    target = md_target()
+    st.markdown(
+        '<div style="background:linear-gradient(105deg,#0b2a6f,#1d4ed8);color:#fff;border-radius:14px;padding:10px 16px;'
+        'display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px">'
+        '<div><div style="font-size:12px">KC &amp; Windy Washing Ltd.</div>'
+        '<div style="font-size:19px;font-weight:800">🎯 MD Sir Target – Wash Price Analysis</div>'
+        '<div style="font-size:12px">Achieve Target · Improve Margin · Grow Profit</div></div>'
+        '<div style="background:#ffffff1f;border:1px solid #ffffff55;border-radius:12px;padding:6px 14px;text-align:right">'
+        f'<div style="font-size:11px">Target per DZN</div><div style="font-size:20px;font-weight:900">{md_money(target)}</div></div></div>',
+        unsafe_allow_html=True)
+    allg = md_prepare(base, target)
+    months = sorted(allg.month.dropna().unique(), reverse=True)
+    if not months:
+        st.info("No plan month found for this scope.")
+        return
+    c1, c2 = st.columns(2)
+    month = c1.selectbox("Month", months, key="md_month")
+    if ho:
+        pick = c2.selectbox("Unit", ["All Units"] + WR_UNITS, key="md_unit", format_func=lambda u: MD_UNIT_SHORT.get(u, u))
+        label = pick
+    else:
+        pick, label = "All Units", "Your scope"
+        c2.caption(f"Showing styles in your unit scope ({unit or 'your access'}).")
+    sub = st.radio("MD Sir Target section", MD_SUB, horizontal=True, key="md_sub", label_visibility="collapsed")
+    g = allg[allg.month == month]
+    if pick != "All Units":
+        g = g[g.unit == pick]
+    if sub == MD_SUB[0]:
+        md_exec(g, target, label, month)
+    elif sub == MD_SUB[1]:
+        md_unit_section(g, target)
+    elif sub == MD_SUB[2]:
+        md_merchant_section(g, target)
+    elif sub == MD_SUB[3]:
+        md_buyer_section(g, target)
+    elif sub == MD_SUB[4]:
+        md_style_section(allg, target)
+    elif sub == MD_SUB[5]:
+        md_charts(g, target)
+    elif sub == MD_SUB[6]:
+        md_reports(g, target, label, month)
+    else:
+        md_admin_section(base, target, ho, role, username)
+    st.caption("All financial values are in USD ($). Potential Target Gap = (target − ERP/DZN) × Plan Qty ÷ 12 for below-target styles only; "
+               "it is a potential shortfall, not actual financial loss.")
+
+
 
 active_tab = st.session_state.get(NAV_KEY, TAB_NAMES[0])
 if st.session_state.get("user") and st.session_state.get("role") in ("Purchase", "Factory User") and active_tab != NAV_PUR:
