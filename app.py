@@ -50868,6 +50868,74 @@ def gm_page(d, month, pick):
         tab.dataframe(f, hide_index=True, use_container_width=True)
 
 
+BP_NAV = "📊 Buyer-wise Profitability Report"
+BP_CATS = [("Below Actual", "Below Actual Bulk Cost", "#b91c1c", "#fee2e2"), ("Below 10%", "Below 10% Profit Target", "#b45309", "#fef3c7"),
+           ("10% – 20%", "10% – Below 20%", "#15803d", "#dcfce7"), ("20% – 30%", "20% – Below 30%", "#1d4ed8", "#dbeafe"),
+           ("30% & Above", "30% & Above", "#166534", "#bbf7d0")]
+
+def bp_classify(L):
+    """One row per buyer + style: the worst of its colour / wash / unit lines. Returns (buyer table, pending style count)."""
+    x = L.copy()
+    x["buyer"] = x.buyer.fillna("").astype(str).str.split().str.join(" ")
+    x["bkey"] = x.buyer.str.lower()
+    x["skey"] = x["style"].fillna("").astype(str).str.split().str.join(" ").str.lower()
+    e = x.erp.round(6)
+    x["rank"] = float("nan")
+    ok = x.judged
+    x.loc[ok, "rank"] = 1 + x.meet10[ok].astype(int) + x.meet20[ok].astype(int) + x.meet30[ok].astype(int)
+    x.loc[x.erp.gt(0) & x.bulk.notna() & (e < x.bulk.round(6)), "rank"] = 0
+    s = x.groupby(["bkey", "skey"]).agg(buyer=("buyer", "first"), rank=("rank", "min"), bulk=("bulk", "count"), n=("rank", "size")).reset_index()
+    pending = int(s["rank"].isna().sum())
+    s = s.dropna(subset=["rank"])
+    names = [c[0] for c in BP_CATS]
+    if s.empty:
+        return pd.DataFrame(columns=["Buyer Name"] + names), pending
+    t = pd.crosstab(s.bkey, s["rank"].astype(int)).reindex(columns=range(5), fill_value=0)
+    t.columns = names
+    t.insert(0, "Buyer Name", s.groupby("bkey").buyer.first().reindex(t.index))
+    t = t.assign(_n=t[names].sum(axis=1)).sort_values(["Below Actual", "Below 10%", "_n"], ascending=False)
+    return t.drop(columns="_n").reset_index(drop=True), pending
+
+def bp_page(base, role, ho, unit, username):
+    run_once_per_process("md_target_schema", md_schema)
+    st.markdown('<div style="background:linear-gradient(90deg,#0b2a6f,#1d4ed8);color:#fff;border-radius:14px;padding:16px 22px;margin-bottom:12px">'
+                '<div style="font-size:24px;font-weight:800">📊 Buyer-wise Profitability Report</div><div style="opacity:.85">Washing Division | Windy Group</div></div>',
+                unsafe_allow_html=True)
+    c1, c2 = st.columns(2)
+    pick = c1.selectbox("Washing Unit", ["All Units"] + WR_UNITS, key="bp_unit") if ho else c1.selectbox("Washing Unit", [unit], key="bp_unit_own")
+    month = c2.selectbox("Report Month", sorted(base.month.unique(), reverse=True), key="bp_month")
+    L = ac_lines(base, md_target())
+    L = L[(L.month == month) & L.unit.isin(WR_UNITS if pick == "All Units" else [pick])]
+    t, pending = bp_classify(L)
+    names = [c[0] for c in BP_CATS]
+    tot = {n: int(t[n].sum()) for n in names}
+    cards = "".join(
+        f'<div style="flex:1;min-width:150px;background:{bg};border-bottom:4px solid {fg};border-radius:12px;padding:14px;text-align:center">'
+        f'<div style="font-size:13px;font-weight:700;color:#0b2a6f">{html_lib.escape(label)}</div>'
+        f'<div style="font-size:36px;font-weight:800;color:{fg}">{tot[n]:,}</div><div style="font-size:12px;color:#334155">Styles</div></div>'
+        for n, label, fg, bg in BP_CATS)
+    st.markdown(f'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">{cards}</div>', unsafe_allow_html=True)
+    if pending:
+        st.caption(f"{pending:,} ta style-er R&D ba ERP rate ekhono nei, tai kono category-te dhora hoyni.")
+    if len(L) and L.bulk.isna().any():
+        st.caption(f"{int(L.bulk.isna().sum()):,} ta line-e Actual Bulk Cost nei; oigulo shudhu R&D Target onujayi vag kora hoyeche.")
+    if t.empty:
+        st.info("Ei filter-e classify korar moto style nei.")
+        return
+    td = 'style="padding:9px 12px;border:1px solid #dbe4f3;text-align:{};font-size:15px"'
+    def row(vals, css=""):
+        return f'<tr style="{css}">' + "".join(f'<td {td.format("left" if i == 0 else "center")}>{html_lib.escape(str(v))}</td>' for i, v in enumerate(vals)) + "</tr>"
+    head = "background:#0b2a6f;color:#fff;font-weight:800"
+    body = "".join(row(r, "background:#fff;color:#0f172a") for r in t.values.tolist())
+    st.markdown(f'<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse">{row(["Buyer Name"] + names, head)}{body}'
+                f'{row(["Total"] + [tot[n] for n in names], head)}</table></div>', unsafe_allow_html=True)
+    out = pd.concat([t, pd.DataFrame([{"Buyer Name": "Total", **tot}])], ignore_index=True)
+    title = f"Buyer-wise Profitability Report - {pick} - {month}"
+    c1, c2 = st.columns(2)
+    c1.download_button("📄 PDF", wr_report_pdf(title, out), title + ".pdf", key="bp_pdf")
+    c2.download_button("📊 Excel", wr_to_excel({"Buyer Profitability": out}), title + ".xlsx", key="bp_xl")
+
+
 def wr_screen(role, unit, ho, username):
     d = qdf("SELECT * FROM wr_plan")
     if role == "rnd":          # R&D works on styles its unit developed (not yet set: washing unit)
@@ -50890,12 +50958,15 @@ def wr_screen(role, unit, ho, username):
     st.markdown("<style>.st-key-wr_nav div[role=radiogroup]{gap:5px}.st-key-wr_nav label{border:1px solid #cfdcf3;border-radius:8px;padding:3px 10px;margin:0;background:#fff;color:#0b2a6f}"
                 ".st-key-wr_nav label p{font-size:12px;font-weight:700;color:inherit}.st-key-wr_nav label>div:first-child{display:none}"
                 ".st-key-wr_nav label:has(input:checked){background:#0b2a6f;color:#fff;border-color:#0b2a6f}</style>", unsafe_allow_html=True)
-    nav = st.radio("Section", [n for i, n in enumerate(WR_NAV) if i != 8 or role == "admin"] + ["🚨 GM Critical Report"], horizontal=True, key="wr_nav", label_visibility="collapsed")
+    nav = st.radio("Section", [n for i, n in enumerate(WR_NAV) if i != 8 or role == "admin"] + ["🚨 GM Critical Report", BP_NAV], horizontal=True, key="wr_nav", label_visibility="collapsed")
     if nav == WR_NAV[1]:
         if ho:
             with st.expander("📥 Monthly Wash Plan import"): wr_plan_input(ho)
     if nav == WR_NAV[2]:                      # Buyer-wise Report (BI dashboard)
         bw_page(base, role, ho, unit, username)
+        return
+    if nav == BP_NAV:
+        bp_page(base, role, ho, unit, username)
         return
     if nav == WR_NAV[7]:
         md_target_screen(base, role, ho, unit, username)
