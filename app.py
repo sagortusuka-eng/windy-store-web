@@ -50122,7 +50122,8 @@ OV_CSS_V13 = """<style>
 .ov-tb th{background:#e0e7ff;color:#3730a3}
 .ov-tr th{background:#ffe4e6;color:#9f1239}
 .ov-tc th{background:#cffafe;color:#155e75}
-.ov-tbl tr.tot td{background:#fef3c7 !important;color:#78350f;font-weight:900;border-top:2px solid #d97706}
+.ov-tbl tr.tot td{background:#0b2a6f !important;color:#ffffff !important;font-weight:900;border-top:none}
+.ov-bh-band{background:linear-gradient(90deg,#047857,#10b981)!important;box-shadow:0 4px 12px #04785726}
 .bc{display:inline-block;min-width:92px;border-radius:12px;padding:6px 8px;font-size:18px;font-weight:900;text-align:center;line-height:1.15}
 .bc small{display:block;font-size:11px;font-weight:700;opacity:.9}
 .ov-ach{display:grid;grid-template-columns:170px 1fr 80px 250px;gap:14px;align-items:center;padding:9px 0;border-bottom:1px solid #eef2f7}
@@ -50228,7 +50229,7 @@ def ov_unit_table(u, d, s):
     bth = "".join(f'<th class="{"r" if i else ""}"' + (f' style="color:#fff;background:{c}"' if c else "") + f">{h}</th>" for i, (h, c) in enumerate(bh))
     wrap = 'style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0;margin-bottom:12px"'
     return (f'<div {wrap}><table class="ov-tbl ov-tm"><thead><tr>{mth}</tr></thead><tbody>{"".join(mrows)}</tbody></table></div>'
-            f'<div class="ov-bh">Margin band · number of styles (share of judged styles)</div>'
+            f'<div class="ov-bh ov-bh-band">Margin band · number of styles (share of judged styles)</div>'
             f'<div {wrap}><table class="ov-tbl"><thead><tr>{bth}</tr></thead><tbody>{"".join(brows)}</tbody></table></div>'
             '<div style="font-size:12px;color:#64748b">Below Actual Cost = ERP under R&amp;D. Below 10% = ERP under R&amp;D × 1.10. '
             '10%+ / 20%+ / 30%+ = ERP at or above R&amp;D × 1.10 / 1.20 / 1.30 (cumulative).</div>')
@@ -50405,7 +50406,7 @@ def ov_merchant_html(s, d):
     bth = "".join(f'<th class="{"r" if i else ""}"' + (f' style="color:#fff;background:{c}"' if c else "") + f">{h}</th>" for i, (h, c) in enumerate(bh))
     wrap = 'style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0;margin-bottom:12px"'
     return (f'<div {wrap}><table class="ov-tbl ov-tv"><thead><tr>{mth}</tr></thead><tbody>{"".join(mrows)}</tbody></table></div>'
-            f'<div class="ov-bh">Margin band · number of styles (share of judged styles)</div>'
+            f'<div class="ov-bh ov-bh-band">Margin band · number of styles (share of judged styles)</div>'
             f'<div {wrap}><table class="ov-tbl"><thead><tr>{bth}</tr></thead><tbody>{"".join(brows)}</tbody></table></div>')
 
 
