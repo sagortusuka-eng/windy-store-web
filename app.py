@@ -3201,6 +3201,11 @@ def factory_gate():
                     st.rerun()
 
 
+def wr_overview_on():
+    """True while the Wash Rate Analysis Overview is on screen. The unit banner is hidden there only."""
+    return st.session_state.get(NAV_KEY) == NAV_WASH_RATE and st.session_state.get("wr_nav", "🏠 Overview") == "🏠 Overview"
+
+
 def render_header():
     """Compact top bar: factory switcher and sign-in/account control side by side."""
     lock_mode = unit_lock_active()
@@ -3237,7 +3242,7 @@ def render_header():
                 f'<span>👤 {html_lib.escape(user_txt)}</span></div>',
                 unsafe_allow_html=True,
             )
-    if not unit_gate_required():
+    if not unit_gate_required() and not wr_overview_on():
         factory_banner(selected_factory)
     return selected_factory
 
@@ -49973,90 +49978,502 @@ def wr_loss_html(d, cnt, judged):
             f'{banner}')
 
 
+OV_CSS = """<style>
+.ov-sec{font-size:16px;font-weight:900;color:#0b2a6f;margin:22px 0 10px;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.ov-sec small{font-size:12px;font-weight:600;color:#64748b}
+.ov-card{background:#fff;border:1px solid #e2e8f0;border-radius:16px;box-shadow:0 6px 18px #0b2a6f12;padding:14px 16px}
+.ov-kpi{background:#fff;border-radius:16px;padding:12px 12px 12px;border:1px solid #e2e8f0;box-shadow:0 6px 18px #0b2a6f12;position:relative;overflow:hidden;min-height:168px}
+.ov-kpi:before{content:"";position:absolute;left:0;top:0;right:0;height:4px;background:var(--c)}
+.ov-ic{width:36px;height:36px;border-radius:11px;display:flex;align-items:center;justify-content:center;font-size:18px;background:var(--bg)}
+.ov-lbl{font-size:11.5px;font-weight:800;color:#334155;margin-top:8px;line-height:1.25;min-height:30px}
+.ov-val{font-size:25px;font-weight:900;color:var(--c);line-height:1.1}
+.ov-sub{font-size:11px;color:#64748b;margin-top:3px}
+.ov-pill{display:inline-block;border-radius:20px;padding:2px 9px;font-size:11px;font-weight:800}
+.ov-bar{height:7px;border-radius:7px;background:#eef2f7;overflow:hidden;margin-top:9px}
+.ov-bar>div{height:7px;border-radius:7px;background:var(--c)}
+.ov-tbl{width:100%;border-collapse:separate;border-spacing:0;font-size:12.5px}
+.ov-tbl th{background:#0b2a6f;color:#fff;font-weight:800;padding:9px 10px;text-align:left;white-space:nowrap}
+.ov-tbl td{padding:8px 10px;border-bottom:1px solid #eef2f7;white-space:nowrap;color:#0f172a}
+.ov-tbl tr:nth-child(even) td{background:#f8fbff}
+.ov-tbl .r{text-align:right}
+.ov-unit{border:1px solid #e2e8f0;border-radius:16px;padding:14px 16px;background:linear-gradient(180deg,#ffffff,#f8fbff);box-shadow:0 6px 18px #0b2a6f12;border-top:4px solid var(--c);height:100%}
+.ov-m{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px;margin-top:10px}
+.ov-m div{font-size:11px;color:#64748b}
+.ov-m b{display:block;font-size:14px;color:#0f172a;font-weight:800}
+.ov-hero{background:linear-gradient(105deg,#071d52,#1565c0 70%,#2b86e8);color:#fff;border-radius:18px;padding:16px 20px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:14px;box-shadow:0 10px 24px #0b2a6f33}
+.ov-hstat{background:#ffffff1f;border:1px solid #ffffff33;border-radius:12px;padding:8px 12px;min-width:120px}
+.ov-hstat b{display:block;font-size:20px;font-weight:900;line-height:1.15}
+.ov-hstat span{font-size:11px;opacity:.9}
+</style>"""
+
+
+def ov_kpi(ic, label, value, sub, color, pct=None, bg=None):
+    bar = f'<div class="ov-bar"><div style="width:{max(min(pct, 100), 0):.1f}%"></div></div>' if pct is not None else ""
+    return (f'<div class="ov-kpi" style="--c:{color}"><div class="ov-ic" style="--bg:{color}1f">{ic}</div>'
+            f'<div class="ov-lbl">{label}</div><div class="ov-val">{value}</div><div class="ov-sub">{sub}</div>{bar}</div>')
+
+
+def ov_sec(title, sub=""):
+    return f'<div class="ov-sec">{title}' + (f'<small>{sub}</small>' if sub else "") + '</div>'
+
+
+def ov_html_table(head, rows, right=()):
+    th = "".join(f'<th class="{"r" if i in right else ""}">{h}</th>' for i, h in enumerate(head))
+    body = "".join("<tr>" + "".join(f'<td class="{"r" if i in right else ""}">{c}</td>' for i, c in enumerate(r)) + "</tr>" for r in rows)
+    return (f'<div style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0"><table class="ov-tbl">'
+            f'<thead><tr>{th}</tr></thead><tbody>{body}</tbody></table></div>')
+
+
+def ov_margin_counts(s, unit):
+    j = s[(s.unit == unit) & s.status.isin(WR_CATS[2:])]
+    c = j.status.value_counts()
+    g = lambda k: int(c.get(WR_CATS[k], 0))
+    return {"n": len(j), "below": g(2), "b10": g(3), "m10": g(4), "m20": g(5), "m30": g(6)}
+
+
+def ov_unit_card(r, mc, color):
+    esc = lambda v: html_lib.escape(str(v))
+    name = esc(MD_UNIT_SHORT.get(r["Unit"], r["Unit"]))
+    if not r["Total Styles"]:
+        return f'<div class="ov-unit" style="--c:#94a3b8"><b style="font-size:17px;color:#0b2a6f">{name}</b><div style="color:#64748b;margin-top:10px">No style this month.</div></div>'
+    jn = mc["n"]
+    bands = [("Below cost", mc["below"], "#dc2626"), ("Below 10%", mc["b10"], "#ea580c"), ("10% margin", mc["m10"], "#1d6fd8"),
+             ("20% margin", mc["m20"], "#0d9488"), ("30% margin", mc["m30"], "#15803d")]
+    bars = "".join(
+        f'<div style="display:grid;grid-template-columns:86px 1fr 30px;gap:8px;align-items:center;font-size:11.5px;margin:5px 0">'
+        f'<span style="color:#475569">{lbl}</span><div class="ov-bar" style="margin:0;--c:{c}"><div style="width:{(v / jn * 100 if jn else 0):.1f}%"></div></div>'
+        f'<b style="text-align:right;color:{c}">{v}</b></div>' for lbl, v, c in bands)
+    loss = r["Potential Loss ($)"]
+    lc = "#dc2626" if loss else "#15803d"
+    return (f'<div class="ov-unit" style="--c:{color}">'
+            f'<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">'
+            f'<b style="font-size:17px;color:#0b2a6f">{name}</b>{wr_pill(r["Avg Profit on Cost %"])}</div>'
+            f'<div class="ov-m"><div>Plan Qty<b>{r["Plan Qty"]:,.0f}</b></div><div>Styles<b>{int(r["Total Styles"])}</b></div>'
+            f'<div>R&amp;D / DZN<b>{wr_usd(r["R&D/DZN ($)"])}</b></div><div>ERP / DZN<b>{wr_usd(r["ERP/DZN ($)"])}</b></div></div>'
+            f'<div style="margin-top:12px;font-size:11px;font-weight:800;color:#0b2a6f">Margin band · share of {jn} judged styles</div>{bars}'
+            f'<div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;border-radius:10px;padding:7px 10px;background:{lc}12">'
+            f'<span style="font-size:12px;font-weight:700;color:#334155">Potential loss</span><b style="color:{lc}">{wr_usd(loss)}</b></div></div>')
+
+
+def ov_chem_trend(every):
+    import altair as alt
+    t = wr_group(every, ["month"]).sort_values("Month")
+    if not len(t):
+        st.caption("No monthly history yet.")
+        return
+    df = t.melt(id_vars=["Month"], value_vars=["Est. Chemical ($)", "Actual Chemical ($)"], var_name="Series", value_name="USD")
+    ch = alt.Chart(df).mark_line(point=True, strokeWidth=2.5).encode(
+        x=alt.X("Month:N", sort=None, title=None), y=alt.Y("USD:Q", title=None, axis=alt.Axis(format="$,.0f")),
+        color=alt.Color("Series:N", scale=alt.Scale(domain=["Est. Chemical ($)", "Actual Chemical ($)"], range=["#1d6fd8", "#15803d"]),
+                        legend=alt.Legend(orient="top", title=None)),
+        tooltip=["Month:N", "Series:N", alt.Tooltip("USD:Q", format="$,.2f")])
+    st.altair_chart(ch.properties(height=210), use_container_width=True)
+
+
+# ===== Overview v13: premium executive layout (Premium Dashboard Version 2). Same data, rules and buttons. =====
+OV_CSS_V13 = """<style>
+.ov-hdr{background:linear-gradient(100deg,#04123a 0%,#0b2a6f 50%,#1d4ed8 100%);color:#fff;border-radius:20px;padding:18px 24px;display:grid;grid-template-columns:1.05fr 1.5fr 1.25fr;gap:16px;align-items:center;box-shadow:0 12px 28px #0b2a6f44}
+.ov-brand{display:flex;align-items:center;gap:12px}
+.ov-logo{width:54px;height:54px;border-radius:15px;background:#ffffff1f;border:1px solid #ffffff55;display:flex;align-items:center;justify-content:center;font-size:28px;font-weight:900;flex:none}
+.ov-brand b{display:block;font-size:18px;line-height:1.2;font-weight:800}
+.ov-brand small{font-size:11.5px;opacity:.85;letter-spacing:.06em}
+.ov-title{text-align:center}
+.ov-title h1{margin:0;font-size:31px;font-weight:900;line-height:1.15}
+.ov-title p{margin:5px 0 0;font-size:14.5px;opacity:.92;letter-spacing:.3px}
+.ov-meta{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap}
+.ov-chip{background:#ffffff1f;border:1px solid #ffffff3d;border-radius:13px;padding:8px 13px;min-width:120px}
+.ov-chip span{display:block;font-size:11.5px;opacity:.85}
+.ov-chip b{display:block;font-size:15.5px;font-weight:800;line-height:1.25}
+.ov-sec{font-size:19px;font-weight:900;color:#0b2a6f;margin:24px 0 12px}
+.ov-sec small{font-size:13px;font-weight:600;color:#64748b}
+.ov-panel{background:#fff;border:1px solid #dbe4f0;border-radius:18px;box-shadow:0 8px 22px #0b2a6f14;overflow:hidden;margin-bottom:12px}
+.ov-ph{background:linear-gradient(90deg,#0b2a6f,#1d4ed8);color:#fff;padding:11px 16px;font-size:16px;font-weight:900;display:flex;justify-content:space-between;align-items:center;gap:10px}
+.ov-ph i{font-style:normal;font-size:12px;font-weight:700;background:#ffffff26;border-radius:20px;padding:3px 10px;white-space:nowrap}
+.ov-pb{padding:14px 16px}
+.ov-kpi{min-height:150px}
+.ov-kgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:8px}
+.ov-kgrid .ov-lbl{min-height:0}
+.ov-val{font-size:32px}
+.ov-lbl{font-size:13.5px}
+.ov-sub{font-size:12.5px;font-weight:600}
+.ov-tbl{font-size:13.5px}
+.ov-tbl th{font-size:12.5px}
+.ov-tbl td small{display:block;color:#64748b;font-size:11px;font-weight:600}
+.ov-tbl tr.tot td{background:#dbeafe !important;font-weight:900;color:#0b2a6f;border-top:2px solid #0b2a6f}
+.ov-mini{display:flex;align-items:center;gap:12px;background:#fff;border:1px solid #e2e8f0;border-left:5px solid var(--c);border-radius:14px;padding:10px 14px;margin-bottom:10px;box-shadow:0 4px 12px #0b2a6f0d}
+.ov-mini .ov-ic{width:42px;height:42px;font-size:20px;flex:none}
+.ov-mini .t{flex:1;min-width:0}
+.ov-mini .t b{display:block;font-size:13.5px;color:#334155}
+.ov-mini .t span{font-size:12px;color:#64748b}
+.ov-mini .v{font-size:23px;font-weight:900;color:var(--c);white-space:nowrap}
+.ov-chair{background:linear-gradient(100deg,#ecfdf5,#eff6ff 60%);border:1px solid #bfdbfe;border-radius:18px;padding:14px 18px;display:grid;grid-template-columns:1.35fr repeat(5,1fr);gap:12px;align-items:center;box-shadow:0 8px 20px #0b2a6f12}
+.ov-chair .cell{border-radius:12px;background:#fff;padding:9px 12px;border:1px solid #e2e8f0}
+.ov-chair .cell span{display:block;font-size:12px;color:#64748b;font-weight:700}
+.ov-chair .cell b{display:block;font-size:22px;font-weight:900;color:#0b2a6f;line-height:1.2}
+.ov-ach{display:grid;grid-template-columns:170px 1fr 80px 250px;gap:14px;align-items:center;padding:9px 0;border-bottom:1px solid #eef2f7}
+.ov-ach:last-child{border-bottom:none}
+.ov-nm{font-size:15px;font-weight:800;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ov-trk{background:#eef2f7;border-radius:12px;height:24px;overflow:hidden}
+.ov-trk>div{height:24px;border-radius:12px;background:var(--c)}
+.ov-pc{font-size:22px;font-weight:900;color:var(--c);text-align:right}
+.ov-chips{display:flex;gap:6px;flex-wrap:wrap}
+.ov-chips span{font-size:12px;font-weight:700;background:#f1f5f9;border-radius:8px;padding:3px 8px;color:#334155}
+.ov-ins li{margin:0 0 9px;font-size:14px;line-height:1.45;color:#0f172a}
+.ov-empty{background:#f0fdf4;border:1px dashed #86efac;border-radius:14px;padding:22px 16px;text-align:center;color:#166534;font-weight:700;font-size:14px;line-height:1.5}
+@media (max-width:1000px){.ov-hdr{grid-template-columns:1fr}.ov-title{text-align:left}.ov-meta{justify-content:flex-start}.ov-chair{grid-template-columns:1fr 1fr}.ov-ach{grid-template-columns:1fr;gap:6px}.ov-pc{text-align:left}}
+</style>"""
+
+OV_LEGEND_V13 = ('<div class="ov-chips" style="margin-bottom:10px">'
+                 '<span style="background:#dcfce7;color:#166534">Strong: 80% and above</span>'
+                 '<span style="background:#dbeafe;color:#1e40af">Good: 60% to 79%</span>'
+                 '<span style="background:#fef3c7;color:#92400e">Needs improvement: 40% to 59%</span>'
+                 '<span style="background:#fee2e2;color:#991b1b">Poor: below 40%</span></div>')
+
+
+def ov_panel(title, body, badge=""):
+    b = f"<i>{badge}</i>" if badge else ""
+    return f'<div class="ov-panel"><div class="ov-ph"><span>{title}</span>{b}</div><div class="ov-pb">{body}</div></div>'
+
+
+def ov_mini(ic, label, value, sub, color):
+    return (f'<div class="ov-mini" style="--c:{color}"><div class="ov-ic" style="--bg:{color}1f">{ic}</div>'
+            f'<div class="t"><b>{label}</b><span>{sub}</span></div><div class="v">{value}</div></div>')
+
+
+def ov_header(month, label, username):
+    esc = lambda v: html_lib.escape(str(v))
+    role = st.session_state.get("role", "")
+    st.markdown(
+        '<div class="ov-hdr"><div class="ov-brand"><div class="ov-logo">W</div>'
+        '<div><b>KC &amp; Windy Washing Ltd.</b><small>WINDY GROUP · WASHING DIVISION</small></div></div>'
+        '<div class="ov-title"><h1>Wash Rate Analysis – Executive Dashboard</h1>'
+        '<p>Performance &nbsp;•&nbsp; Profitability &nbsp;•&nbsp; Management Insights</p></div>'
+        '<div class="ov-meta">'
+        f'<div class="ov-chip"><span>Reporting month</span><b>{pd.Period(month, "M").strftime("%B %Y")}</b></div>'
+        f'<div class="ov-chip"><span>Logged in</span><b>{esc(username)}</b></div>'
+        f'<div class="ov-chip"><span>Role</span><b>{esc(role)}</b></div>'
+        f'<div class="ov-chip"><span>Scope</span><b>{esc(label)}</b></div>'
+        '</div></div>', unsafe_allow_html=True)
+
+
+def ov_counts(x):
+    """Judged styles (R&D and ERP entered) with band counts. 10%+ / 20%+ / 30% are cumulative (at or above the benchmark)."""
+    j = x[x.status.isin(WR_CATS[2:])]
+    c = j.status.value_counts()
+    g = lambda k: int(c.get(WR_CATS[k], 0))
+    return {"n": len(j), "below": g(2), "b10": g(3), "c10": g(4) + g(5) + g(6), "c20": g(5) + g(6), "c30": g(6)}
+
+
+def ov_total(d, s):
+    m = d[(d.rnd > 0) & (d.erp > 0)]
+    w = m.qty.sum()
+    return {"Total Styles": len(s), "Plan Qty": float(d.qty.sum()),
+            "R&D/DZN ($)": (m.rnd * m.qty).sum() / w if w else None,
+            "ERP/DZN ($)": (m.erp * m.qty).sum() / w if w else None,
+            "Avg Profit on Cost %": ((m.erp * m.qty).sum() / (m.rnd * m.qty).sum() - 1) * 100 if w else None,
+            "Potential Loss ($)": float(d.total_loss.sum())}
+
+
+def ov_tr(name, row, c, cls=""):
+    n = c["n"]
+    sh = lambda v: f"{v:,}<small>{(v / n * 100 if n else 0):.0f}%</small>"
+    cells = [f"<b>{name}</b>", f'{int(row["Total Styles"]):,}', f'{row["Plan Qty"]:,.0f}', wr_usd(row["R&D/DZN ($)"]),
+             wr_usd(row["ERP/DZN ($)"]), sh(c["below"]), wr_pill(row["Avg Profit on Cost %"]), wr_usd(row["Potential Loss ($)"]),
+             sh(c["b10"]), sh(c["c10"]), sh(c["c20"]), sh(c["c30"])]
+    return f'<tr class="{cls}">' + "".join(f'<td class="{"r" if i else ""}">{v}</td>' for i, v in enumerate(cells)) + "</tr>"
+
+
+def ov_unit_table(u, d, s):
+    esc = lambda v: html_lib.escape(str(v))
+    rows = []
+    for _, r in u.iterrows():
+        name = esc(MD_UNIT_SHORT.get(r["Unit"], r["Unit"]))
+        if not r["Total Styles"]:
+            rows.append(f'<tr><td><b>{name}</b></td><td colspan="11" style="color:#64748b">No style in this month</td></tr>')
+            continue
+        rows.append(ov_tr(name, r, ov_counts(s[s.unit == r["Unit"]])))
+    rows.append(ov_tr("Consolidated Total", ov_total(d, s), ov_counts(s), "tot"))
+    head = ["Unit", "Total Styles", "Plan Qty", "R&amp;D/DZN ($)", "ERP/DZN ($)", "Below Cost", "Avg Margin", "Potential Loss ($)",
+            "Below 10%", "10%+", "20%+", "30%+"]
+    th = "".join(f'<th class="{"r" if i else ""}">{h}</th>' for i, h in enumerate(head))
+    return ('<div style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0"><table class="ov-tbl">'
+            f'<thead><tr>{th}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+
+
+def ov_chem_table(u, d):
+    esc = lambda v: html_lib.escape(str(v))
+    rows = "".join(f'<tr><td><b>{esc(MD_UNIT_SHORT.get(r["Unit"], r["Unit"]))}</b></td>'
+                   f'<td class="r">{wr_usd(r["Est. Chemical ($)"])}</td><td class="r">{wr_usd(r["Actual Chemical ($)"])}</td></tr>'
+                   for _, r in u.iterrows() if r["Total Styles"])
+    rows += (f'<tr class="tot"><td><b>Consolidated Total</b></td><td class="r">{wr_usd(d.chem_est.sum())}</td>'
+             f'<td class="r">{wr_usd(d.chem_act.sum())}</td></tr>')
+    return ('<div style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0"><table class="ov-tbl">'
+            '<thead><tr><th>Unit</th><th class="r">Estimated</th><th class="r">Actual</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table></div>')
+
+
+def ov_buyer_table(b):
+    esc = lambda v: html_lib.escape(str(v))
+    rows = ""
+    for _, r in b.iterrows():
+        loss = r["Potential Loss ($)"]
+        lc = "#dc2626" if loss else "#15803d"
+        rows += (f'<tr><td><b>{esc(r["Buyer"])}</b></td><td class="r">{int(r["Total Styles"])}</td>'
+                 f'<td class="r">{r["Plan Qty"]:,.0f}</td><td class="r">{wr_usd(r["ERP/DZN ($)"])}</td>'
+                 f'<td class="r">{wr_pill(r["Avg Profit on Cost %"])}</td>'
+                 f'<td class="r" style="color:{lc};font-weight:800">{wr_usd(loss)}</td></tr>')
+    return ('<div style="max-height:400px;overflow:auto;border-radius:12px;border:1px solid #e2e8f0"><table class="ov-tbl"><thead><tr>'
+            '<th>Buyer</th><th class="r">Total Styles</th><th class="r">Plan Qty</th><th class="r">Avg ERP Rate/DZN ($)</th>'
+            f'<th class="r">Avg Margin</th><th class="r">Potential Loss ($)</th></tr></thead><tbody>{rows}</tbody></table></div>')
+
+
+def ov_top5(s):
+    x = s[s.total_loss > 0].nlargest(5, "total_loss")
+    if not len(x):
+        return ('<div class="ov-empty">✅ No loss-making style in this scope for the selected month.<br>'
+                '<span style="font-weight:600;font-size:12.5px">A style is listed here only when its ERP rate is below the R&amp;D cost. '
+                'Check Data Input if some rates are still missing.</span></div>')
+    esc = lambda v: html_lib.escape(str(v))
+    rows = "".join(
+        f'<tr><td><span class="ov-pill" style="background:#fee2e2;color:#b91c1c">{i}</span></td>'
+        f'<td><b>{esc(r["style"])}</b></td><td>{esc(r.buyer)}</td><td>{esc(r.color)}</td>'
+        f'<td class="r" style="color:#dc2626;font-weight:800">{wr_usd(r.loss_per_dzn)}</td>'
+        f'<td class="r" style="color:#dc2626;font-weight:900">{wr_usd(r.total_loss)}</td></tr>'
+        for i, (_, r) in enumerate(x.iterrows(), 1))
+    return ('<div style="overflow-x:auto"><table class="ov-tbl"><thead><tr><th>Rank</th><th>Style</th><th>Buyer</th><th>Color</th>'
+            '<th class="r">Loss/DZN</th><th class="r">Total Loss</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table></div>')
+
+
+def ov_ach_rows(s):
+    """Buyers with judged styles: 10%+ share (ERP >= R&D x 1.10), sorted best to lowest. Same calculation as before."""
+    j = s[s.status.isin(WR_CATS[2:])]
+    rows = []
+    for buyer, g in j.groupby("buyer"):
+        n = len(g)
+        c10 = int(g.status.isin(WR_CATS[4:]).sum())
+        rows.append((str(buyer), n, c10, int(g.status.isin(WR_CATS[5:]).sum()), int((g.status == WR_CATS[6]).sum()), c10 / n * 100))
+    return sorted(rows, key=lambda r: (-r[5], -r[1]))
+
+
+def ov_achievement(s):
+    esc = lambda v: html_lib.escape(str(v))
+    rows = ov_ach_rows(s)
+    if not rows:
+        return '<div class="ov-empty">No style with both R&amp;D and ERP entered yet.</div>'
+    out = ""
+    for buyer, n, c10, c20, c30, p in rows:
+        col = next((c for _, fl, c in RP_BANDS if p >= fl), "#b91c1c")
+        out += (f'<div class="ov-ach" style="--c:{col}"><div class="ov-nm" title="{esc(buyer)}">{esc(buyer)}</div>'
+                f'<div class="ov-trk"><div style="width:{p:.1f}%"></div></div>'
+                f'<div class="ov-pc">{p:.0f}%</div>'
+                f'<div class="ov-chips"><span>10%+ {c10}</span><span>20%+ {c20}</span><span>30%+ {c30}</span>'
+                f'<span>of {n} styles</span></div></div>')
+    return out
+
+
+def ov_chairman(A, target):
+    def cell(lbl, val):
+        return f'<div class="cell"><span>{lbl}</span><b>{val}</b></div>'
+    pct = "Pending" if pd.isna(A["t_pct"]) else f'{A["t_pct"]:.1f}%'
+    return ('<div class="ov-chair"><div><span style="font-size:12px;font-weight:800;color:#047857;letter-spacing:.05em">CHAIRMAN SIR TARGET</span>'
+            f'<b style="display:block;font-size:28px;font-weight:900;color:#0b2a6f">{wr_usd(target)} <span style="font-size:15px;color:#475569">/ DZN</span></b></div>'
+            + cell("Eligible Styles", f'{A["t_elig"]:,}') + cell("Target Achieved", f'{A["t_ach"]:,}')
+            + cell("Target Achievement", pct) + cell("Below Target", f'{A["t_below"]:,}')
+            + cell("Potential Target Gap", wr_usd(A["t_gap"])) + "</div>")
+
+
+def ov_fin_grid(A, total_loss):
+    pct = "Pending" if pd.isna(A["chem_pct"]) else f'{A["chem_pct"]:.1f}%'
+    items = [("👥", "Total Plan Quantity", f'{A["plan"]:,.0f}', "all styles in scope", "#1d4ed8"),
+             ("💰", "Projected Revenue", wr_usd(A["rev"]), "ERP rate × plan qty ÷ 12", "#0d9488"),
+             ("📉", "Total Potential Loss", wr_usd(total_loss), "R&amp;D − ERP shortfall", "#dc2626"),
+             ("🧪", "Projected Chemical Cost", wr_usd(A["chem"]), "chemical rate × plan qty ÷ 12", "#7c3aed"),
+             ("📊", "Chemical Cost % of Revenue", pct, "styles with both rates", "#d97706")]
+    return ('<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">'
+            + "".join(ov_mini(*it) for it in items) + "</div>")
+
+
+def ov_insights(s, u, b, A, cnt, judged, total_loss, target):
+    esc = lambda v: html_lib.escape(str(v))
+    L = []
+    uu = u[u["Total Styles"].fillna(0) > 0].sort_values("Potential Loss ($)", ascending=False)
+    if total_loss > 0 and len(uu) and uu.iloc[0]["Potential Loss ($)"] > 0:
+        r = uu.iloc[0]
+        L.append(f'Highest loss-making unit: <b>{esc(MD_UNIT_SHORT.get(r["Unit"], r["Unit"]))}</b>, '
+                 f'{wr_usd(r["Potential Loss ($)"])} potential loss ({r["Potential Loss ($)"] / total_loss * 100:.0f}% of total).')
+    if total_loss > 0 and len(b) and b.iloc[0]["Potential Loss ($)"] > 0:
+        r = b.iloc[0]
+        L.append(f'Highest loss-contributing buyer: <b>{esc(r["Buyer"])}</b>, {wr_usd(r["Potential Loss ($)"])} '
+                 f'({r["Potential Loss ($)"] / total_loss * 100:.0f}% of total).')
+    rows = ov_ach_rows(s)
+    if rows:
+        buyer, n, c10, _, _, p = rows[-1]
+        L.append(f'Lowest buyer achievement: <b>{esc(buyer)}</b>, {p:.0f}% at 10%+ ({c10} of {n} judged styles).')
+    if judged:
+        L.append(f'Styles below actual cost: <b>{cnt[2]}</b> of {judged} judged styles.')
+    if not pd.isna(A["chem_pct"]):
+        L.append(f'Chemical cost is <b>{A["chem_pct"]:.1f}%</b> of projected revenue.')
+    if not pd.isna(A["t_pct"]):
+        L.append(f'Chairman Sir target ({wr_usd(target)}/DZN): <b>{A["t_pct"]:.1f}%</b> of eligible styles achieved; '
+                 f'potential gap {wr_usd(A["t_gap"])}.')
+    if not L:
+        L.append("No judged style yet. Enter R&amp;D and ERP rates to see management insights.")
+    return '<ul class="ov-ins" style="margin:0;padding-left:18px">' + "".join(f"<li>{x}</li>" for x in L) + "</ul>"
+
+
+def ov_chem_trend2(every):
+    """Monthly chemical cost: estimated (solid blue) and actual (dashed green) so the two lines are easy to tell apart."""
+    import altair as alt
+    t = wr_group(every, ["month"]).sort_values("Month")
+    if not len(t):
+        st.caption("No monthly history yet.")
+        return
+    df = t.melt(id_vars=["Month"], value_vars=["Est. Chemical ($)", "Actual Chemical ($)"], var_name="Series", value_name="USD")
+    df["Series"] = df.Series.map({"Est. Chemical ($)": "Estimated", "Actual Chemical ($)": "Actual"})
+    dom = ["Estimated", "Actual"]
+    ch = alt.Chart(df).mark_line(point=True, strokeWidth=3).encode(
+        x=alt.X("Month:N", sort=None, title=None),
+        y=alt.Y("USD:Q", title=None, axis=alt.Axis(format="$,.0f")),
+        color=alt.Color("Series:N", scale=alt.Scale(domain=dom, range=["#1d4ed8", "#15803d"]),
+                        legend=alt.Legend(orient="top", title=None)),
+        strokeDash=alt.StrokeDash("Series:N", scale=alt.Scale(domain=dom, range=[[1, 0], [6, 4]]), legend=None),
+        tooltip=["Month:N", "Series:N", alt.Tooltip("USD:Q", format="$,.2f")])
+    st.altair_chart(ch.properties(height=240), use_container_width=True)
+
+
 def wr_dashboard(d, every, month, label, username, md_map=None):
     esc = lambda v: html_lib.escape(str(v))
-    st.markdown(f'<div style="background:linear-gradient(105deg,#071d52,#1565c0 70%,#2b86e8);color:#fff;border-radius:14px;padding:10px 16px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">'
-                f'<div><div style="font-size:12px">KC &amp; Windy Washing Ltd.</div><div style="font-size:19px;font-weight:800">📈 Wash Rate Analysis – Executive Overview</div>'
-                f'<div>{pd.Period(month, "M").strftime("%B-%Y")} | {esc(label)}</div></div><div style="text-align:right"><b>{esc(username)}</b><br>{esc(st.session_state.get("role", ""))}</div></div>', unsafe_allow_html=True)
+    st.markdown(OV_CSS + OV_CSS_V13, unsafe_allow_html=True)
+    ov_header(month, label, username)
+    if d.empty:
+        st.info("No style in this scope and month. Change the Unit or Development Unit filter above.")
+        return
     s = d.assign(o=d.status.map(WR_CATS.index)).sort_values("o").drop_duplicates(["unit", "style", "color"])
     n = len(s); cnt = [int((s.status == c).sum()) for c in WR_CATS]
-    names = ["Without R&amp;D Validation", "ERP Rate Missing", "Below Actual Cost", "Below 10% Cost", "10% Profit Margin", "20% Profit Margin", "30% Profit Margin"]
-    colors = ["#ea580c", "#64748b", "#dc2626", "#7c3aed", "#15803d", "#1d6fd8", "#166534"]
-    cards = [("👕", "Total Style (Color Wise)", f"{n}", "#1565c0")] + [(ic, names[i], f"{cnt[i]} <span style='font-size:12px'>({cnt[i]/n:{'.1%' if 0 < cnt[i]/n < 0.01 else '.0%'}})</span>", colors[i])
-             for i, ic in zip([2, 0, 3, 4, 5, 6], ["🔻", "⚠️", "🪙", "📊", "🏆", "⭐"])]
-    st.markdown('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:7px;margin:7px 0">' + "".join(
-        f'<div style="background:linear-gradient(160deg,#fff,{c}22);border:1px solid {c}66;border-radius:10px;padding:7px 9px;color:{c}">'
-        f'<div style="font-size:11px;font-weight:800;min-height:30px;line-height:1.3">{ic} {t}</div><div style="font-size:21px;font-weight:900;line-height:1.2">{v}</div></div>'
-        for ic, t, v, c in cards) + '</div>', unsafe_allow_html=True)
-    if cnt[1]: st.warning(f"{cnt[1]} ta style-e ERP rate nei.")
+    judged = sum(cnt[2:])
+    # Order matches WR_CATS: Without R&D, ERP missing (shown as Others / Pending), Below Actual Cost, Below 10%, 10%, 20%, 30%
+    names = ["Without R&amp;D Validation", "Others / Pending (ERP missing)", "Below Actual Cost", "Below 10% Cost",
+             "10% Profit Margin", "20% Profit Margin", "30% Profit Margin"]
+    colors = ["#ea580c", "#64748b", "#dc2626", "#7c3aed", "#0d9488", "#15803d", "#d97706"]
     u = wr_unit_table(d, label)
     u = u.fillna({c: 0 for c in ["Total Styles", "Plan Qty", "Below Actual Cost", "Potential Loss ($)", "Est. Chemical ($)", "Actual Chemical ($)"]})
-    left, right = st.columns([5, 2])
-    with left:
-        wr_panel("🏭 Unit-wise Performance", wr_html(["Unit", "Total Styles", "Plan Qty", "R&amp;D/DZN", "ERP/DZN", "Below Cost", "Avg Margin", "Potential Loss", "Below 10%", "10%+ Achieved", "20%+ Achieved", "30%+ Achieved"],
-            [[f'<b style="white-space:nowrap">{esc(MD_UNIT_SHORT.get(r["Unit"], r["Unit"]))}</b>', int(r["Total Styles"]), f"{r['Plan Qty']:,.0f}", wr_usd(r["R&D/DZN ($)"]), wr_usd(r["ERP/DZN ($)"]),
-              int(r["Below Actual Cost"]), wr_pill(r["Avg Profit on Cost %"]),
-              f'<b style="color:{"#dc2626" if r["Potential Loss ($)"] else "#15803d"}">{wr_usd(r["Potential Loss ($)"])}</b>', *wr_margin_cells(d, r["Unit"])] for _, r in u.iterrows()]))
-        st.caption("Count (share of styles with R&D and ERP entered). Below 10% = ERP under R&D × 1.10. "
-                   "10%+ / 20%+ / 30%+ = ERP at or above R&D × 1.10 / 1.20 / 1.30.")
-        st.button("View Details → Unit Report", key="wr_v_unit", on_click=wr_go, args=(4,))
-    with right:
-        w = d[d.chem.notna()].qty.sum()
-        boxes = [("Estimated (Plan Qty)", wr_usd(d.chem_est.sum()), "#1d6fd8"), ("Actual (Actual Qty)", wr_usd(d.chem_act.sum()), "#15803d"),
-                 ("Average / DZN", wr_usd(d.chem_est.sum()/w*12) if w else "Pending", "#7c3aed"), ("Estimate vs Last Month", wr_chem_change(d, every, month), "#0891b2")]
-        wr_panel("🧪 Chemical Cost – This Month", '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">' + "".join(
-            f'<div style="background:{c}14;border-radius:8px;padding:3px 6px"><div style="font-size:10px;font-weight:700;white-space:nowrap">{t}</div><div style="font-size:13px;font-weight:900;color:{c};white-space:nowrap">{v}</div></div>'
-            for t, v, c in boxes) + '</div>' + wr_html(["Unit", "Estimated", "Actual"], [[esc(r["Unit"]), wr_usd(r["Est. Chemical ($)"]), wr_usd(r["Actual Chemical ($)"])] for _, r in u.iterrows()]))
-        st.button("View Details → Chemical Cost", key="wr_v_chem", on_click=wr_go, args=(5,))
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        wr_panel("Style Distribution", wr_dist_panel(names, cnt, colors, n))
-    with c2:
-        wr_panel("📈 Profit Margin Achievement", wr_margin_html(u, s))
-    with c3:
-        judged = sum(cnt[2:])
-        wr_panel("🛡️ Loss Analysis", wr_loss_html(s, cnt, judged))
-    top = d[d.total_loss > 0].nlargest(10, "total_loss")
-    wr_panel(f"⚠️ Top 10 Loss-Making Styles | Total Potential Loss: {wr_usd(d.total_loss.sum())}",
-             wr_html(["#", "Style", "Buyer", "Color", "Wash Type", "R&amp;D/DZN", "ERP/DZN", "Margin", "Loss/DZN", "Total Loss"],
-             [[i, esc(r["style"]), esc(r.buyer), esc(r.color), esc(r.wash_type), wr_usd(r.rnd), wr_usd(r.erp), wr_pill(r.profit_on_cost_pct),
-               wr_usd(r.loss_per_dzn), f'<b style="color:#dc2626">{wr_usd(r.total_loss)}</b>'] for i, (_, r) in enumerate(top.iterrows(), 1)])
-             if len(top) else "Kono loss-making style nei (ba cost/rate ekhono dewa hoyni).")
-    st.button("View All → Style-wise Report", key="wr_v_style", on_click=wr_go, args=(3,))
+    total_loss = float(d.total_loss.sum())
+    target = md_target()
+    A = rp_agg(rp_decorate(s, target))
     b = wr_group(d, ["buyer"]).sort_values("Potential Loss ($)", ascending=False)
-    wr_head("👥 Buyer-wise Performance")
-    wr_panel("🏆 Buyer Achievement  ·  % of styles at/above 10% margin (ERP ≥ R&amp;D × 1.10)", wr_buyer_rank_html(d))
-    st.caption("Sorted best to lowest. 10%+ = ERP at or above R&D × 1.10; 20%+ and 30%+ are the stricter benchmarks. Share is of styles with R&D and ERP entered.")
-    find = st.text_input("Buyer search", key="wr_obs").strip().lower()
-    cols = ["Buyer", "Total Styles", "Plan Qty", "R&D/DZN ($)", "ERP/DZN ($)", "Avg Profit on Cost %", "Below Actual Cost", "Below 10%",
-            "10% Margin", "20% Margin", "30% Margin", "Potential Loss ($)", "Est. Chemical ($)", "Actual Bulk Cost ($)"]
-    wr_table(b[b.Buyer.str.lower().str.contains(find, regex=False)][cols])
-    c1, c2 = st.columns([3, 1])
-    who = c1.selectbox("Buyer", list(b.Buyer), key="wr_obuyer")
-    c2.button("View Details →", key="wr_v_buyer", type="primary", on_click=wr_go, args=(2, who))
+
+    # ---- headline KPIs ----
+    st.markdown(ov_sec("Headline status", "share = % of all styles in scope"), unsafe_allow_html=True)
+    k = [("👕", "Total Styles (Color Wise)", f"{n:,}", "100% · all style–colour records", "#1d4ed8", 100.0)]
+    for ic, idx, lbl in [("🔻", 2, "Below Actual Cost"), ("⚠️", 0, "Without R&amp;D Validation"), ("🪙", 3, "Below 10% Cost"),
+                         ("📊", 4, "10% Profit Margin"), ("🏆", 5, "20% Profit Margin"), ("⭐", 6, "30% Profit Margin")]:
+        p = cnt[idx] / n * 100 if n else 0.0
+        k.append((ic, lbl, f"{cnt[idx]:,}", f"{p:.1f}% of total styles", colors[idx], p))
+    st.markdown('<div class="ov-kgrid">' + "".join(ov_kpi(ic, lbl, val, sub, c, p) for ic, lbl, val, sub, c, p in k) + '</div>',
+                unsafe_allow_html=True)
+    if cnt[1]:
+        st.warning(f"{cnt[1]} style(s) have no ERP rate yet.")
+
+    # ---- 1 + 2: unit table beside chemical cost ----
+    st.markdown(ov_sec("Unit & chemical cost", "USD · this month"), unsafe_allow_html=True)
+    L, R = st.columns([3, 2])
+    with L:
+        st.markdown(ov_panel("1. Unit-wise Performance", ov_unit_table(u, d, s), badge="Counts show % of judged styles"),
+                    unsafe_allow_html=True)
+        st.button("View Details → Unit Report", key="wr_v_unit", on_click=wr_go, args=(4,), use_container_width=True)
+        with st.container(border=True):
+            st.markdown('<div class="ov-sec" style="margin:0 0 4px">Monthly chemical cost trend <small>Estimated vs Actual · USD</small></div>',
+                        unsafe_allow_html=True)
+            ov_chem_trend2(every)
+    with R:
+        w = d[d.chem.notna()].qty.sum()
+        avg = wr_usd(d.chem_est.sum() / w * 12) if w else "Pending"
+        minis = (ov_mini("🧪", "Estimated chemical cost", wr_usd(d.chem_est.sum()),
+                         f"Plan qty · {wr_chem_change(d, every, month)} vs last month", "#1d4ed8")
+                 + ov_mini("🧫", "Actual chemical cost", wr_usd(d.chem_act.sum()), "Actual bulk qty", "#15803d")
+                 + ov_mini("⚖️", "Average cost / DZN", avg, "Estimated, per dozen", "#7c3aed"))
+        st.markdown(ov_panel("2. Chemical Cost – This Month", minis + ov_chem_table(u, d)), unsafe_allow_html=True)
+        st.button("View Details → Chemical Cost", key="wr_v_chem", on_click=wr_go, args=(5,), use_container_width=True)
+
+    # ---- 3: style distribution and margin / loss panels ----
+    st.markdown(ov_sec("Style & margin analysis", "how the styles sit against R&amp;D cost"), unsafe_allow_html=True)
+    c1, c2, c3 = st.columns(3)
+    c1.markdown(ov_panel("3. Style Distribution", wr_dist_panel(names, cnt, colors, n), badge=f"{n} styles"), unsafe_allow_html=True)
+    c2.markdown(ov_panel("📈 Profit Margin Achievement", wr_margin_html(u, s)), unsafe_allow_html=True)
+    c3.markdown(ov_panel("🛡️ Loss Analysis", wr_loss_html(s, cnt, judged)), unsafe_allow_html=True)
+
+    # ---- 4 + 5: buyer performance beside top 5 loss-making styles ----
+    st.markdown(ov_sec("Buyers & loss-making styles"), unsafe_allow_html=True)
+    g1, g2 = st.columns([3, 2])
+    with g1:
+        st.markdown(ov_panel("4. Buyer Performance", ov_buyer_table(b), badge=f"{len(b)} buyers"), unsafe_allow_html=True)
+        st.button("View All Buyers →", key="wr_v_allbuyer", on_click=wr_go, args=(2,), use_container_width=True)
+        c4, c5 = st.columns([3, 1])
+        who = c4.selectbox("Open a buyer's detailed dashboard", list(b.Buyer), key="wr_obuyer")
+        c5.button("View Buyer Details →", key="wr_v_buyer", type="primary", on_click=wr_go, args=(2, who), use_container_width=True)
+        with st.expander("Buyer detail table (search)", expanded=False):
+            find = st.text_input("Search buyer", key="wr_obs").strip().lower()
+            cols = ["Buyer", "Total Styles", "Plan Qty", "R&D/DZN ($)", "ERP/DZN ($)", "Avg Profit on Cost %", "Below Actual Cost", "Below 10%",
+                    "10% Margin", "20% Margin", "30% Margin", "Potential Loss ($)", "Est. Chemical ($)", "Actual Bulk Cost ($)"]
+            wr_table(b[b.Buyer.str.lower().str.contains(find, regex=False)][cols])
+    with g2:
+        st.markdown(ov_panel("5. Top 5 Loss-Making Styles", ov_top5(s)), unsafe_allow_html=True)
+        st.button("View All Styles →", key="wr_v_style", on_click=wr_go, args=(3,), use_container_width=True)
+
+    # ---- 6: buyer achievement (full width) ----
+    st.markdown(ov_sec("Buyer achievement"), unsafe_allow_html=True)
+    bench = ('<div style="font-size:13.5px;color:#0b2a6f;margin-bottom:8px"><b>10%+ Achievement = ERP Rate ≥ R&amp;D Cost × 1.10</b>'
+             ' <span style="color:#64748b">· share of judged styles at or above the 10% benchmark, sorted best to lowest</span></div>')
+    st.markdown(ov_panel("6. Buyer Achievement", OV_LEGEND_V13 + bench + ov_achievement(s), badge="Target: 10%+"),
+                unsafe_allow_html=True)
+
+    # ---- Chairman Sir target bar ----
+    st.markdown(ov_chairman(A, target), unsafe_allow_html=True)
+    if A["excluded"]:
+        st.caption(f"{A['excluded']} style(s) are excluded from the target by wash-type eligibility (for example GMTS WASH and TWILL WASH). "
+                   "Only Admin can change this in the Executive Report.")
+
+    # ---- 7: key financial summary + management insights ----
+    st.markdown(ov_sec("Financial summary"), unsafe_allow_html=True)
+    f1, f2 = st.columns([3, 2])
+    with f1:
+        st.markdown(ov_panel("7. Key Financial Summary", ov_fin_grid(A, total_loss)), unsafe_allow_html=True)
+    with f2:
+        st.markdown(ov_panel("💡 Management Insights", ov_insights(s, u, b, A, cnt, judged, total_loss, target)),
+                    unsafe_allow_html=True)
+
+    # ---- 6. monthly view ----
+    st.markdown(ov_sec("Monthly view", "this month against last month"), unsafe_allow_html=True)
     prev = every[every.month == str(pd.Period(month, "M") - 1)]
     def facts(x):
         if x.empty: return ["-"] * 7
         r = x[x.erp > 0]; j = x[(x.rnd > 0) & (x.erp > 0)].drop_duplicates(["unit", "style", "color"])
         return [f"{x.qty.sum():,.0f}", f"{x.act_qty.sum():,.0f}", wr_usd((r.erp*r.qty).sum()/r.qty.sum()) if r.qty.sum() else "Pending",
                 wr_usd(x.total_loss.sum()), wr_usd(x.chem_est.sum()), wr_usd(x.chem_act.sum()), f"{(j.erp < j.rnd).mean():.0%}" if len(j) else "Pending"]
-    c1, c2 = st.columns(2)
-    with c1:
-        wr_panel("📋 Monthly Executive Summary", wr_html(["Particulars", "This Month", "Last Month"], list(zip(
-            ["Total Plan Quantity", "Actual Wash Quantity", "Avg Wash Rate/DZN", "Total Potential Loss", "Estimated Chemical Cost", "Actual Chemical Cost", "Loss Making Styles"],
-            facts(d), facts(prev)))))
-    with c2:
+    labels = ["Total Plan Quantity", "Actual Wash Quantity", "Avg Wash Rate / DZN", "Total Potential Loss", "Estimated Chemical Cost", "Actual Chemical Cost", "Loss-making Styles"]
+    m1, m2 = st.columns([3, 2])
+    with m1:
+        rows = [[lbl, a, p] for lbl, a, p in zip(labels, facts(d), facts(prev))]
+        wr_panel("📋 Monthly executive summary", ov_html_table(["Particulars", "This Month", "Last Month"], rows, right=(1, 2)))
+    with m2:
         big = b[b["Potential Loss ($)"] > 0].head(8)
-        wr_panel("Buyer-wise Potential Loss", "".join(f'<div style="display:flex;gap:8px;align-items:center;margin:6px 0"><div style="width:90px">{esc(x)}</div>'
-            f'<div style="flex:1"><div style="height:16px;border-radius:5px;background:#dc2626;width:{v/big["Potential Loss ($)"].max()*100:.1f}%"></div></div><b>{wr_usd(v)}</b></div>'
-            for x, v in zip(big.Buyer, big["Potential Loss ($)"])) or "Kono potential loss nei.")
-        st.caption("Monthly Chemical Cost Trend (USD)")
-        st.line_chart(wr_group(every, ["month"]).set_index("Month")[["Est. Chemical ($)", "Actual Chemical ($)"]], height=190)
+        mx = big["Potential Loss ($)"].max() if len(big) else 0
+        bars = "".join(f'<div style="display:grid;grid-template-columns:110px 1fr 90px;gap:8px;align-items:center;margin:7px 0;font-size:12.5px">'
+            f'<div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:700">{esc(x)}</div>'
+            f'<div class="ov-bar" style="margin:0;--c:#dc2626"><div style="width:{(v / mx * 100 if mx else 0):.1f}%"></div></div>'
+            f'<b style="text-align:right;color:#dc2626">{wr_usd(v)}</b></div>'
+            for x, v in zip(big.Buyer, big["Potential Loss ($)"]))
+        wr_panel("💸 Buyer-wise potential loss", bars or "No potential loss in this scope.")
+
+    # ---- 7. actions ----
+    st.markdown(ov_sec("Reports & export"), unsafe_allow_html=True)
     total = wr_summary(d, label)
-    c1, c2, c3 = st.columns(3)
-    c1.button("📊 View Report", key="wr_v_rep", on_click=wr_go, args=(6,), use_container_width=True)
-    c2.download_button("📄 Download PDF", wr_pdf(month, total, wr_group(d, ["unit"]), d), f"wash_overview_{month}.pdf", key="wr_o_pdf", use_container_width=True)
-    c3.download_button("📗 Download Excel", wr_to_excel({"Unit-wise": u, "Buyer-wise": b, "Style-wise": d[WR_COLS]}), f"wash_overview_{month}.xlsx", key="wr_o_xl", use_container_width=True)
+    a1, a2, a3 = st.columns(3)
+    a1.button("📊 Open Full Report", key="wr_v_rep", on_click=wr_go, args=(6,), use_container_width=True)
+    a2.download_button("📄 Download PDF", wr_pdf(month, total, wr_group(d, ["unit"]), d), f"wash_overview_{month}.pdf", key="wr_o_pdf", use_container_width=True)
+    a3.download_button("📗 Download Excel", wr_to_excel({"Unit-wise": u, "Buyer-wise": b, "Style-wise": d[WR_COLS]}), f"wash_overview_{month}.xlsx", key="wr_o_xl", use_container_width=True)
+
 
 WR_EDIT = {"admin": ["merchant", "dev_unit", "rnd", "erp", "chem", "act_qty", "act_cost", "remarks"], "rnd": ["rnd", "remarks"],
            "erp": ["erp"], "store": ["chem", "act_qty", "act_cost", "remarks"], "head_office": ["merchant", "dev_unit"]}
@@ -52201,6 +52618,11 @@ def rp_frame(base, month, unit, buyer, merch, target):
         d = d[d.buyer == buyer]
     if merch != "All Merchants":
         d = d[d.merchant == merch]
+    return rp_decorate(d, target), raw, dups
+
+
+def rp_decorate(d, target):
+    """Target, chemical, revenue and loss flags. One set of rules for the Executive Report and the Overview."""
     d = d.copy()
     emap = rp_elig_map()
     d["eligible"] = d.wash_type.map(lambda w: emap.get(str(w).strip().upper(), True)).astype(bool)
@@ -52220,7 +52642,7 @@ def rp_frame(base, month, unit, buyer, merch, target):
     d["t_below"] = d.t_elig & (d.erp < target)
     d["t_gap"] = ((target - d.erp).clip(lower=0) * d.qty / 12).where(d.t_below, 0.0)
     d["excluded"] = ~d.eligible
-    return d.reset_index(drop=True), raw, dups
+    return d.reset_index(drop=True)
 
 
 def rp_wavg(df, col):
