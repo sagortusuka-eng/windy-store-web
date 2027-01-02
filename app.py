@@ -49600,9 +49600,9 @@ RENDERERS = [tab_dashboard, tab_transactions, tab_inventory, tab_stock_report, t
              tab_unit_compare, tab_exec_summary, tab_mgmt_pack, tab_consumption_trend, tab_issued_stock_check,
              tab_item_journey, tab_edit_center, tab_asset, tab_settings]
 # ===================== WASH RATE ANALYSIS (USD only) =====================
-WR_UNITS = ["KC Washing Plant", "Windy Washing LTD", "Windy Wet & Dry Process Ltd.", "Windy Laundry Ltd.", "VOGRA Washing Plant", "Shilmon Washing Plant"]
-# Old short names kept only so existing wr_access / wr_plan rows can be matched during import and migration
-WR_UNIT_OLD = {"KC Washing": "KC Washing Plant", "Vogra Washing": "VOGRA Washing Plant"}
+WR_UNITS = list(FACTORIES)   # only the app's active factories
+# Old short names, still accepted from Excel
+WR_UNIT_OLD = {"KC Washing": FACTORIES[0], "Windy Washing": FACTORIES[1]}
 WR_KEY = ["month", "unit", "sewing_unit", "buyer", "style", "color", "wash_type"]
 WR_CATS = ["Without R&D Cost", "ERP Rate Missing", "Below Actual Cost", "Below 10%",
         "10% Margin", "20% Margin", "30% Margin"]   # also the worst-first order
@@ -50440,40 +50440,37 @@ def ov_merchant_html(s, d):
 
 
 def ov_wash_type_html(s):
-    """Unit x wash type: styles, plan qty, 10%+ achievement (same rule as Buyer Achievement) and where each group is in the entry stages."""
+    """One block per wash type, then each unit's plan and 10%+ achievement inside it."""
     esc = lambda v: html_lib.escape(str(v))
     if not len(s):
         return '<div class="ov-empty">No style in this scope.</div>'
-    rows = []
-    for (unit, wt), g in s.groupby(["unit", "wash_type"]):
-        n = len(g)
-        plan = float(g.qty.sum())
+
+    def pill(g):
         j = g[g.status.isin(WR_CATS[2:])]
-        ach = float(j.status.isin(WR_CATS[4:]).sum() / len(j) * 100) if len(j) else None
-        k = int((g.rnd.gt(0) & g.erp.gt(0) & g.chem.notna() & g.act_cost.gt(0)).sum())
-        miss_rnd = int((~g.rnd.gt(0)).sum()); miss_erp = int((~g.erp.gt(0)).sum())
-        miss_chem = int(g.chem.isna().sum()); miss_act = int(g.act_cost.isna().sum())
-        if k == n: stage, sc = "✅ Complete", "#15803d"
-        elif miss_rnd: stage, sc = f"1 · R&D pending ({miss_rnd})", "#dc2626"
-        elif miss_erp: stage, sc = f"2 · ERP pending ({miss_erp})", "#ea580c"
-        elif miss_chem: stage, sc = f"3 · Chemical pending ({miss_chem})", "#b45309"
-        else: stage, sc = f"4 · Actual bulk pending ({miss_act})", "#1d4ed8"
-        col = next((c for _, fl, c in RP_BANDS if ach is not None and ach >= fl), "#b91c1c") if ach is not None else "#64748b"
-        rows.append((unit, str(wt), n, plan, len(j), "Pending" if ach is None else f"{ach:.0f}%", col, stage, sc, k / n * 100))
-    rows.sort(key=lambda r: (WR_UNITS.index(r[0]) if r[0] in WR_UNITS else 9, -r[3]))
-    body = "".join(
-        f'<tr><td><b>{esc(MD_UNIT_SHORT.get(u, u))}</b></td><td>{esc(wt)}</td><td class="r">{n:,}</td><td class="r">{plan:,.0f}</td>'
-        f'<td class="r">{jn:,}</td><td class="r"><span class="ov-pill" style="background:{col}1f;color:{col};font-size:14px">{ach}</span></td>'
-        f'<td style="min-width:220px"><span style="font-weight:800;color:{sc}">{esc(stage)}</span>'
-        f'<div class="ov-bar" style="margin:4px 0 2px;--c:{sc}"><div style="width:{prog:.0f}%"></div></div>'
-        f'<span style="font-size:11.5px;color:#64748b">{prog:.0f}% of styles fully entered</span></td></tr>'
-        for u, wt, n, plan, jn, ach, col, stage, sc, prog in rows)
-    return ('<div style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0"><table class="ov-tbl ov-tw"><thead><tr>'
-            '<th>Unit</th><th>Wash Type</th><th class="r">Styles</th><th class="r">Plan Qty</th><th class="r">Judged</th>'
-            '<th class="r">10%+ Achievement</th><th>Stage</th></tr></thead>'
-            f'<tbody>{body}</tbody></table></div>'
-            '<div style="font-size:12px;color:#64748b;margin-top:8px">Stage = first step still missing: 1 R&amp;D, 2 ERP, 3 Chemical, 4 Actual bulk cost. '
-            '10%+ Achievement = share of judged styles with ERP at or above R&amp;D × 1.10.</div>')
+        if not len(j):
+            return '<span class="ov-pill" style="background:#64748b1f;color:#64748b">Pending</span>'
+        a = j.status.isin(WR_CATS[4:]).sum() / len(j) * 100
+        col = next((c for _, fl, c in RP_BANDS if a >= fl), "#b91c1c")
+        return f'<span class="ov-pill" style="background:{col}1f;color:{col};font-size:14px">{a:.0f}%</span>'
+
+    s = s.assign(wt=s.wash_type.fillna("").astype(str).str.split().str.join(" ").str.upper().replace("", "NOT SET"))
+    blocks = []
+    for wt, g in sorted(s.groupby("wt"), key=lambda x: -x[1].qty.sum()):
+        body = ""
+        for u in sorted(g.unit.unique(), key=lambda u: WR_UNITS.index(u) if u in WR_UNITS else 9):
+            x = g[g.unit == u]
+            done = int((x.rnd.gt(0) & x.erp.gt(0) & x.chem.notna() & x.act_cost.gt(0)).sum())
+            body += (f'<tr><td><b>{esc(MD_UNIT_SHORT.get(u, u))}</b></td><td class="r">{len(x):,}</td>'
+                     f'<td class="r">{x.qty.sum():,.0f}</td><td class="r">{pill(x)}</td>'
+                     f'<td class="r">{done:,} / {len(x):,}</td></tr>')
+        blocks.append(
+            '<div style="border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;margin-bottom:14px">'
+            '<div style="background:#0b2a6f;color:#fff;padding:10px 14px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">'
+            f'<b style="font-size:16px">{esc(wt)}</b><span>{len(g):,} styles · {g.qty.sum():,.0f} pcs · Achievement {pill(g)}</span></div>'
+            '<div style="overflow-x:auto"><table class="ov-tbl ov-tw" style="width:100%"><thead><tr><th>Unit</th><th class="r">Styles</th>'
+            '<th class="r">Plan Qty</th><th class="r">10%+ Achievement</th><th class="r">Fully Entered</th></tr></thead>'
+            f'<tbody>{body}</tbody></table></div></div>')
+    return "".join(blocks)
 
 
 def ov_chem_trend2(every):
@@ -50901,9 +50898,10 @@ def wr_plan_input(ho):
         st.markdown("**Excel theke monthly plan**")
         f = st.file_uploader("Wash plan (.xlsx)", type="xlsx", key="wr_file")
         if f:
-            sheets = pd.ExcelFile(f).sheet_names
+            xls = pd.ExcelFile(f)
+            sheets = [n for n in xls.sheet_names if xls.book[n].sheet_state == "visible"] or xls.sheet_names   # hidden sheets are not offered
             sh = st.selectbox("Sheet", sheets, index=0, key="wr_sheet")
-            fb = st.text_input("Month (YYYY-MM) - sheet-e Month column na thakle eta bosbe", key="wr_fbm").strip()
+            fb = st.text_input("Month (YYYY-MM) - sheet-e Month column na thakle eta bosbe", value=date.today().strftime("%Y-%m"), key="wr_fbm").strip()
             try:
                 good, bad = wr_read_plan(f, sh, fb or None)
             except ValueError as e:
