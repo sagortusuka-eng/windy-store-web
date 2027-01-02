@@ -50599,6 +50599,28 @@ def wr_master(d, role, username):
     if buyers: g = g[g.buyer.isin(buyers)]
     for c in need: g = g[g[c].isna()]
     if g.empty: st.info("Kono row nei."); return
+    edit = WR_EDIT.get(role, [])
+    bulk_fields = {n: c for n, c in {"R&D cost/DZN ($)": "rnd", "ERP rate/DZN ($)": "erp", "Chemical cost/DZN ($)": "chem"}.items() if c in edit}
+    if bulk_fields and len(g):
+        with st.expander("⚡ Bulk apply: ekta style-er selected colour-e ekshathe value dan", expanded=False):
+            st.caption("Buyer/Unit filter upore theke set korun. Ekta style bachhun, colour select korun, value likhun, tarpor Apply din. Prottek row-er audit log thakbe.")
+            b1, b2 = st.columns(2)
+            bst = b1.selectbox("Style", sorted(g["style"].unique()), key="wr_bstyle")
+            sub = g[g["style"] == bst]
+            all_colors = sorted(sub.color.unique())
+            bcol = b2.multiselect("Colour (selected)", all_colors, default=all_colors, key=f"wr_bcol_{bst}")
+            b3, b4 = st.columns(2)
+            bfield = b3.selectbox("Field", list(bulk_fields), key="wr_bfield")
+            bval = b4.number_input("Value (USD)", min_value=0.0, step=0.01, format="%.3f", key="wr_bval")
+            target = sub[sub.color.isin(bcol)]
+            st.caption(f"{len(target)} row(s) will be updated: {', '.join(target.color.unique()) or '-'}")
+            if st.button(f"Apply to {len(target)} row(s)", key="wr_bapply", type="primary", disabled=not len(target)):
+                col = bulk_fields[bfield]
+                changes = [(int(x), col, str(r[col]), float(bval), username) for _, r in target.iterrows() for x in r["ids"]]
+                wr_save_edits(changes)
+                st.session_state["wr_msg"] = f"{len(target)} row(s) updated: {bfield} = {bval:g}"
+                st.session_state["wr_ver"] = st.session_state.get("wr_ver", 0) + 1
+                st.rerun()
     pages = (len(g) - 1) // 50 + 1
     page = st.selectbox(f"Page (50 rows, total {len(g)})", range(1, pages + 1), key="wr_page")
     view = g.iloc[(page-1)*50: page*50].reset_index(drop=True)
