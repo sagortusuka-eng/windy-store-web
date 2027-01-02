@@ -50786,6 +50786,88 @@ def wr_style_analysis(d, key):
         st.bar_chart(pd.DataFrame({"USD/DZN": [r.rnd, r.erp, r.target_10, r.target_20, r.target_30]},
                      index=["1 R&D", "2 ERP", "3 Target 10%", "4 Target 20%", "5 Target 30%"]))
 
+GM_BANDS = [(WR_CATS[2], "Below Actual Cost", "#b91c1c"), (WR_CATS[3], "Below 10% Margin", "#c2410c")]
+
+def gm_data(d):
+    """Only the two critical bands, biggest money gap first. Gap = extra USD needed to reach R&D cost + 10%."""
+    x = d[d.status.isin([b[0] for b in GM_BANDS])].copy()
+    x["gap"] = (x.rnd * 1.1 - x.erp).clip(lower=0) / 12 * x.qty
+    return x.sort_values("gap", ascending=False)
+
+def gm_tables(x):
+    cols = {"unit": "Unit", "buyer": "Buyer", "style": "Style", "color": "Color", "wash_type": "Wash Type", "qty": "Plan Qty",
+            "rnd": "R&D/DZN ($)", "erp": "ERP/DZN ($)", "total_loss": "Loss ($)", "gap": "Gap to 10% ($)", "remarks": "Remarks"}
+    def summary(key, name):
+        g = x.groupby(key).agg(a=("qty", "size"), b=("qty", "sum"), c=("total_loss", "sum"), e=("gap", "sum")).reset_index()
+        g.columns = [name, "Lines", "Plan Qty", "Loss ($)", "Gap to 10% ($)"]
+        return g.sort_values("Gap to 10% ($)", ascending=False).round(2)
+    out = {"Unit Summary": summary("unit", "Unit"), "Buyer Summary": summary("buyer", "Buyer")}
+    for cat, name, _ in GM_BANDS:
+        f = x[x.status == cat][list(cols)].rename(columns=cols).round(3).fillna("")
+        f["GM Action Plan"] = ""
+        out[name] = f
+    return out
+
+def gm_pdf(title, x, tables):
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, Spacer
+    ss, b = getSampleStyleSheet(), io.BytesIO()
+    cell = ss["BodyText"].clone("gm", fontSize=7, leading=8.5)
+    head = cell.clone("gmh", textColor=colors.white, fontName="Helvetica-Bold")
+    flow = [Paragraph(escape(title), ss["Title"]),
+            Paragraph(f"Critical lines: {len(x):,} | Plan Qty: {x.qty.sum():,.0f} | Loss: ${x.total_loss.sum():,.2f} | Gap to 10%: ${x.gap.sum():,.2f}", ss["Heading3"])]
+    colour = {name: c for _, name, c in GM_BANDS}
+    for name, f in tables.items():
+        flow += [Spacer(1, 8), Paragraph(escape(name), ss["Heading2"])]
+        if f.empty:
+            flow.append(Paragraph("No style in this band.", cell)); continue
+        rows = [[Paragraph(escape(str(c)), head) for c in f.columns]]
+        rows += [[Paragraph(escape(f"{v:,.2f}" if isinstance(v, float) else str(v)), cell) for v in r] for r in f.values.tolist()]
+        flow.append(Table(rows, repeatRows=1, style=[("GRID", (0, 0), (-1, -1), .3, colors.HexColor("#cbd5e1")),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(colour.get(name, "#0b2a6f"))),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f1f5f9")]), ("VALIGN", (0, 0), (-1, -1), "TOP")]))
+    SimpleDocTemplate(b, pagesize=landscape(A4), leftMargin=24, rightMargin=24).build(flow)
+    return b.getvalue()
+
+def gm_excel(tables):
+    from openpyxl.styles import Font, PatternFill, Alignment
+    b = io.BytesIO()
+    colour = {name: c for _, name, c in GM_BANDS}
+    with pd.ExcelWriter(b, engine="openpyxl") as w:
+        for name, f in tables.items():
+            f.to_excel(w, sheet_name=name.replace("%", " pct"), index=False)
+            ws = w.sheets[name.replace("%", " pct")]
+            for c in ws[1]:
+                c.font = Font(bold=True, color="FFFFFF")
+                c.fill = PatternFill("solid", fgColor=colour.get(name, "#0b2a6f")[1:])
+                c.alignment = Alignment(wrap_text=True, vertical="center")
+                ws.column_dimensions[c.column_letter].width = 18
+            ws.freeze_panes = "A2"
+    return b.getvalue()
+
+def gm_page(d, month, pick):
+    x = gm_data(d)
+    st.markdown('<div style="background:linear-gradient(90deg,#7f1d1d,#c2410c);color:#fff;border-radius:12px;padding:14px 18px;margin-bottom:10px">'
+                f'<div style="font-size:20px;font-weight:800">GM Critical Cost Report</div><div>Below Actual Cost &amp; Below 10% · {html_lib.escape(str(pick))} · {month}</div></div>', unsafe_allow_html=True)
+    pending = int((~(d.rnd.gt(0) & d.erp.gt(0))).sum())
+    if pending:
+        st.warning(f"{pending:,} ta line-e R&D ba ERP rate nei, tai ei report-e oigulo dhora hoyni.")
+    wr_cards([(name, int((x.status == cat).sum()), c) for cat, name, c in GM_BANDS] +
+             [("Total Loss", f"${x.total_loss.sum():,.2f}", "#b91c1c"), ("Gap to 10% Margin", f"${x.gap.sum():,.2f}", "#0b2a6f")])
+    if x.empty:
+        st.info("Ei month-e kono Below Actual Cost ba Below 10% style pawa jayni."); return
+    tables = gm_tables(x)
+    title = f"GM Critical Cost Report - {pick} - {month}"
+    c1, c2 = st.columns(2)
+    c1.download_button("📄 Premium PDF", gm_pdf(title, x, tables), title + ".pdf", key="gm_pdf")
+    c2.download_button("📊 Premium Excel", gm_excel(tables), title + ".xlsx", key="gm_xl")
+    for tab, f in zip(st.tabs(list(tables)), tables.values()):
+        tab.dataframe(f, hide_index=True, use_container_width=True)
+
+
 def wr_screen(role, unit, ho, username):
     d = qdf("SELECT * FROM wr_plan")
     if role == "rnd":          # R&D works on styles its unit developed (not yet set: washing unit)
@@ -50808,7 +50890,7 @@ def wr_screen(role, unit, ho, username):
     st.markdown("<style>.st-key-wr_nav div[role=radiogroup]{gap:5px}.st-key-wr_nav label{border:1px solid #cfdcf3;border-radius:8px;padding:3px 10px;margin:0;background:#fff;color:#0b2a6f}"
                 ".st-key-wr_nav label p{font-size:12px;font-weight:700;color:inherit}.st-key-wr_nav label>div:first-child{display:none}"
                 ".st-key-wr_nav label:has(input:checked){background:#0b2a6f;color:#fff;border-color:#0b2a6f}</style>", unsafe_allow_html=True)
-    nav = st.radio("Section", [n for i, n in enumerate(WR_NAV) if i != 8 or role == "admin"], horizontal=True, key="wr_nav", label_visibility="collapsed")
+    nav = st.radio("Section", [n for i, n in enumerate(WR_NAV) if i != 8 or role == "admin"] + ["🚨 GM Critical Report"], horizontal=True, key="wr_nav", label_visibility="collapsed")
     if nav == WR_NAV[1]:
         if ho:
             with st.expander("📥 Monthly Wash Plan import"): wr_plan_input(ho)
@@ -50833,6 +50915,7 @@ def wr_screen(role, unit, ho, username):
     bulk = qdf("SELECT * FROM wr_bulk")
     every = wr_enrich(wr_analyse(d), bulk)
     d = every[every.month == month]
+    if nav == "🚨 GM Critical Report": gm_page(d, month, pick)
     if nav == WR_NAV[0]: wr_dashboard(d, every, month, pick, username, md_map=wr_md_by_unit(base, month))
     if nav == WR_NAV[1]:
         if ho: wr_merchant_form(d, username)
