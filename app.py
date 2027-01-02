@@ -50117,6 +50117,12 @@ OV_CSS_V13 = """<style>
 .ov-chair .cell span{display:block;font-size:12px;color:#64748b;font-weight:700}
 .ov-chair .cell b{display:block;font-size:22px;font-weight:900;color:#0b2a6f;line-height:1.2}
 .ov-bh{background:linear-gradient(90deg,#0b2a6f,#1d4ed8);color:#fff;font-weight:900;font-size:15px;padding:9px 14px;border-radius:10px;margin:8px 0 10px;letter-spacing:.02em;box-shadow:0 4px 12px #0b2a6f26}
+.ov-tm th{background:#ccfbf1;color:#115e59}
+.ov-tv th{background:#ede9fe;color:#5b21b6}
+.ov-tb th{background:#e0e7ff;color:#3730a3}
+.ov-tr th{background:#ffe4e6;color:#9f1239}
+.ov-tc th{background:#cffafe;color:#155e75}
+.ov-tbl tr.tot td{background:#fef3c7 !important;color:#78350f;font-weight:900;border-top:2px solid #d97706}
 .bc{display:inline-block;min-width:92px;border-radius:12px;padding:6px 8px;font-size:18px;font-weight:900;text-align:center;line-height:1.15}
 .bc small{display:block;font-size:11px;font-weight:700;opacity:.9}
 .ov-ach{display:grid;grid-template-columns:170px 1fr 80px 250px;gap:14px;align-items:center;padding:9px 0;border-bottom:1px solid #eef2f7}
@@ -50139,9 +50145,15 @@ OV_LEGEND_V13 = ('<div class="ov-chips" style="margin-bottom:10px">'
                  '<span style="background:#fee2e2;color:#991b1b">Poor: below 40%</span></div>')
 
 
-def ov_panel(title, body, badge=""):
+TONE_V13 = {"teal": "linear-gradient(90deg,#0f766e,#14b8a6)", "cyan": "linear-gradient(90deg,#155e75,#06b6d4)",
+            "violet": "linear-gradient(90deg,#5b21b6,#8b5cf6)", "indigo": "linear-gradient(90deg,#3730a3,#6366f1)",
+            "rose": "linear-gradient(90deg,#9f1239,#e11d48)"}
+
+
+def ov_panel(title, body, badge="", tone=""):
     b = f"<i>{badge}</i>" if badge else ""
-    return f'<div class="ov-panel"><div class="ov-ph"><span>{title}</span>{b}</div><div class="ov-pb">{body}</div></div>'
+    st_ = f' style="background:{TONE_V13[tone]}"' if tone in TONE_V13 else ""
+    return f'<div class="ov-panel"><div class="ov-ph"{st_}><span>{title}</span>{b}</div><div class="ov-pb">{body}</div></div>'
 
 
 def ov_mini(ic, label, value, sub, color):
@@ -50215,7 +50227,7 @@ def ov_unit_table(u, d, s):
     mth = "".join(f'<th class="{"r" if i else ""}">{h}</th>' for i, h in enumerate(mh))
     bth = "".join(f'<th class="{"r" if i else ""}"' + (f' style="color:#fff;background:{c}"' if c else "") + f">{h}</th>" for i, (h, c) in enumerate(bh))
     wrap = 'style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0;margin-bottom:12px"'
-    return (f'<div {wrap}><table class="ov-tbl"><thead><tr>{mth}</tr></thead><tbody>{"".join(mrows)}</tbody></table></div>'
+    return (f'<div {wrap}><table class="ov-tbl ov-tm"><thead><tr>{mth}</tr></thead><tbody>{"".join(mrows)}</tbody></table></div>'
             f'<div class="ov-bh">Margin band · number of styles (share of judged styles)</div>'
             f'<div {wrap}><table class="ov-tbl"><thead><tr>{bth}</tr></thead><tbody>{"".join(brows)}</tbody></table></div>'
             '<div style="font-size:12px;color:#64748b">Below Actual Cost = ERP under R&amp;D. Below 10% = ERP under R&amp;D × 1.10. '
@@ -50240,7 +50252,7 @@ def ov_chem_table(u, d):
                    for _, r in u.iterrows() if r["Total Styles"])
     rows += (f'<tr class="tot"><td><b>Consolidated Total</b></td><td class="r">{wr_usd(d.chem_est.sum())}</td>'
              f'<td class="r">{wr_usd(d.chem_act.sum())}</td></tr>')
-    return ('<div style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0"><table class="ov-tbl">'
+    return ('<div style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0"><table class="ov-tbl ov-tc">'
             '<thead><tr><th>Unit</th><th class="r">Estimated</th><th class="r">Actual</th></tr></thead>'
             f'<tbody>{rows}</tbody></table></div>')
 
@@ -50255,7 +50267,7 @@ def ov_buyer_table(b):
                  f'<td class="r">{r["Plan Qty"]:,.0f}</td><td class="r">{wr_usd(r["ERP/DZN ($)"])}</td>'
                  f'<td class="r">{wr_pill(r["Avg Profit on Cost %"])}</td>'
                  f'<td class="r" style="color:{lc};font-weight:800">{wr_usd(loss)}</td></tr>')
-    return ('<div style="max-height:400px;overflow:auto;border-radius:12px;border:1px solid #e2e8f0"><table class="ov-tbl"><thead><tr>'
+    return ('<div style="max-height:400px;overflow:auto;border-radius:12px;border:1px solid #e2e8f0"><table class="ov-tbl ov-tb"><thead><tr>'
             '<th>Buyer</th><th class="r">Total Styles</th><th class="r">Plan Qty</th><th class="r">Avg ERP Rate/DZN ($)</th>'
             f'<th class="r">Avg Margin</th><th class="r">Potential Loss ($)</th></tr></thead><tbody>{rows}</tbody></table></div>')
 
@@ -50273,7 +50285,7 @@ def ov_top5(s):
         f'<td class="r" style="color:#dc2626;font-weight:800">{wr_usd(r.loss_per_dzn)}</td>'
         f'<td class="r" style="color:#dc2626;font-weight:900">{wr_usd(r.total_loss)}</td></tr>'
         for i, (_, r) in enumerate(x.iterrows(), 1))
-    return ('<div style="overflow-x:auto"><table class="ov-tbl"><thead><tr><th>Rank</th><th>Style</th><th>Buyer</th><th>Color</th>'
+    return ('<div style="overflow-x:auto"><table class="ov-tbl ov-tr"><thead><tr><th>Rank</th><th>Style</th><th>Buyer</th><th>Color</th>'
             '<th class="r">Loss/DZN</th><th class="r">Total Loss</th></tr></thead>'
             f'<tbody>{rows}</tbody></table></div>')
 
@@ -50392,7 +50404,7 @@ def ov_merchant_html(s, d):
     mth = "".join(f'<th class="{"r" if i else ""}">{h}</th>' for i, h in enumerate(mh))
     bth = "".join(f'<th class="{"r" if i else ""}"' + (f' style="color:#fff;background:{c}"' if c else "") + f">{h}</th>" for i, (h, c) in enumerate(bh))
     wrap = 'style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0;margin-bottom:12px"'
-    return (f'<div {wrap}><table class="ov-tbl"><thead><tr>{mth}</tr></thead><tbody>{"".join(mrows)}</tbody></table></div>'
+    return (f'<div {wrap}><table class="ov-tbl ov-tv"><thead><tr>{mth}</tr></thead><tbody>{"".join(mrows)}</tbody></table></div>'
             f'<div class="ov-bh">Margin band · number of styles (share of judged styles)</div>'
             f'<div {wrap}><table class="ov-tbl"><thead><tr>{bth}</tr></thead><tbody>{"".join(brows)}</tbody></table></div>')
 
@@ -50461,7 +50473,7 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
                 unsafe_allow_html=True)
     st.button("View Details → Unit Report", key="wr_v_unit", on_click=wr_go, args=(4,), use_container_width=True)
     st.markdown(ov_sec("Merchant-wise summary", "styles, margin and bands by merchant"), unsafe_allow_html=True)
-    st.markdown(ov_panel("Merchant-wise Summary", ov_merchant_html(s, d), badge="Merchant = style merchant, else buyer mapping"),
+    st.markdown(ov_panel("Merchant-wise Summary", ov_merchant_html(s, d), badge="Merchant = style merchant, else buyer mapping", tone="violet"),
                 unsafe_allow_html=True)
 
     # ---- 3: style distribution and margin / loss panels ----
@@ -50475,7 +50487,7 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
     st.markdown(ov_sec("Buyers & loss-making styles"), unsafe_allow_html=True)
     g1, g2 = st.columns([3, 2])
     with g1:
-        st.markdown(ov_panel("4. Buyer Performance", '<div class="ov-bh">Buyer summary · sorted by potential loss</div>' + ov_buyer_table(b), badge=f"{len(b)} buyers"), unsafe_allow_html=True)
+        st.markdown(ov_panel("4. Buyer Performance", '<div class="ov-bh">Buyer summary · sorted by potential loss</div>' + ov_buyer_table(b), badge=f"{len(b)} buyers", tone="indigo"), unsafe_allow_html=True)
         st.button("View All Buyers →", key="wr_v_allbuyer", on_click=wr_go, args=(2,), use_container_width=True)
         c4, c5 = st.columns([3, 1])
         who = c4.selectbox("Open a buyer's detailed dashboard", list(b.Buyer), key="wr_obuyer")
@@ -50486,7 +50498,7 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
                     "10% Margin", "20% Margin", "30% Margin", "Potential Loss ($)", "Est. Chemical ($)", "Actual Bulk Cost ($)"]
             wr_table(b[b.Buyer.str.lower().str.contains(find, regex=False)][cols])
     with g2:
-        st.markdown(ov_panel("5. Top 5 Loss-Making Styles", ov_top5(s)), unsafe_allow_html=True)
+        st.markdown(ov_panel("5. Top 5 Loss-Making Styles", ov_top5(s), tone="rose"), unsafe_allow_html=True)
         st.button("View All Styles →", key="wr_v_style", on_click=wr_go, args=(3,), use_container_width=True)
 
     # ---- 6: buyer achievement (full width) ----
@@ -50525,7 +50537,7 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
                          f"Plan qty · {wr_chem_change(d, every, month)} vs last month", "#1d4ed8")
                  + ov_mini("🧫", "Actual chemical cost", wr_usd(d.chem_act.sum()), "Actual bulk qty", "#15803d")
                  + ov_mini("⚖️", "Average cost / DZN", avg, "Estimated, per dozen", "#7c3aed"))
-        st.markdown(ov_panel("2. Chemical Cost – This Month", minis + ov_chem_table(u, d)), unsafe_allow_html=True)
+        st.markdown(ov_panel("2. Chemical Cost – This Month", minis + ov_chem_table(u, d), tone="cyan"), unsafe_allow_html=True)
         st.button("View Details → Chemical Cost", key="wr_v_chem", on_click=wr_go, args=(5,), use_container_width=True)
 
     # ---- 6. monthly view ----
