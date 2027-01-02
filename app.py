@@ -49600,14 +49600,25 @@ RENDERERS = [tab_dashboard, tab_transactions, tab_inventory, tab_stock_report, t
              tab_unit_compare, tab_exec_summary, tab_mgmt_pack, tab_consumption_trend, tab_issued_stock_check,
              tab_item_journey, tab_edit_center, tab_asset, tab_settings]
 # ===================== WASH RATE ANALYSIS (USD only) =====================
-WR_UNITS = ["KC Washing", "Windy Washing", "Vogra Washing"]
+WR_UNITS = ["KC Washing Plant", "Windy Washing LTD", "Windy Wet & Dry Process Ltd.", "Windy Laundry Ltd.", "VOGRA Washing Plant", "Shilmon Washing Plant"]
+# Old short names kept only so existing wr_access / wr_plan rows can be matched during import and migration
+WR_UNIT_OLD = {"KC Washing": "KC Washing Plant", "Vogra Washing": "VOGRA Washing Plant"}
 WR_KEY = ["month", "unit", "sewing_unit", "buyer", "style", "color", "wash_type"]
 WR_CATS = ["Without R&D Cost", "ERP Rate Missing", "Below Actual Cost", "Below 10%",
         "10% Margin", "20% Margin", "30% Margin"]   # also the worst-first order
 
 def wr_unit_name(x):
-    s = str(x).strip().lower()
-    return next((u for u in WR_UNITS if s.startswith(u.split()[0].lower())), None)
+    """Excel Washing Factory name -> app unit name. Exact match (case and spaces ignored), old short names also accepted."""
+    s = " ".join(str(x).split()).lower()
+    if not s or s == "nan":
+        return None
+    for u in WR_UNITS:
+        if s == u.lower():
+            return u
+    for old, new in WR_UNIT_OLD.items():
+        if s == old.lower():
+            return new
+    return None
 
 WR_PLAN_ALIASES = {"Month": ["Month"], "Washing Factory": ["Washing Factory"], "Sewing Unit": ["Sewing Unit"],
                    "Buyer": ["Buyer"], "Style": ["Style"], "Color": ["Color", "Colour"], "Wash Type": ["Wash Type"],
@@ -50921,7 +50932,8 @@ MD_KEY = "md_target_per_dzn"
 MD_DEFAULT_TARGET = 6.00
 MD_ACH, MD_BELOW, MD_MISS = "Target Achieved", "Below Target", "Missing Rate"
 MD_KEYS = ["month", "unit", "buyer", "style", "color", "wash_type"]          # one style line
-MD_UNIT_SHORT = {"KC Washing": "KC", "Windy Washing": "Windy", "Vogra Washing": "Vogra"}
+MD_UNIT_SHORT = {"KC Washing Plant": "KC", "Windy Washing LTD": "Windy LTD", "Windy Wet & Dry Process Ltd.": "Wet & Dry",
+                 "Windy Laundry Ltd.": "Laundry", "VOGRA Washing Plant": "VOGRA", "Shilmon Washing Plant": "Shilmon"}
 # Performance bands on Target Achievement % (rated styles only). Lowest band below the last floor = Critical.
 MD_BANDS = [("Good Performance", 80.0), ("Needs Improvement", 60.0), ("Below Target", 40.0)]
 MD_NO_DATA = "No Rated Data"
