@@ -49600,9 +49600,9 @@ RENDERERS = [tab_dashboard, tab_transactions, tab_inventory, tab_stock_report, t
              tab_unit_compare, tab_exec_summary, tab_mgmt_pack, tab_consumption_trend, tab_issued_stock_check,
              tab_item_journey, tab_edit_center, tab_asset, tab_settings]
 # ===================== WASH RATE ANALYSIS (USD only) =====================
-WR_UNITS = list(FACTORIES)   # only the app's active factories
+WR_UNITS = [u for u in FACTORIES if u != FACTORIES[1]]   # Windy Washing LTD has no wash plan, so it is not shown here
 # Old short names, still accepted from Excel
-WR_UNIT_OLD = {"KC Washing": FACTORIES[0], "Windy Washing": FACTORIES[1]}
+WR_UNIT_OLD = {"KC Washing": FACTORIES[0]}
 WR_KEY = ["month", "unit", "sewing_unit", "buyer", "style", "color", "wash_type"]
 WR_CATS = ["Without R&D Cost", "ERP Rate Missing", "Below Actual Cost", "Below 10%",
         "10% Margin", "20% Margin", "30% Margin"]   # also the worst-first order
@@ -50930,8 +50930,7 @@ MD_KEY = "md_target_per_dzn"
 MD_DEFAULT_TARGET = 6.00
 MD_ACH, MD_BELOW, MD_MISS = "Target Achieved", "Below Target", "Missing Rate"
 MD_KEYS = ["month", "unit", "buyer", "style", "color", "wash_type"]          # one style line
-MD_UNIT_SHORT = {"KC Washing Plant": "KC", "Windy Washing LTD": "Windy LTD", "Windy Wet & Dry Process Ltd.": "Wet & Dry",
-                 "Windy Laundry Ltd.": "Laundry", "VOGRA Washing Plant": "VOGRA", "Shilmon Washing Plant": "Shilmon"}
+MD_UNIT_SHORT = {u: u for u in WR_UNITS}   # full unit names on screen and in reports
 # Performance bands on Target Achievement % (rated styles only). Lowest band below the last floor = Critical.
 MD_BANDS = [("Good Performance", 80.0), ("Needs Improvement", 60.0), ("Below Target", 40.0)]
 MD_NO_DATA = "No Rated Data"
