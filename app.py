@@ -3218,6 +3218,8 @@ def render_header():
     user_txt = (f"{st.session_state['user']} · {st.session_state.get('role', '')}"
                 if st.session_state.get("user") else "Guest · view only")
 
+    if wr_overview_on():
+        st.markdown("<style>.st-key-factory_box{display:none !important}</style>", unsafe_allow_html=True)
     with st.container(border=True):
         brand_col, factory_col, login_col, meta_col = st.columns(
             [1.15, 1.35, .9, 1.5], gap="small"
@@ -3225,7 +3227,7 @@ def render_header():
         with brand_col:
             st.markdown("**KC Windy Inventory**")
             st.caption("Management workspace")
-        with factory_col:
+        with factory_col, st.container(key="factory_box"):
             if lock_mode:
                 st.markdown("🏭 Active factory")
                 st.markdown(f"🔒 **{html_lib.escape(selected_factory)}**" if not unit_gate_required()
@@ -50081,6 +50083,15 @@ OV_CSS_V13 = """<style>
 .ov-title h1{margin:0;font-size:31px;font-weight:900;line-height:1.15}
 .ov-title p{margin:5px 0 0;font-size:14.5px;opacity:.92;letter-spacing:.3px}
 .ov-meta{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap}
+.ov-title h1{color:#fff !important}
+.ov-title p{color:#e0e7ff !important}
+.ov-brand b,.ov-brand small{color:#fff !important}
+.ov-hi{background:linear-gradient(135deg,var(--c),color-mix(in srgb,var(--c) 70%,#000))!important;border:none!important}
+.ov-hi .ov-lbl,.ov-hi .ov-sub{color:#fff!important}
+.ov-hi .ov-val{color:#fff!important}
+.ov-hi .ov-ic{background:#ffffff2e!important}
+.ov-hi .ov-bar{background:#ffffff40}
+.ov-hi .ov-bar>div{background:#fff}
 .ov-chip{background:#ffffff1f;border:1px solid #ffffff3d;border-radius:13px;padding:8px 13px;min-width:120px}
 .ov-chip span{display:block;font-size:11.5px;opacity:.85}
 .ov-chip b{display:block;font-size:15.5px;font-weight:800;line-height:1.25}
@@ -50322,6 +50333,11 @@ def ov_insights(s, u, b, A, cnt, judged, total_loss, target):
     return '<ul class="ov-ins" style="margin:0;padding-left:18px">' + "".join(f"<li>{x}</li>" for x in L) + "</ul>"
 
 
+def ov_kpi_hi(ic, label, value, sub, color, pct=None):
+    """Margin KPI card with a solid colour background so the 10% / 20% / 30% cards stand out."""
+    return ov_kpi(ic, label, value, sub, color, pct).replace('class="ov-kpi"', 'class="ov-kpi ov-hi"', 1)
+
+
 def ov_chem_trend2(every):
     """Monthly chemical cost: estimated (solid blue) and actual (dashed green) so the two lines are easy to tell apart."""
     import altair as alt
@@ -50370,7 +50386,8 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
                          ("📊", 4, "10% Profit Margin"), ("🏆", 5, "20% Profit Margin"), ("⭐", 6, "30% Profit Margin")]:
         p = cnt[idx] / n * 100 if n else 0.0
         k.append((ic, lbl, f"{cnt[idx]:,}", f"{p:.1f}% of total styles", colors[idx], p))
-    st.markdown('<div class="ov-kgrid">' + "".join(ov_kpi(ic, lbl, val, sub, c, p) for ic, lbl, val, sub, c, p in k) + '</div>',
+    st.markdown('<div class="ov-kgrid">' + "".join(
+        (ov_kpi_hi if i >= 4 else ov_kpi)(ic, lbl, val, sub, c, p) for i, (ic, lbl, val, sub, c, p) in enumerate(k)) + '</div>',
                 unsafe_allow_html=True)
     if cnt[1]:
         st.warning(f"{cnt[1]} style(s) have no ERP rate yet.")
