@@ -50086,12 +50086,7 @@ OV_CSS_V13 = """<style>
 .ov-title h1{color:#fff !important}
 .ov-title p{color:#e0e7ff !important}
 .ov-brand b,.ov-brand small{color:#fff !important}
-.ov-hi{background:linear-gradient(135deg,var(--c),color-mix(in srgb,var(--c) 70%,#000))!important;border:none!important}
-.ov-hi .ov-lbl,.ov-hi .ov-sub{color:#fff!important}
-.ov-hi .ov-val{color:#fff!important}
-.ov-hi .ov-ic{background:#ffffff2e!important}
-.ov-hi .ov-bar{background:#ffffff40}
-.ov-hi .ov-bar>div{background:#fff}
+.ov-hi{background:linear-gradient(135deg,#ffffff,color-mix(in srgb,var(--c) 16%,#ffffff))!important;border:1px solid color-mix(in srgb,var(--c) 45%,#ffffff)!important}
 .ov-chip{background:#ffffff1f;border:1px solid #ffffff3d;border-radius:13px;padding:8px 13px;min-width:120px}
 .ov-chip span{display:block;font-size:11.5px;opacity:.85}
 .ov-chip b{display:block;font-size:15.5px;font-weight:800;line-height:1.25}
@@ -50121,6 +50116,8 @@ OV_CSS_V13 = """<style>
 .ov-chair .cell{border-radius:12px;background:#fff;padding:9px 12px;border:1px solid #e2e8f0}
 .ov-chair .cell span{display:block;font-size:12px;color:#64748b;font-weight:700}
 .ov-chair .cell b{display:block;font-size:22px;font-weight:900;color:#0b2a6f;line-height:1.2}
+.bc{display:inline-block;min-width:92px;border-radius:12px;padding:6px 8px;font-size:18px;font-weight:900;text-align:center;line-height:1.15}
+.bc small{display:block;font-size:11px;font-weight:700;opacity:.9}
 .ov-ach{display:grid;grid-template-columns:170px 1fr 80px 250px;gap:14px;align-items:center;padding:9px 0;border-bottom:1px solid #eef2f7}
 .ov-ach:last-child{border-bottom:none}
 .ov-nm{font-size:15px;font-weight:800;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -50185,30 +50182,54 @@ def ov_total(d, s):
             "Potential Loss ($)": float(d.total_loss.sum())}
 
 
-def ov_tr(name, row, c, cls=""):
-    n = c["n"]
-    sh = lambda v: f"{v:,}<small>{(v / n * 100 if n else 0):.0f}%</small>"
-    cells = [f"<b>{name}</b>", f'{int(row["Total Styles"]):,}', f'{row["Plan Qty"]:,.0f}', wr_usd(row["R&D/DZN ($)"]),
-             wr_usd(row["ERP/DZN ($)"]), sh(c["below"]), wr_pill(row["Avg Profit on Cost %"]), wr_usd(row["Potential Loss ($)"]),
-             sh(c["b10"]), sh(c["c10"]), sh(c["c20"]), sh(c["c30"])]
-    return f'<tr class="{cls}">' + "".join(f'<td class="{"r" if i else ""}">{v}</td>' for i, v in enumerate(cells)) + "</tr>"
+BAND_COL_V13 = {"below": "#dc2626", "b10": "#ea580c", "c10": "#1d4ed8", "c20": "#0d9488", "c30": "#15803d"}
+
+
+def ov_band(v, n, col):
+    pct = v / n * 100 if n else 0
+    return (f'<span class="bc" style="background:{col}1a;color:{col}"><b>{v:,}</b>'
+            f'<small>{pct:.0f}% of judged</small></span>')
 
 
 def ov_unit_table(u, d, s):
+    """Two stacked tables inside the panel: unit metrics, then coloured margin-band counts (fits narrow screens)."""
     esc = lambda v: html_lib.escape(str(v))
-    rows = []
+    mrows, brows = [], []
     for _, r in u.iterrows():
         name = esc(MD_UNIT_SHORT.get(r["Unit"], r["Unit"]))
         if not r["Total Styles"]:
-            rows.append(f'<tr><td><b>{name}</b></td><td colspan="11" style="color:#64748b">No style in this month</td></tr>')
+            mrows.append(f'<tr><td><b>{name}</b></td><td colspan="6" style="color:#64748b">No style in this month</td></tr>')
+            brows.append(f'<tr><td><b>{name}</b></td><td colspan="5" style="color:#64748b">No style in this month</td></tr>')
             continue
-        rows.append(ov_tr(name, r, ov_counts(s[s.unit == r["Unit"]])))
-    rows.append(ov_tr("Consolidated Total", ov_total(d, s), ov_counts(s), "tot"))
-    head = ["Unit", "Total Styles", "Plan Qty", "R&amp;D/DZN ($)", "ERP/DZN ($)", "Below Cost", "Avg Margin", "Potential Loss ($)",
-            "Below 10%", "10%+", "20%+", "30%+"]
-    th = "".join(f'<th class="{"r" if i else ""}">{h}</th>' for i, h in enumerate(head))
-    return ('<div style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0"><table class="ov-tbl">'
-            f'<thead><tr>{th}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+        c = ov_counts(s[s.unit == r["Unit"]])
+        mrows.append(ov_metric_row(name, r, r["Total Styles"], r["Plan Qty"], r["R&D/DZN ($)"], r["ERP/DZN ($)"], r["Avg Profit on Cost %"], r["Potential Loss ($)"]))
+        brows.append(ov_band_row(name, c))
+    t = ov_total(d, s); c = ov_counts(s)
+    mrows.append(ov_metric_row("Consolidated Total", t, t["Total Styles"], t["Plan Qty"], t["R&D/DZN ($)"], t["ERP/DZN ($)"],
+                               t["Avg Profit on Cost %"], t["Potential Loss ($)"], "tot"))
+    brows.append(ov_band_row("Consolidated Total", c, "tot"))
+    mh = ["Unit", "Total Styles", "Plan Qty", "R&amp;D/DZN ($)", "ERP/DZN ($)", "Avg Margin", "Potential Loss ($)"]
+    bh = [("Unit", ""), ("Below Actual Cost", BAND_COL_V13["below"]), ("Below 10%", BAND_COL_V13["b10"]),
+          ("10%+ Margin", BAND_COL_V13["c10"]), ("20%+ Margin", BAND_COL_V13["c20"]), ("30%+ Margin", BAND_COL_V13["c30"])]
+    mth = "".join(f'<th class="{"r" if i else ""}">{h}</th>' for i, h in enumerate(mh))
+    bth = "".join(f'<th class="{"r" if i else ""}"' + (f' style="color:#fff;background:{c}"' if c else "") + f">{h}</th>" for i, (h, c) in enumerate(bh))
+    wrap = 'style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0;margin-bottom:12px"'
+    return (f'<div {wrap}><table class="ov-tbl"><thead><tr>{mth}</tr></thead><tbody>{"".join(mrows)}</tbody></table></div>'
+            f'<div style="font-size:13px;font-weight:800;color:#0b2a6f;margin:4px 0 6px">Margin band · number of styles (share of judged styles)</div>'
+            f'<div {wrap}><table class="ov-tbl"><thead><tr>{bth}</tr></thead><tbody>{"".join(brows)}</tbody></table></div>'
+            '<div style="font-size:12px;color:#64748b">Below Actual Cost = ERP under R&amp;D. Below 10% = ERP under R&amp;D × 1.10. '
+            '10%+ / 20%+ / 30%+ = ERP at or above R&amp;D × 1.10 / 1.20 / 1.30 (cumulative).</div>')
+
+
+def ov_metric_row(name, row, styles, plan, rnd, erp, margin, loss, cls=""):
+    cells = [f"<b>{name}</b>", f"{int(styles):,}", f"{plan:,.0f}", wr_usd(rnd), wr_usd(erp), wr_pill(margin), wr_usd(loss)]
+    return f'<tr class="{cls}">' + "".join(f'<td class="{"r" if i else ""}">{v}</td>' for i, v in enumerate(cells)) + "</tr>"
+
+
+def ov_band_row(name, c, cls=""):
+    n = c["n"]
+    cells = [f"<b>{name}</b>"] + [ov_band(c[k], n, BAND_COL_V13[k]) for k in ("below", "b10", "c10", "c20", "c30")]
+    return f'<tr class="{cls}">' + "".join(f'<td class="{"r" if i else ""}">{v}</td>' for i, v in enumerate(cells)) + "</tr>"
 
 
 def ov_chem_table(u, d):
@@ -50294,13 +50315,17 @@ def ov_chairman(A, target):
             + cell("Potential Target Gap", wr_usd(A["t_gap"])) + "</div>")
 
 
-def ov_fin_grid(A, total_loss):
+def ov_fin_grid(A, total_loss, tgt_rev, tgt_gap, target):
+    gap_txt = wr_usd(tgt_gap) if tgt_gap >= 0 else 'Above target'
+    gap_sub = 'target revenue − projected revenue' if tgt_gap >= 0 else 'eligible styles already above target'
     pct = "Pending" if pd.isna(A["chem_pct"]) else f'{A["chem_pct"]:.1f}%'
     items = [("👥", "Total Plan Quantity", f'{A["plan"]:,.0f}', "all styles in scope", "#1d4ed8"),
              ("💰", "Projected Revenue", wr_usd(A["rev"]), "ERP rate × plan qty ÷ 12", "#0d9488"),
              ("📉", "Total Potential Loss", wr_usd(total_loss), "R&amp;D − ERP shortfall", "#dc2626"),
              ("🧪", "Projected Chemical Cost", wr_usd(A["chem"]), "chemical rate × plan qty ÷ 12", "#7c3aed"),
-             ("📊", "Chemical Cost % of Revenue", pct, "styles with both rates", "#d97706")]
+             ("📊", "Chemical Cost % of Revenue", pct, "styles with both rates", "#d97706"),
+             ("🎯", "Revenue at Chairman Target", tgt_rev, f"{wr_usd(target)}/DZN × eligible plan qty ÷ 12", "#0f766e"),
+             ("📏", "Revenue Gap to Target", gap_txt, gap_sub, "#b45309")]
     return ('<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">'
             + "".join(ov_mini(*it) for it in items) + "</div>")
 
@@ -50376,7 +50401,12 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
     u = u.fillna({c: 0 for c in ["Total Styles", "Plan Qty", "Below Actual Cost", "Potential Loss ($)", "Est. Chemical ($)", "Actual Chemical ($)"]})
     total_loss = float(d.total_loss.sum())
     target = md_target()
-    A = rp_agg(rp_decorate(s, target))
+    s2 = rp_decorate(s, target)
+    A = rp_agg(s2)
+    e = s2[s2.t_elig]
+    cur_el = float((e.erp * e.qty).sum() / 12) if len(e) else float("nan")
+    tgt_rev = wr_usd(target * float(e.qty.sum()) / 12) if len(e) else "Pending"
+    tgt_gap = target * float(e.qty.sum()) / 12 - cur_el if len(e) else float("nan")
     b = wr_group(d, ["buyer"]).sort_values("Potential Loss ($)", ascending=False)
 
     # ---- headline KPIs ----
@@ -50394,11 +50424,11 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
 
     # ---- 1 + 2: unit table beside chemical cost ----
     st.markdown(ov_sec("Unit & chemical cost", "USD · this month"), unsafe_allow_html=True)
+    st.markdown(ov_panel("1. Unit-wise Performance", ov_unit_table(u, d, s), badge="Styles by margin band"),
+                unsafe_allow_html=True)
+    st.button("View Details → Unit Report", key="wr_v_unit", on_click=wr_go, args=(4,), use_container_width=True)
     L, R = st.columns([3, 2])
     with L:
-        st.markdown(ov_panel("1. Unit-wise Performance", ov_unit_table(u, d, s), badge="Counts show % of judged styles"),
-                    unsafe_allow_html=True)
-        st.button("View Details → Unit Report", key="wr_v_unit", on_click=wr_go, args=(4,), use_container_width=True)
         with st.container(border=True):
             st.markdown('<div class="ov-sec" style="margin:0 0 4px">Monthly chemical cost trend <small>Estimated vs Actual · USD</small></div>',
                         unsafe_allow_html=True)
@@ -50455,7 +50485,7 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
     st.markdown(ov_sec("Financial summary"), unsafe_allow_html=True)
     f1, f2 = st.columns([3, 2])
     with f1:
-        st.markdown(ov_panel("7. Key Financial Summary", ov_fin_grid(A, total_loss)), unsafe_allow_html=True)
+        st.markdown(ov_panel("7. Key Financial Summary", ov_fin_grid(A, total_loss, tgt_rev, tgt_gap, target)), unsafe_allow_html=True)
     with f2:
         st.markdown(ov_panel("💡 Management Insights", ov_insights(s, u, b, A, cnt, judged, total_loss, target)),
                     unsafe_allow_html=True)
