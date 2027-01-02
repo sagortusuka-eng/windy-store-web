@@ -49716,6 +49716,9 @@ def wr_save_plan(rows):
         "AND o.dev_unit IS NOT NULL ORDER BY o.id DESC LIMIT 1) WHERE p.dev_unit IS NULL")
     run("UPDATE wr_plan p SET merchant=(SELECT o.merchant FROM wr_plan o WHERE o.buyer=p.buyer AND o.style=p.style "
         "AND o.merchant IS NOT NULL ORDER BY o.id DESC LIMIT 1) WHERE p.merchant IS NULL")
+    # a new style of a known buyer takes that buyer's latest merchant
+    run("UPDATE wr_plan p SET merchant=(SELECT o.merchant FROM wr_plan o WHERE o.buyer=p.buyer "
+        "AND o.merchant IS NOT NULL ORDER BY o.id DESC LIMIT 1) WHERE p.merchant IS NULL")
 
 @tx
 def wr_save_edits(changes):
@@ -50645,6 +50648,80 @@ WR_HEAD = {"unit": "Unit", "dev_unit": "Development Unit", "buyer": "Buyer", "me
            "qty": "Plan Qty", "rnd": "R&D Cost/DZN ($)", "erp": "ERP Rate/DZN ($)", "chem": "Chemical Cost/DZN ($)",
            "act_qty": "Actual Bulk Qty", "act_cost": "Actual Bulk Cost ($)", "remarks": "Remarks", "saved": "Saved Status"}
 
+WR_ISSUES = ["ERP rate below R&D cost", "Buyer rate negotiation needed", "ERP rate not updated", "R&D costing revision needed",
+             "Wash process / recipe change needed", "Chemical cost high", "Re-wash / quality issue", "Bulk cost higher than R&D", "Other"]
+WR_XL_FIELDS = {"rnd": "R&D cost/DZN ($)", "erp": "ERP rate/DZN ($)", "chem": "Chemical cost/DZN ($)",
+                "act_qty": "Actual Bulk Qty", "act_cost": "Actual Bulk Cost/DZN ($)", "remarks": "Issue / Remarks"}
+WR_XL_KEYS = {"unit": "Unit", "buyer": "Buyer", "style": "Style", "color": "Color", "wash_type": "Wash Type", "qty": "Plan Qty"}
+
+def wr_xl_template(g):
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.worksheet.datavalidation import DataValidation
+    f = g[list(WR_XL_KEYS) + list(WR_XL_FIELDS)].rename(columns={**WR_XL_KEYS, **WR_XL_FIELDS})
+    f["Row ID"] = g.ids.map(lambda x: ",".join(str(int(i)) for i in x))
+    b = io.BytesIO()
+    with pd.ExcelWriter(b, engine="openpyxl") as w:
+        f.to_excel(w, sheet_name="Data Input", index=False)
+        pd.DataFrame({"Issue": WR_ISSUES}).to_excel(w, sheet_name="Issues", index=False)
+        ws = w.sheets["Data Input"]
+        for c in ws[1]:
+            fill = c.value in WR_XL_FIELDS.values()
+            c.font = Font(bold=True, color="FFFFFF")
+            c.fill = PatternFill("solid", fgColor="15803D" if fill else "0B2A6F")
+            ws.column_dimensions[c.column_letter].width = 22
+        ws.column_dimensions[ws.cell(1, f.shape[1]).column_letter].hidden = True
+        col = ws.cell(1, list(f.columns).index(WR_XL_FIELDS["remarks"]) + 1).column_letter
+        dv = DataValidation(type="list", formula1=f"=Issues!$A$2:$A${len(WR_ISSUES) + 1}", allow_blank=True, showErrorMessage=False)
+        ws.add_data_validation(dv)
+        dv.add(f"{col}2:{col}{len(f) + 1}")
+        ws.freeze_panes = "A2"
+    return b.getvalue()
+
+def wr_xl_changes(x, g, edit, username):
+    """Filled cells that differ from saved values. Blank = no change. Returns (edits, bulk entries, rejected)."""
+    rows = {",".join(str(int(i)) for i in r["ids"]): r for _, r in g.iterrows()}
+    changes, bulk, bad = [], [], []
+    for n, r in x.iterrows():
+        o = rows.get(str(r.get("Row ID", "")).strip())
+        if o is None or str(r.get("Style", "")).strip() != str(o["style"]).strip():
+            bad.append(f"Row {n + 2}: ei month-er data-r sathe mile nai"); continue
+        for c, head in WR_XL_FIELDS.items():
+            v = r.get(head)
+            if c not in edit or pd.isna(v) or not str(v).strip(): continue
+            if c == "remarks":
+                v = str(v).strip()
+            else:
+                v = pd.to_numeric(str(v).replace(",", "").replace("$", ""), errors="coerce")
+                if pd.isna(v) or v < 0:
+                    bad.append(f"Row {n + 2}: {head} thik number na"); continue
+                v = float(v)
+            if pd.notna(o[c]) and o[c] == v: continue
+            if c in ("act_qty", "act_cost"):
+                bulk.append((o["ids"], c, v))
+            else:
+                changes += [(int(i), c, str(o[c]), v, username) for i in o["ids"]]
+    return changes, bulk, bad
+
+def wr_xl_panel(shown, full, edit, username):
+    with st.expander("📤 Excel download → data boshan → import", expanded=False):
+        st.download_button(f"⬇️ Excel download ({len(shown)} rows)", wr_xl_template(shown), "wash_data_input.xlsx", key="wr_xl_dl")
+        st.caption("Sobuj column gulo puron korun. Khali cell-e kichu bodlabe na. Merchant buyer onujayi auto boshbe.")
+        f = st.file_uploader("Puron kora Excel import", type="xlsx", key="wr_xl_up")
+        if not f: return
+        changes, bulk, bad = wr_xl_changes(pd.read_excel(f, sheet_name="Data Input", dtype=object), full, edit, username)
+        st.write(f"{len(changes) + len(bulk)} ta value update hobe, {len(bad)} ta problem.")
+        for m in bad[:20]: st.warning(m)
+        if (changes or bulk) and st.button("💾 Import save", type="primary", key="wr_xl_save"):
+            ok = wr_save_edits(changes) if changes else True
+            for ids, c, v in bulk:          # whole figure on the first plan line, counted once
+                for n_, i in enumerate(ids):
+                    val = v if n_ == 0 else 0.0
+                    ok = wr_save_bulk(int(i), val if c == "act_qty" else None, val if c == "act_cost" else None, "Excel import", username) and ok
+            if ok:
+                st.session_state["wr_msg"] = "Excel import saved."
+                st.session_state["wr_ver"] = st.session_state.get("wr_ver", 0) + 1
+                st.rerun()
+
 def wr_master(d, role, username):
     if st.session_state.get("wr_msg"): st.success(st.session_state.pop("wr_msg"))
     keys = ["unit", "buyer", "style", "color", "wash_type"]
@@ -50654,6 +50731,7 @@ def wr_master(d, role, username):
     act = d.groupby(keys)[["act_qty", "act_cost"]].sum(min_count=1).reset_index()
     g = g.merge(act, on=keys)
     g["remarks"] = g.remarks.fillna("")
+    full = g.copy()
     miss = {"R&D": "rnd", "ERP": "erp", "Chemical": "chem"}
     g["saved"] = [", ".join(n for n, c in miss.items() if pd.isna(r[c])) for _, r in g.iterrows()]
     g["saved"] = g.saved.map(lambda x: f"⚠ Missing: {x}" if x else "✅ Complete")
@@ -50666,6 +50744,9 @@ def wr_master(d, role, username):
     for c in need: g = g[g[c].isna()]
     if g.empty: st.info("Kono row nei."); return
     edit = WR_EDIT.get(role, [])
+    wr_xl_panel(g, full, edit, username)
+    st.caption("Mail-e khujte style-er pashe copy button chapun:")
+    st.code(st.selectbox("Style copy", sorted(g["style"].astype(str).unique()), key="wr_copy"), language=None)
     bulk_fields = {n: c for n, c in {"R&D cost/DZN ($)": "rnd", "ERP rate/DZN ($)": "erp", "Chemical cost/DZN ($)": "chem"}.items() if c in edit}
     if bulk_fields and len(g):
         with st.expander("⚡ Bulk apply: ekta style-er selected colour-e ekshathe value dan", expanded=False):
@@ -50696,6 +50777,7 @@ def wr_master(d, role, username):
     for c in ["rnd", "erp", "chem", "act_cost", "act_qty"]:
         cfg[c] = st.column_config.NumberColumn(WR_HEAD[c], min_value=0.0, format="%d" if c == "act_qty" else "%.3f")
     cfg["dev_unit"] = st.column_config.SelectboxColumn(WR_HEAD["dev_unit"], options=WR_UNITS)
+    cfg["remarks"] = st.column_config.SelectboxColumn(WR_HEAD.get("remarks", "Remarks"), options=WR_ISSUES + sorted(set(g.remarks) - set(WR_ISSUES) - {""}))
     stamp = abs(hash((tuple(i for x in view.ids for i in x), st.session_state.get("wr_ver", 0))))
     with st.form("wr_master_form", border=False, enter_to_submit=False):
         st.caption("Cell-e likhun. Save Changes na chapa porjonto kichui save hoy na. Page ba filter bodlanor age Save din.")
