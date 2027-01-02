@@ -50141,6 +50141,7 @@ OV_CSS_V13 = """<style>
 .ov-tc th{background:#cffafe;color:#155e75}
 .ov-tbl tr.tot td{background:#0b2a6f !important;color:#ffffff !important;font-weight:900;border-top:none}
 .ov-bh-band{background:linear-gradient(90deg,#047857,#10b981)!important;box-shadow:0 4px 12px #04785726}
+.ov-tw th{background:#e0f2fe;color:#075985}
 .bc{display:inline-block;min-width:92px;border-radius:12px;padding:6px 8px;font-size:18px;font-weight:900;text-align:center;line-height:1.15}
 .bc small{display:block;font-size:11px;font-weight:700;opacity:.9}
 .ov-ach{display:grid;grid-template-columns:170px 1fr 80px 250px;gap:14px;align-items:center;padding:9px 0;border-bottom:1px solid #eef2f7}
@@ -50427,6 +50428,43 @@ def ov_merchant_html(s, d):
             f'<div {wrap}><table class="ov-tbl"><thead><tr>{bth}</tr></thead><tbody>{"".join(brows)}</tbody></table></div>')
 
 
+def ov_wash_type_html(s):
+    """Unit x wash type: styles, plan qty, 10%+ achievement (same rule as Buyer Achievement) and where each group is in the entry stages."""
+    esc = lambda v: html_lib.escape(str(v))
+    if not len(s):
+        return '<div class="ov-empty">No style in this scope.</div>'
+    rows = []
+    for (unit, wt), g in s.groupby(["unit", "wash_type"]):
+        n = len(g)
+        plan = float(g.qty.sum())
+        j = g[g.status.isin(WR_CATS[2:])]
+        ach = float(j.status.isin(WR_CATS[4:]).sum() / len(j) * 100) if len(j) else None
+        k = int((g.rnd.gt(0) & g.erp.gt(0) & g.chem.notna() & g.act_cost.gt(0)).sum())
+        miss_rnd = int((~g.rnd.gt(0)).sum()); miss_erp = int((~g.erp.gt(0)).sum())
+        miss_chem = int(g.chem.isna().sum()); miss_act = int(g.act_cost.isna().sum())
+        if k == n: stage, sc = "✅ Complete", "#15803d"
+        elif miss_rnd: stage, sc = f"1 · R&D pending ({miss_rnd})", "#dc2626"
+        elif miss_erp: stage, sc = f"2 · ERP pending ({miss_erp})", "#ea580c"
+        elif miss_chem: stage, sc = f"3 · Chemical pending ({miss_chem})", "#b45309"
+        else: stage, sc = f"4 · Actual bulk pending ({miss_act})", "#1d4ed8"
+        col = next((c for _, fl, c in RP_BANDS if ach is not None and ach >= fl), "#b91c1c") if ach is not None else "#64748b"
+        rows.append((unit, str(wt), n, plan, len(j), "Pending" if ach is None else f"{ach:.0f}%", col, stage, sc, k / n * 100))
+    rows.sort(key=lambda r: (WR_UNITS.index(r[0]) if r[0] in WR_UNITS else 9, -r[3]))
+    body = "".join(
+        f'<tr><td><b>{esc(MD_UNIT_SHORT.get(u, u))}</b></td><td>{esc(wt)}</td><td class="r">{n:,}</td><td class="r">{plan:,.0f}</td>'
+        f'<td class="r">{jn:,}</td><td class="r"><span class="ov-pill" style="background:{col}1f;color:{col};font-size:14px">{ach}</span></td>'
+        f'<td style="min-width:220px"><span style="font-weight:800;color:{sc}">{esc(stage)}</span>'
+        f'<div class="ov-bar" style="margin:4px 0 2px;--c:{sc}"><div style="width:{prog:.0f}%"></div></div>'
+        f'<span style="font-size:11.5px;color:#64748b">{prog:.0f}% of styles fully entered</span></td></tr>'
+        for u, wt, n, plan, jn, ach, col, stage, sc, prog in rows)
+    return ('<div style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0"><table class="ov-tbl ov-tw"><thead><tr>'
+            '<th>Unit</th><th>Wash Type</th><th class="r">Styles</th><th class="r">Plan Qty</th><th class="r">Judged</th>'
+            '<th class="r">10%+ Achievement</th><th>Stage</th></tr></thead>'
+            f'<tbody>{body}</tbody></table></div>'
+            '<div style="font-size:12px;color:#64748b;margin-top:8px">Stage = first step still missing: 1 R&amp;D, 2 ERP, 3 Chemical, 4 Actual bulk cost. '
+            '10%+ Achievement = share of judged styles with ERP at or above R&amp;D × 1.10.</div>')
+
+
 def ov_chem_trend2(every):
     """Monthly chemical cost: estimated (solid blue) and actual (dashed green) so the two lines are easy to tell apart."""
     import altair as alt
@@ -50525,6 +50563,9 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
              ' <span style="color:#64748b">· share of judged styles at or above the 10% benchmark, sorted best to lowest</span></div>')
     st.markdown(ov_panel("6. Buyer Achievement", OV_LEGEND_V13 + bench + ov_achievement(s), badge="Target: 10%+"),
                 unsafe_allow_html=True)
+
+    st.markdown(ov_sec("Wash type achievement", "unit × wash type · plan, achievement and entry stage"), unsafe_allow_html=True)
+    st.markdown(ov_panel("Wash Type Achievement & Stage", ov_wash_type_html(s), badge="Plan-wise"), unsafe_allow_html=True)
 
     # ---- Chairman Sir target bar ----
     st.markdown(ov_chairman(A, target), unsafe_allow_html=True)
@@ -50817,6 +50858,31 @@ def wr_screen(role, unit, ho, username):
         c1.download_button("Export Excel", wr_to_excel({name: f}), title + ".xlsx", key="wr_xl")
         c2.download_button("Export PDF", wr_report_pdf(title, f), title + ".pdf", key="wr_pf")
 
+@tx
+def wr_delete_all_plan():
+    run("DELETE FROM wr_bulk")
+    run("DELETE FROM wr_audit")
+    run("DELETE FROM wr_plan")
+
+
+def wr_fresh_start(who):
+    with st.expander("⚠️ Fresh start: sob purano Wash Plan data delete (Admin)"):
+        st.warning("Eta sob Wash Plan row, R&D / ERP / chemical rate, bulk cost ar audit history delete korbe. "
+                   "Age backup download kore rakhun. Target setting, user access ar merchant mapping thakbe.")
+        c1, c2 = st.columns(2)
+        c1.download_button("1. Plan backup (CSV)", qdf("SELECT * FROM wr_plan ORDER BY id").to_csv(index=False).encode("utf-8"),
+                           "wash_plan_backup.csv", key="wr_bk_plan")
+        c2.download_button("1b. Bulk cost backup (CSV)", qdf("SELECT * FROM wr_bulk ORDER BY id").to_csv(index=False).encode("utf-8"),
+                           "wash_bulk_backup.csv", key="wr_bk_bulk")
+        typed = st.text_input('2. "RESET" likhe confirm korun', key="wr_reset_txt").strip()
+        if st.button("3. Sob purano Wash Plan data delete", type="primary", disabled=typed != "RESET", key="wr_reset_btn"):
+            wr_delete_all_plan()
+            audit("WR_RESET", f"All wash plan data deleted by {who}")
+            st.session_state["wr_msg"] = "Purano sob plan data delete hoyeche. Ekhon final file import korun."
+            st.session_state["wr_ver"] = st.session_state.get("wr_ver", 0) + 1
+            st.rerun()
+
+
 def wr_plan_input(ho):
     if not ho:
         st.info("Plan input shudhu Admin / Head Office korte parbe.")
@@ -50846,6 +50912,7 @@ def wr_plan_input(ho):
             if st.form_submit_button("Add to plan"):
                 if not (vals[2].strip() and qty > 0): st.error("Style ar quantity din.")
                 elif wr_save_plan([[m, un] + [v.strip() for v in vals] + [float(qty)]]): st.success("Saved.")
+        wr_fresh_start(st.session_state.get("user", ""))
 
 # ===================== MD SIR TARGET – WASH PRICE ANALYSIS (USD) =====================
 # Independent section inside Wash Rate Analysis. Reads the existing wr_plan rows (plan qty, ERP rate, merchant)
