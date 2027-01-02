@@ -50870,8 +50870,8 @@ def gm_page(d, month, pick):
 
 BP_NAV = "📊 Buyer-wise Profitability Report"
 BP_CATS = [("Below Actual", "Below Actual Bulk Cost", "#b91c1c", "#fee2e2"), ("Below 10%", "Below 10% Profit Target", "#b45309", "#fef3c7"),
-           ("10% – 20%", "10% – Below 20%", "#15803d", "#dcfce7"), ("20% – 30%", "20% – Below 30%", "#1d4ed8", "#dbeafe"),
-           ("30% & Above", "30% & Above", "#166534", "#bbf7d0")]
+           ("10%", "10% Margin", "#15803d", "#dcfce7"), ("20%", "20% Margin", "#1d4ed8", "#dbeafe"),
+           ("30%", "30% Margin", "#166534", "#bbf7d0")]
 
 def bp_classify(L):
     """One row per buyer + style: the worst of its colour / wash / unit lines. Returns (buyer table, pending style count)."""
@@ -50898,23 +50898,31 @@ def bp_classify(L):
 
 def bp_page(base, role, ho, unit, username):
     run_once_per_process("md_target_schema", md_schema)
-    st.markdown('<div style="background:linear-gradient(90deg,#0b2a6f,#1d4ed8);color:#fff;border-radius:14px;padding:16px 22px;margin-bottom:12px">'
-                '<div style="font-size:24px;font-weight:800">📊 Buyer-wise Profitability Report</div><div style="opacity:.85">Washing Division | Windy Group</div></div>',
-                unsafe_allow_html=True)
-    c1, c2 = st.columns(2)
-    pick = c1.selectbox("Washing Unit", ["All Units"] + WR_UNITS, key="bp_unit") if ho else c1.selectbox("Washing Unit", [unit], key="bp_unit_own")
-    month = c2.selectbox("Report Month", sorted(base.month.unique(), reverse=True), key="bp_month")
+    st.markdown('<div style="background:linear-gradient(100deg,#ffffff 50%,#1e3a6e 80%,#0b2a6f);border:1px solid #dbe4f3;border-radius:14px;padding:18px 22px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">'
+                '<div><div style="font-size:28px;font-weight:800;color:#0b2a6f">📈 Buyer-wise Profitability Report</div><div style="font-size:16px;color:#64748b">Washing Division | Windy Group</div></div>'
+                '<div style="color:#fff;font-style:italic;font-weight:700">🌿 Together for a Sustainable Future</div></div>', unsafe_allow_html=True)
+    with st.container(border=True):
+        c1, c2, c3 = st.columns([3, 3, 1], vertical_alignment="bottom")
+        pick = c1.selectbox("Washing Unit", ["All Units"] + WR_UNITS, key="bp_unit") if ho else c1.selectbox("Washing Unit", [unit], key="bp_unit_own")
+        month = c2.selectbox("Report Period", sorted(base.month.unique(), reverse=True), key="bp_month",
+                             format_func=lambda m: pd.to_datetime(m + "-01").strftime("%B %Y"))
+        if c3.button("🔄 Refresh", key="bp_refresh", type="primary", use_container_width=True):
+            st.cache_data.clear(); st.rerun()
     L = ac_lines(base, md_target())
     L = L[(L.month == month) & L.unit.isin(WR_UNITS if pick == "All Units" else [pick])]
     t, pending = bp_classify(L)
     names = [c[0] for c in BP_CATS]
     tot = {n: int(t[n].sum()) for n in names}
+    total = sum(tot.values())
+    pct = lambda k, n: f"{k / n * 100:.0f}%" if n else "–"
+    icons = ["❗", "⚠️", "📊", "🎖️", "🏆"]
     cards = "".join(
-        f'<div style="flex:1;min-width:150px;background:{bg};border-bottom:4px solid {fg};border-radius:12px;padding:14px;text-align:center">'
-        f'<div style="font-size:13px;font-weight:700;color:#0b2a6f">{html_lib.escape(label)}</div>'
-        f'<div style="font-size:36px;font-weight:800;color:{fg}">{tot[n]:,}</div><div style="font-size:12px;color:#334155">Styles</div></div>'
-        for n, label, fg, bg in BP_CATS)
-    st.markdown(f'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">{cards}</div>', unsafe_allow_html=True)
+        f'<div style="flex:1;min-width:160px;background:{bg};border:1px solid {fg}33;border-bottom:5px solid {fg};border-radius:12px;padding:14px;text-align:center">'
+        f'<div style="font-size:14px;font-weight:800;color:#0b2a6f;min-height:42px">{ic} {html_lib.escape(label)}</div>'
+        f'<div style="font-size:42px;font-weight:800;color:{fg};line-height:1.1">{tot[n]:,}</div>'
+        f'<div style="font-size:14px;color:#0f172a">Styles · {pct(tot[n], total)}</div></div>'
+        for ic, (n, label, fg, bg) in zip(icons, BP_CATS))
+    st.markdown(f'<div style="display:flex;gap:12px;flex-wrap:wrap;margin:8px 0 14px">{cards}</div>', unsafe_allow_html=True)
     if pending:
         st.caption(f"{pending:,} ta style-er R&D ba ERP rate ekhono nei, tai kono category-te dhora hoyni.")
     if len(L) and L.bulk.isna().any():
@@ -50922,14 +50930,40 @@ def bp_page(base, role, ho, unit, username):
     if t.empty:
         st.info("Ei filter-e classify korar moto style nei.")
         return
-    td = 'style="padding:9px 12px;border:1px solid #dbe4f3;text-align:{};font-size:15px"'
-    def row(vals, css=""):
-        return f'<tr style="{css}">' + "".join(f'<td {td.format("left" if i == 0 else "center")}>{html_lib.escape(str(v))}</td>' for i, v in enumerate(vals)) + "</tr>"
-    head = "background:#0b2a6f;color:#fff;font-weight:800"
-    body = "".join(row(r, "background:#fff;color:#0f172a") for r in t.values.tolist())
-    st.markdown(f'<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse">{row(["Buyer Name"] + names, head)}{body}'
-                f'{row(["Total"] + [tot[n] for n in names], head)}</table></div>', unsafe_allow_html=True)
-    out = pd.concat([t, pd.DataFrame([{"Buyer Name": "Total", **tot}])], ignore_index=True)
+    t["Total Styles"] = t[names].sum(axis=1)
+    t["Score"] = t[names[2:]].sum(axis=1) / t["Total Styles"] * 100
+    t = t.sort_values("Total Styles", ascending=False)
+    td = "padding:9px 10px;border:1px solid #dbe4f3;text-align:center;font-size:15px"
+    navy = "background:#0b2a6f;color:#fff;font-weight:800"
+    def score(v):
+        fg, bg = ("#15803d", "#dcfce7") if v >= 80 else ("#b45309", "#fef3c7") if v >= 50 else ("#b91c1c", "#fee2e2")
+        return f'<span style="background:{bg};color:{fg};font-weight:800;border-radius:20px;padding:3px 12px">{v:.0f}%</span>'
+    def cell(k, n):
+        return f'<b>{k:,}</b> <span style="font-size:11px;opacity:.65">({pct(k, n)})</span>'
+    def row(first, n, counts, sc, css):
+        cells = "".join(f'<td style="{td}">{cell(k, n)}</td>' for k in counts)
+        return f'<tr style="{css}"><td style="{td};text-align:left;font-weight:800">{first}</td><td style="{td};font-weight:800">{n:,}</td>{cells}<td style="{td}">{sc}</td></tr>'
+    heads = "".join(f'<th style="{td}">{h}</th>' for h in ["Buyer", "Total Styles"] + names + ["Achievement Score"])
+    rows = "".join(row(html_lib.escape(str(r["Buyer Name"])), int(r["Total Styles"]), [int(r[n]) for n in names], score(r["Score"]),
+                       "background:#fff;color:#0f172a") for _, r in t.iterrows())
+    good = sum(tot[n] for n in names[2:])
+    st.markdown(
+        f'<div style="{navy};border-radius:12px 12px 0 0;padding:12px 18px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">'
+        f'<span style="font-size:19px">👥 Buyer-wise Summary</span><span style="background:#dbeafe;color:#0b2a6f;border-radius:20px;padding:3px 14px">Total Buyers: {len(t)} | Total Styles: {total:,}</span></div>'
+        f'<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><tr style="{navy}">{heads}</tr>{rows}'
+        f'{row("Total", total, [tot[n] for n in names], score(good / total * 100), navy)}</table></div>', unsafe_allow_html=True)
+    low = total - tot[names[3]] - tot[names[4]]
+    st.markdown(
+        '<div style="display:flex;gap:16px;flex-wrap:wrap;background:#eaf2ff;border:1px solid #bfd6fb;border-radius:12px;padding:16px;margin:14px 0;color:#0b2a6f">'
+        f'<div style="flex:3;min-width:260px"><div style="font-size:19px;font-weight:800">ℹ️ Key Insights</div>'
+        f'<div>✅ {tot[names[0]]:,} Styles are below actual bulk cost.</div><div>✅ {tot[names[1]]:,} Styles are below 10% profit target, requiring rate review.</div>'
+        f'<div>✅ A total of {low:,} Styles ({pct(low, total)}) are below 20% profit margin.</div></div>'
+        '<div style="flex:1;min-width:200px;background:#0b2a6f;color:#fff;border-radius:10px;padding:14px"><div style="color:#fbbf24;font-weight:800;font-size:17px">🎯 Focus Area</div>'
+        'Rate Revision &amp; Cost Optimization</div></div>'
+        '<div style="font-size:12px;color:#64748b">Achievement Score = buyer-er mot style-er moddhe 10% ba tar beshi margin paoa style-er hisso.</div>', unsafe_allow_html=True)
+    out = t[["Buyer Name", "Total Styles"] + names].copy()
+    out["Achievement Score %"] = t.Score.round(1)
+    out = pd.concat([out, pd.DataFrame([{"Buyer Name": "Total", "Total Styles": total, **tot, "Achievement Score %": round(good / total * 100, 1)}])], ignore_index=True)
     title = f"Buyer-wise Profitability Report - {pick} - {month}"
     c1, c2 = st.columns(2)
     c1.download_button("📄 PDF", wr_report_pdf(title, out), title + ".pdf", key="bp_pdf")
