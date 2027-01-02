@@ -49609,11 +49609,28 @@ def wr_unit_name(x):
     s = str(x).strip().lower()
     return next((u for u in WR_UNITS if s.startswith(u.split()[0].lower())), None)
 
-def wr_read_plan(file):
-    raw = pd.read_excel(file, header=None)
-    h = next(i for i, r in raw.iterrows() if "Washing Factory" in [str(v).strip() for v in r])
-    d = raw.iloc[h+1:].copy()
-    d.columns = [str(v).strip() for v in raw.iloc[h]]
+WR_PLAN_ALIASES = {"Month": ["Month"], "Washing Factory": ["Washing Factory"], "Sewing Unit": ["Sewing Unit"],
+                   "Buyer": ["Buyer"], "Style": ["Style"], "Color": ["Color", "Colour"], "Wash Type": ["Wash Type"],
+                   "Wash Plan": ["Wash Plan", "Plan Qty", "Plan Quantity"]}
+
+def wr_read_plan(file, sheet=0, month_fallback=None):
+    """Reads one sheet of the monthly plan. Header names may vary (Plan Qty = Wash Plan). Month may come from the box if the sheet has no Month column."""
+    if hasattr(file, "seek"): file.seek(0)
+    raw = pd.read_excel(file, sheet_name=sheet, header=None)
+    hits = [i for i, r in raw.iterrows() if "Washing Factory" in [str(v).strip() for v in r]]
+    if not hits:
+        raise ValueError("Ei sheet-e 'Washing Factory' column khuje paoa jayni. Sheet select korun.")
+    h = hits[0]
+    names = [str(v).strip() for v in raw.iloc[h]]
+    pick = {}
+    for want, alts in WR_PLAN_ALIASES.items():
+        pick[want] = next((j for a in alts for j, n in enumerate(names) if n.lower() == a.lower()), None)
+    missing = [k for k, j in pick.items() if j is None and not (k == "Month" and month_fallback)]
+    if missing:
+        raise ValueError("Ei sheet-e ei column gulo nei: " + ", ".join(missing) + ". Sheet select korun ba column name thik korun.")
+    d = pd.DataFrame({k: raw.iloc[h + 1:, j].values for k, j in pick.items() if j is not None}, index=raw.index[h + 1:])
+    if pick["Month"] is None:
+        d["Month"] = month_fallback
     d = d[["Month", "Washing Factory", "Sewing Unit", "Buyer", "Style", "Color", "Wash Type", "Wash Plan"]]
     d.columns = WR_KEY + ["qty"]
     d = d.dropna(subset=["style"])
@@ -50807,12 +50824,19 @@ def wr_plan_input(ho):
         st.markdown("**Excel theke monthly plan**")
         f = st.file_uploader("Wash plan (.xlsx)", type="xlsx", key="wr_file")
         if f:
-            good, bad = wr_read_plan(f)
-            st.write(f"{len(good)} rows ready, {len(bad)} rejected.")
-            st.dataframe(good)
-            if len(bad): st.dataframe(bad)
-            if st.button("Save import", key="wr_save") and wr_save_plan(good[WR_KEY+["qty"]].astype(object).values.tolist()):
-                st.success("Saved. Duplicate rows were skipped.")
+            sheets = pd.ExcelFile(f).sheet_names
+            sh = st.selectbox("Sheet", sheets, index=0, key="wr_sheet")
+            fb = st.text_input("Month (YYYY-MM) - sheet-e Month column na thakle eta bosbe", key="wr_fbm").strip()
+            try:
+                good, bad = wr_read_plan(f, sh, fb or None)
+            except ValueError as e:
+                st.error(str(e)); good = None
+            if good is not None:
+                st.write(f"{len(good)} rows ready, {len(bad)} rejected.")
+                st.dataframe(good)
+                if len(bad): st.dataframe(bad)
+                if st.button("Save import", key="wr_save") and wr_save_plan(good[WR_KEY+["qty"]].astype(object).values.tolist()):
+                    st.success("Saved. Duplicate rows were skipped.")
         with st.form("wr_manual", clear_on_submit=True):
             st.markdown("**Ekta style hate likhe add korun**")
             m = st.date_input("Plan month").strftime("%Y-%m")
