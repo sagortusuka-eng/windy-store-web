@@ -53109,6 +53109,20 @@ def rp_loss_df(d):
         "Remarks": x.remarks.fillna("").astype(str).values})
 
 
+def rp_low10_df(d):
+    """Styles at or above R&D actual cost but under the 10% target, biggest value gap first."""
+    x = d[d.status == WR_CATS[3]].copy()
+    x["short"] = (x.target_10 - x.erp).clip(lower=0)
+    x["gap"] = x["short"] / 12 * x.qty
+    x = x.sort_values("gap", ascending=False)
+    return pd.DataFrame({
+        "Rank": range(1, len(x) + 1), "Unit": x.unit.map(lambda u: MD_UNIT_SHORT.get(u, u)).values, "Buyer": x.buyer.values,
+        "Merchant": x.merchant.values, "Style": x["style"].values, "Color": x.color.values, "Wash Type": x.wash_type.values,
+        "Plan Quantity": x.qty.values, "R&D Actual Cost/DZN ($)": x.rnd.values, "ERP Rate/DZN ($)": x.erp.values,
+        "R&D 10% Cost/DZN ($)": x.target_10.values, "Short of 10%/DZN ($)": x["short"].values, "Gap to 10% ($)": x.gap.values,
+        "Remarks": x.remarks.fillna("").astype(str).values})
+
+
 def rp_fmt(c, v):
     if v is None or (not isinstance(v, str) and pd.isna(v)):
         return "-"
@@ -53208,7 +53222,7 @@ def rp_build(d, raw, dups, target):
     if not len(LT):
         obs.append("No judged style is below actual cost in this selection." if judged else "Loss cannot be assessed until R&D cost and ERP rate are entered.")
     else:
-        obs.append(f"{len(LT)} style{'s' if len(LT) != 1 else ''} below actual cost, with total potential loss of {wr_usd(loss_total)}. Top 10 are listed first in the loss section.")
+        obs.append(f"{len(LT)} style{'s' if len(LT) != 1 else ''} below actual cost, with total potential loss of {wr_usd(loss_total)}. All are listed in the loss section, highest loss first.")
     return {"tot": tot, "U": U, "B": B, "M": M, "LT": LT, "BC": BC, "CM": CM, "CB": CB, "CU": CU, "EX": EX, "DQ": DQ,
             "fin": fin, "OBS": obs, "target": target, "raw": raw, "dups": dups}
 
@@ -53393,19 +53407,22 @@ def rp_pdf(meta, R, generated, username):
     story += split_grid(B[bcols], ["Buyer", "Merchant"])
     story.append(PageBreak())
 
-    story += [Paragraph("3. Style-wise Loss Summary (below actual cost)", h2)]
+    story += [Paragraph("3. Style-wise Loss Summary (below actual cost &amp; below 10%)", h2)]
     story.append(kcards([("Loss-making styles", f"{len(LT)}", "below actual cost", "#dc2626"),
                          ("Total potential loss", wr_usd(tot["loss"]), "actual cost loss (USD)", "#dc2626"),
                          ("Top 10 share of loss", f"{(LT.head(10)['Total Potential Loss ($)'].sum() / tot['loss'] * 100) if tot['loss'] else 0:.0f}%", "of total potential loss", "#b45309")]))
     story += [Spacer(1, 6)]
     if len(LT):
-        story += [Paragraph("Top 10 loss-making styles (highlighted)", h2), grid(LT.head(10), None, hl=range(1, min(len(LT), 10) + 1))]
+        story += [Paragraph(f"All below actual cost styles ({len(LT)}), highest loss first", h2), grid(LT, [0.03, 0.05, 0.08, 0.08, 0.06, 0.06, 0.07, 0.05, 0.06, 0.07, 0.06, 0.06, 0.06, 0.06, 0.06, 0.07, 0.06], hl=range(1, min(len(LT), 10) + 1))]
         if len(BC):
             story += [Spacer(1, 6), KeepTogether([Paragraph("Buyer-wise loss contribution", h2), grid(BC.rename(columns={"Potential Loss ($)": "Potential Loss ($)"}), [0.5, 0.25, 0.25])])]
-        story += [PageBreak(), Paragraph("All loss-making styles (sorted by highest potential loss)", h2)]
-        story.append(grid(LT, [0.03, 0.05, 0.08, 0.08, 0.06, 0.06, 0.07, 0.05, 0.06, 0.07, 0.06, 0.06, 0.06, 0.06, 0.06, 0.07, 0.06]))
     else:
         story.append(Paragraph("No style is below actual cost in this selection.", body))
+    story += [Spacer(1, 8), Paragraph(f"Below 10% margin styles ({len(R['LT10'])})", h2)]
+    if len(R["LT10"]):
+        story.append(grid(R["LT10"], [0.03, 0.08, 0.08, 0.08, 0.12, 0.08, 0.08, 0.07, 0.07, 0.06, 0.06, 0.06, 0.07, 0.06]))
+    else:
+        story.append(Paragraph("No style is in the Below 10% band in this selection.", body))
     story.append(PageBreak())
 
     mcols = ["Merchant", "Total Buyers", "Total Styles", "Total Plan Quantity", "Avg ERP Rate/DZN ($)", "Avg R&D Actual Cost/DZN ($)",
@@ -53574,6 +53591,7 @@ def rp_page(base, role, ho, unit, username):
             rp_elig_editor(base, username)
         return
     R = rp_build(d, raw, dups, target)
+    R["LT10"] = rp_low10_df(d)
     tot = R["tot"]
     now = _md_stamp()
     meta = {"month_label": rp_month_label(month), "scope": scope, "title": title}
@@ -53588,7 +53606,7 @@ def rp_page(base, role, ho, unit, username):
                                            ("Eligible styles", tot["t_elig"]), ("Achieving target", tot["t_ach"]),
                                            ("Target Achievement %", "-" if pd.isna(tot["t_pct"]) else f"{tot['t_pct']:.1f}%"),
                                            ("Potential target gap ($)", f"{tot['t_gap']:.2f}")], columns=["Particulars", "Value"]).astype(str),
-        "Unit-wise": R["U"], "Buyer-wise": R["B"], "Merchant-wise": R["M"], "Style Loss": R["LT"],
+        "Unit-wise": R["U"], "Buyer-wise": R["B"], "Merchant-wise": R["M"], "Style Loss": R["LT"], "Style Below 10 Pct": R["LT10"],
         "Chairman Merchant": R["CM"], "Chairman Buyer": R["CB"], "Chairman Unit": R["CU"], "Data Quality": R["DQ"]})
     a2.download_button("📄 Export Management PDF", pdf_bytes, f"{title.title().replace(' ', '_')}_{month}.pdf", key="rp_pdf", use_container_width=True)
     a3.download_button("📗 Export Excel", xl_bytes, f"{title.title().replace(' ', '_')}_{month}.xlsx", key="rp_xl", use_container_width=True)
@@ -53621,7 +53639,7 @@ def rp_page(base, role, ho, unit, username):
     who = c1.selectbox("Open a buyer's style-wise performance", list(R["B"].Buyer), key="rp_open_buyer")
     c2.button("View buyer details →", key="rp_open_btn", on_click=wr_go, args=(2, who), use_container_width=True)
 
-    wr_head("3. Style-wise Loss & Cost Analysis  ·  below actual cost")
+    wr_head("3. Style-wise Loss Summary  ·  below actual cost & below 10%")
     lt = R["LT"]
     md_cards([("🔻", "Loss-making Styles", f"{len(lt):,}", "#dc2626", "below actual cost"),
               ("💸", "Total Potential Loss", wr_usd(tot["loss"]), "#dc2626", "actual cost loss, USD"),
@@ -53629,8 +53647,8 @@ def rp_page(base, role, ho, unit, username):
     if len(lt):
         def hl(row):
             return ["background-color:#fee2e2" if row["Rank"] <= 10 else ""] * len(row)
-        st.markdown("**Top 10 loss-making styles** (highlighted)")
-        st.dataframe(lt.head(10).style.apply(hl, axis=1), hide_index=True, use_container_width=True, column_config=rp_cfg(lt))
+        st.markdown(f"**All below actual cost styles ({len(lt):,})** · highest loss first")
+        st.dataframe(lt.style.apply(hl, axis=1), hide_index=True, use_container_width=True, column_config=rp_cfg(lt))
         bl, br = st.columns(2)
         with bl:
             st.markdown("**Buyer-wise loss contribution**")
@@ -53639,11 +53657,16 @@ def rp_page(base, role, ho, unit, username):
                 "Share of Total Loss %": st.column_config.NumberColumn(format="%.1f%%")})
         with br:
             rp_simple_bar(R["BC"], "Buyer", "Potential Loss ($)", "Potential loss by buyer (USD)", "#dc2626", ",.2f")
-        with st.expander(f"All {len(lt)} loss-making styles (sorted by highest potential loss)"):
-            st.dataframe(lt, hide_index=True, use_container_width=True, column_config=rp_cfg(lt))
     else:
         st.info("No judged style is below actual cost in this selection." if tot["judged"] else
                 "Loss cannot be assessed yet: no style in this selection has both R&D cost and ERP rate.")
+
+    low = R["LT10"]
+    st.markdown(f"**Below 10% margin styles ({len(low):,})**")
+    if len(low):
+        st.dataframe(low, hide_index=True, use_container_width=True, column_config=rp_cfg(low))
+    else:
+        st.info("No judged style is in the Below 10% band in this selection.")
 
     wr_head("4. Merchant-wise Summary")
     st.dataframe(R["M"][["Merchant", "Total Buyers", "Total Styles", "Total Plan Quantity", "Avg ERP Rate/DZN ($)", "Avg R&D Actual Cost/DZN ($)",
