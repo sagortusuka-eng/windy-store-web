@@ -50116,6 +50116,7 @@ OV_CSS_V13 = """<style>
 .ov-chair .cell{border-radius:12px;background:#fff;padding:9px 12px;border:1px solid #e2e8f0}
 .ov-chair .cell span{display:block;font-size:12px;color:#64748b;font-weight:700}
 .ov-chair .cell b{display:block;font-size:22px;font-weight:900;color:#0b2a6f;line-height:1.2}
+.ov-bh{background:linear-gradient(90deg,#0b2a6f,#1d4ed8);color:#fff;font-weight:900;font-size:15px;padding:9px 14px;border-radius:10px;margin:8px 0 10px;letter-spacing:.02em;box-shadow:0 4px 12px #0b2a6f26}
 .bc{display:inline-block;min-width:92px;border-radius:12px;padding:6px 8px;font-size:18px;font-weight:900;text-align:center;line-height:1.15}
 .bc small{display:block;font-size:11px;font-weight:700;opacity:.9}
 .ov-ach{display:grid;grid-template-columns:170px 1fr 80px 250px;gap:14px;align-items:center;padding:9px 0;border-bottom:1px solid #eef2f7}
@@ -50215,7 +50216,7 @@ def ov_unit_table(u, d, s):
     bth = "".join(f'<th class="{"r" if i else ""}"' + (f' style="color:#fff;background:{c}"' if c else "") + f">{h}</th>" for i, (h, c) in enumerate(bh))
     wrap = 'style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0;margin-bottom:12px"'
     return (f'<div {wrap}><table class="ov-tbl"><thead><tr>{mth}</tr></thead><tbody>{"".join(mrows)}</tbody></table></div>'
-            f'<div style="font-size:13px;font-weight:800;color:#0b2a6f;margin:4px 0 6px">Margin band · number of styles (share of judged styles)</div>'
+            f'<div class="ov-bh">Margin band · number of styles (share of judged styles)</div>'
             f'<div {wrap}><table class="ov-tbl"><thead><tr>{bth}</tr></thead><tbody>{"".join(brows)}</tbody></table></div>'
             '<div style="font-size:12px;color:#64748b">Below Actual Cost = ERP under R&amp;D. Below 10% = ERP under R&amp;D × 1.10. '
             '10%+ / 20%+ / 30%+ = ERP at or above R&amp;D × 1.10 / 1.20 / 1.30 (cumulative).</div>')
@@ -50363,6 +50364,39 @@ def ov_kpi_hi(ic, label, value, sub, color, pct=None):
     return ov_kpi(ic, label, value, sub, color, pct).replace('class="ov-kpi"', 'class="ov-kpi ov-hi"', 1)
 
 
+def ov_merchant_html(s, d):
+    """Merchant summary: one metric table and one coloured band table, same rules as the unit tables."""
+    bmap = md_buyer_map()
+    sm = s.assign(merchant=rp_merchant_series(s, bmap))
+    dm = d.assign(merchant=rp_merchant_series(d, bmap))
+    if not len(sm):
+        return '<div class="ov-empty">No style in this scope.</div>'
+    order = sorted(sm.merchant.unique(), key=lambda m: -float(dm[dm.merchant == m].total_loss.sum()))
+    mrows, brows = [], []
+    for m in order:
+        x = sm[sm.merchant == m]; y = dm[dm.merchant == m]
+        w_ = y[(y.rnd > 0) & (y.erp > 0)]; ww = w_.qty.sum()
+        margin = ((w_.erp * w_.qty).sum() / (w_.rnd * w_.qty).sum() - 1) * 100 if ww else None
+        name = html_lib.escape(str(m))
+        mrows.append(f'<tr><td><b>{name}</b></td><td class="r">{len(x):,}</td><td class="r">{y.qty.sum():,.0f}</td>'
+                     f'<td class="r">{wr_pill(margin)}</td><td class="r">{wr_usd(y.total_loss.sum())}</td></tr>')
+        brows.append(ov_band_row(name, ov_counts(x)))
+    w_ = dm[(dm.rnd > 0) & (dm.erp > 0)]; ww = w_.qty.sum()
+    tmargin = ((w_.erp * w_.qty).sum() / (w_.rnd * w_.qty).sum() - 1) * 100 if ww else None
+    mrows.append(f'<tr class="tot"><td><b>All merchants</b></td><td class="r">{len(sm):,}</td><td class="r">{dm.qty.sum():,.0f}</td>'
+                 f'<td class="r">{wr_pill(tmargin)}</td><td class="r">{wr_usd(dm.total_loss.sum())}</td></tr>')
+    brows.append(ov_band_row("All merchants", ov_counts(sm), "tot"))
+    mh = ["Merchant", "Total Styles", "Plan Qty", "Avg Margin", "Potential Loss ($)"]
+    bh = [("Merchant", ""), ("Below Actual Cost", BAND_COL_V13["below"]), ("Below 10%", BAND_COL_V13["b10"]),
+          ("10%+ Margin", BAND_COL_V13["c10"]), ("20%+ Margin", BAND_COL_V13["c20"]), ("30%+ Margin", BAND_COL_V13["c30"])]
+    mth = "".join(f'<th class="{"r" if i else ""}">{h}</th>' for i, h in enumerate(mh))
+    bth = "".join(f'<th class="{"r" if i else ""}"' + (f' style="color:#fff;background:{c}"' if c else "") + f">{h}</th>" for i, (h, c) in enumerate(bh))
+    wrap = 'style="overflow-x:auto;border-radius:12px;border:1px solid #e2e8f0;margin-bottom:12px"'
+    return (f'<div {wrap}><table class="ov-tbl"><thead><tr>{mth}</tr></thead><tbody>{"".join(mrows)}</tbody></table></div>'
+            f'<div class="ov-bh">Margin band · number of styles (share of judged styles)</div>'
+            f'<div {wrap}><table class="ov-tbl"><thead><tr>{bth}</tr></thead><tbody>{"".join(brows)}</tbody></table></div>')
+
+
 def ov_chem_trend2(every):
     """Monthly chemical cost: estimated (solid blue) and actual (dashed green) so the two lines are easy to tell apart."""
     import altair as alt
@@ -50423,25 +50457,12 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
         st.warning(f"{cnt[1]} style(s) have no ERP rate yet.")
 
     # ---- 1 + 2: unit table beside chemical cost ----
-    st.markdown(ov_sec("Unit & chemical cost", "USD · this month"), unsafe_allow_html=True)
     st.markdown(ov_panel("1. Unit-wise Performance", ov_unit_table(u, d, s), badge="Styles by margin band"),
                 unsafe_allow_html=True)
     st.button("View Details → Unit Report", key="wr_v_unit", on_click=wr_go, args=(4,), use_container_width=True)
-    L, R = st.columns([3, 2])
-    with L:
-        with st.container(border=True):
-            st.markdown('<div class="ov-sec" style="margin:0 0 4px">Monthly chemical cost trend <small>Estimated vs Actual · USD</small></div>',
-                        unsafe_allow_html=True)
-            ov_chem_trend2(every)
-    with R:
-        w = d[d.chem.notna()].qty.sum()
-        avg = wr_usd(d.chem_est.sum() / w * 12) if w else "Pending"
-        minis = (ov_mini("🧪", "Estimated chemical cost", wr_usd(d.chem_est.sum()),
-                         f"Plan qty · {wr_chem_change(d, every, month)} vs last month", "#1d4ed8")
-                 + ov_mini("🧫", "Actual chemical cost", wr_usd(d.chem_act.sum()), "Actual bulk qty", "#15803d")
-                 + ov_mini("⚖️", "Average cost / DZN", avg, "Estimated, per dozen", "#7c3aed"))
-        st.markdown(ov_panel("2. Chemical Cost – This Month", minis + ov_chem_table(u, d)), unsafe_allow_html=True)
-        st.button("View Details → Chemical Cost", key="wr_v_chem", on_click=wr_go, args=(5,), use_container_width=True)
+    st.markdown(ov_sec("Merchant-wise summary", "styles, margin and bands by merchant"), unsafe_allow_html=True)
+    st.markdown(ov_panel("Merchant-wise Summary", ov_merchant_html(s, d), badge="Merchant = style merchant, else buyer mapping"),
+                unsafe_allow_html=True)
 
     # ---- 3: style distribution and margin / loss panels ----
     st.markdown(ov_sec("Style & margin analysis", "how the styles sit against R&amp;D cost"), unsafe_allow_html=True)
@@ -50454,7 +50475,7 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
     st.markdown(ov_sec("Buyers & loss-making styles"), unsafe_allow_html=True)
     g1, g2 = st.columns([3, 2])
     with g1:
-        st.markdown(ov_panel("4. Buyer Performance", ov_buyer_table(b), badge=f"{len(b)} buyers"), unsafe_allow_html=True)
+        st.markdown(ov_panel("4. Buyer Performance", '<div class="ov-bh">Buyer summary · sorted by potential loss</div>' + ov_buyer_table(b), badge=f"{len(b)} buyers"), unsafe_allow_html=True)
         st.button("View All Buyers →", key="wr_v_allbuyer", on_click=wr_go, args=(2,), use_container_width=True)
         c4, c5 = st.columns([3, 1])
         who = c4.selectbox("Open a buyer's detailed dashboard", list(b.Buyer), key="wr_obuyer")
@@ -50489,6 +50510,23 @@ def wr_dashboard(d, every, month, label, username, md_map=None):
     with f2:
         st.markdown(ov_panel("💡 Management Insights", ov_insights(s, u, b, A, cnt, judged, total_loss, target)),
                     unsafe_allow_html=True)
+
+    st.markdown(ov_sec("Chemical cost", "this month, USD"), unsafe_allow_html=True)
+    L, R = st.columns([3, 2])
+    with L:
+        with st.container(border=True):
+            st.markdown('<div class="ov-sec" style="margin:0 0 4px">Monthly chemical cost trend <small>Estimated vs Actual · USD</small></div>',
+                        unsafe_allow_html=True)
+            ov_chem_trend2(every)
+    with R:
+        w = d[d.chem.notna()].qty.sum()
+        avg = wr_usd(d.chem_est.sum() / w * 12) if w else "Pending"
+        minis = (ov_mini("🧪", "Estimated chemical cost", wr_usd(d.chem_est.sum()),
+                         f"Plan qty · {wr_chem_change(d, every, month)} vs last month", "#1d4ed8")
+                 + ov_mini("🧫", "Actual chemical cost", wr_usd(d.chem_act.sum()), "Actual bulk qty", "#15803d")
+                 + ov_mini("⚖️", "Average cost / DZN", avg, "Estimated, per dozen", "#7c3aed"))
+        st.markdown(ov_panel("2. Chemical Cost – This Month", minis + ov_chem_table(u, d)), unsafe_allow_html=True)
+        st.button("View Details → Chemical Cost", key="wr_v_chem", on_click=wr_go, args=(5,), use_container_width=True)
 
     # ---- 6. monthly view ----
     st.markdown(ov_sec("Monthly view", "this month against last month"), unsafe_allow_html=True)
