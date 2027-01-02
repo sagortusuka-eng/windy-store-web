@@ -50869,7 +50869,7 @@ def gm_page(d, month, pick):
 
 
 BP_NAV = "📊 Buyer-wise Profitability Report"
-BP_CATS = [("Below Actual", "Below Actual Bulk Cost", "#b91c1c", "#fee2e2"), ("Below 10%", "Below 10% Profit Target", "#b45309", "#fef3c7"),
+BP_CATS = [("Below Actual Cost R&D", "Below Actual Cost R&D", "#b91c1c", "#fee2e2"), ("Below 10%", "Below 10% Profit Target", "#b45309", "#fef3c7"),
            ("10%", "10% Margin", "#15803d", "#dcfce7"), ("20%", "20% Margin", "#1d4ed8", "#dbeafe"),
            ("30%", "30% Margin", "#166534", "#bbf7d0")]
 
@@ -50883,8 +50883,8 @@ def bp_classify(L):
     x["rank"] = float("nan")
     ok = x.judged
     x.loc[ok, "rank"] = 1 + x.meet10[ok].astype(int) + x.meet20[ok].astype(int) + x.meet30[ok].astype(int)
-    x.loc[x.erp.gt(0) & x.bulk.notna() & (e < x.bulk.round(6)), "rank"] = 0
-    s = x.groupby(["bkey", "skey"]).agg(buyer=("buyer", "first"), rank=("rank", "min"), bulk=("bulk", "count"), n=("rank", "size")).reset_index()
+    x.loc[ok & (e < x.rnd.round(6)), "rank"] = 0   # ERP below R&D actual cost
+    s = x.groupby(["bkey", "skey"]).agg(buyer=("buyer", "first"), rank=("rank", "min"), n=("rank", "size")).reset_index()
     pending = int(s["rank"].isna().sum())
     s = s.dropna(subset=["rank"])
     names = [c[0] for c in BP_CATS]
@@ -50893,7 +50893,7 @@ def bp_classify(L):
     t = pd.crosstab(s.bkey, s["rank"].astype(int)).reindex(columns=range(5), fill_value=0)
     t.columns = names
     t.insert(0, "Buyer Name", s.groupby("bkey").buyer.first().reindex(t.index))
-    t = t.assign(_n=t[names].sum(axis=1)).sort_values(["Below Actual", "Below 10%", "_n"], ascending=False)
+    t = t.assign(_n=t[names].sum(axis=1)).sort_values(["Below Actual Cost R&D", "Below 10%", "_n"], ascending=False)
     return t.drop(columns="_n").reset_index(drop=True), pending
 
 def bp_page(base, role, ho, unit, username):
@@ -50925,8 +50925,6 @@ def bp_page(base, role, ho, unit, username):
     st.markdown(f'<div style="display:flex;gap:12px;flex-wrap:wrap;margin:8px 0 14px">{cards}</div>', unsafe_allow_html=True)
     if pending:
         st.caption(f"{pending:,} ta style-er R&D ba ERP rate ekhono nei, tai kono category-te dhora hoyni.")
-    if len(L) and L.bulk.isna().any():
-        st.caption(f"{int(L.bulk.isna().sum()):,} ta line-e Actual Bulk Cost nei; oigulo shudhu R&D Target onujayi vag kora hoyeche.")
     if t.empty:
         st.info("Ei filter-e classify korar moto style nei.")
         return
@@ -50956,7 +50954,7 @@ def bp_page(base, role, ho, unit, username):
     st.markdown(
         '<div style="display:flex;gap:16px;flex-wrap:wrap;background:#eaf2ff;border:1px solid #bfd6fb;border-radius:12px;padding:16px;margin:14px 0;color:#0b2a6f">'
         f'<div style="flex:3;min-width:260px"><div style="font-size:19px;font-weight:800">ℹ️ Key Insights</div>'
-        f'<div>✅ {tot[names[0]]:,} Styles are below actual bulk cost.</div><div>✅ {tot[names[1]]:,} Styles are below 10% profit target, requiring rate review.</div>'
+        f'<div>✅ {tot[names[0]]:,} Styles are below R&amp;D actual cost.</div><div>✅ {tot[names[1]]:,} Styles are below 10% profit target, requiring rate review.</div>'
         f'<div>✅ A total of {low:,} Styles ({pct(low, total)}) are below 20% profit margin.</div></div>'
         '<div style="flex:1;min-width:200px;background:#0b2a6f;color:#fff;border-radius:10px;padding:14px"><div style="color:#fbbf24;font-weight:800;font-size:17px">🎯 Focus Area</div>'
         'Rate Revision &amp; Cost Optimization</div></div>'
