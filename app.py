@@ -52540,15 +52540,15 @@ def rp_pdf(meta, R, generated, username):
     story += [Spacer(1, 10)]
     fin_items = [(name, str(v).replace("&#36;", "$"), sub, c) for (_, v), (_, name, sub, c) in zip(R["fin"], FIN_CARD_META)]
     story += [KeepTogether([Paragraph("Key Financial Summary", h2), kcards(fin_items)]), Spacer(1, 8)]
-    story.append(PageBreak())
+    story += [Spacer(1, 6)]
 
     ucols = ["Unit", "Total Styles", "Total Plan Quantity", "Avg ERP Rate/DZN ($)", "Avg R&D Actual Cost/DZN ($)", "Avg Actual Bulk Cost/DZN ($)",
              "Below Actual Cost Styles", "Below 10% Styles", "10% Margin Styles", "20% Margin Styles", "30% Margin Styles",
              "Projected Revenue ($)", "Potential Loss Value ($)", "Projected Chemical Cost ($)", "Chemical Cost % of Revenue"]
-    story += [Paragraph("1. Unit-wise Summary", h2)] + split_grid(U[ucols], ["Unit"], hl=[len(U)] if len(U) else [])
+    story += [Paragraph("Unit-wise Summary", h2)] + split_grid(U[ucols], ["Unit"], hl=[len(U)] if len(U) else [])
     lbu = U[U.Unit != "Total Consolidated"]
     if len(lbu):
-        story += [Spacer(1, 6), bars(lbu.Unit.tolist(), [lbu["Avg ERP Rate/DZN ($)"].tolist(), lbu["Avg R&D Actual Cost/DZN ($)"].tolist()],
+        story += [Spacer(1, 6), Paragraph("Unit comparison: average ERP vs R&amp;D cost per DZN (USD)", h2), bars(lbu.Unit.tolist(), [lbu["Avg ERP Rate/DZN ($)"].tolist(), lbu["Avg R&D Actual Cost/DZN ($)"].tolist()],
                                      ["Avg ERP / DZN", "Avg R&D / DZN"], ["#1d6fd8", "#7c3aed"], usable, 190)]
     story.append(PageBreak())
 
